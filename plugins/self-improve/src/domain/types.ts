@@ -19,7 +19,11 @@ export interface Problem {
   parentId?: string;
   /** Where the cause seems to be. Self improve only fixes agent behaviour itself; other locations get a report. */
   location?: ProblemLocation;
+  /** A headline in the owner's terms, and what the problem costs them. Kept from the first search that gave one. */
+  title?: string;
+  impact?: ProblemImpact;
 }
+export interface ProblemImpact { kind: import("../miner-instructions.js").ImpactKind; detail: string }
 export interface ProblemLocation { kind: "agent" | "plugin" | "skill" | "bb" | "configuration" | "unknown"; name: string | null }
 export interface Vote {
   id: string;

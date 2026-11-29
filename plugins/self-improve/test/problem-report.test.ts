@@ -26,3 +26,10 @@ it("keeps a known cause location when problems are merged", () => {
   const merged = mergeLedgers({ problems: [unknown, known], solutions: [], votes: [] } as never).problems;
   expect(merged).toHaveLength(1); expect(merged[0]!.location).toEqual({ kind: "skill", name: "deploy" });
 });
+
+it("leads with the owner-facing headline and what it costs", () => {
+  const problem: Problem = { ...fixtureProblem("p-a"), title: "Can't see the message a bot posted", impact: { kind: "wrong-result", detail: "The first answer was about the wrong thing." } };
+  const report = problemReport({ problem, votes: [], solutions: [], applied: [] });
+  expect(report.title).toBe("Can't see the message a bot posted");
+  expect(report.body).toContain("## What it costs\nYou get a wrong answer or claim. The first answer was about the wrong thing.");
+});

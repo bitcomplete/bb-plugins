@@ -7,12 +7,13 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import type { Problem, Solution, Vote } from "../domain/types.js";
 import type { DashboardApi, DashboardData, Selection } from "./types.js";
 import { ObjectiveForm } from "./objective-form.js";
+import { IMPACT_LABELS } from "../miner-instructions.js";
 import "./styles.css";
 
 type Tab = "problems" | "solutions";
 const TABS: Array<{id:Tab;label:string}> = [{id:"problems",label:"Problems"},{id:"solutions",label:"Solutions"}];
 const keyOf = (s: Selection) => `${s.kind}:${s.id}`;
-const problemTitle = (p: Problem, data?: DashboardData|null) => data?.objectives?.find(o => o.problemId === p.id)?.title ?? p.causes[0]?.text ?? p.id;
+const problemTitle = (p: Problem, data?: DashboardData|null) => data?.objectives?.find(o => o.problemId === p.id)?.title ?? p.title ?? p.causes[0]?.text ?? p.id;
 const errorText = (e: unknown) => e instanceof Error ? e.message.slice(0,500) : "Something went wrong. Try again.";
 function date(value: number): string { return Number.isFinite(new Date(value).getTime()) ? new Date(value).toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"}) : "Not recorded"; }
 function safeUrl(value: string): string | null { try { const url = new URL(value); return url.protocol === "https:" && !url.username && !url.password ? url.href : null; } catch { return null; } }
@@ -149,7 +150,7 @@ export function Dashboard({api,projectId,refreshKey,renderChat,onOpenThread,sett
         <div className={`si-workspace${chatOpen?" si-workspace-chat":""}`}>
           <aside ref={recordsRef} tabIndex={-1} className="si-records" aria-label={`${TABS.find(t=>t.id===tab)!.label} records`}>
             {!items.length ? query||filter!=="all" ? <Empty title="No matches">Try a different search, or <button className="si-link-button" onClick={()=>{setSearch("");setFilter("all");}}>Clear filters</button>.</Empty> : <Empty title={tab==="problems"?"No problems recorded yet":"No fixes proposed yet"}>{tab==="problems"?"Use Find problems to look through your recent threads, or add a problem yourself.":"They appear after a search finds problems."}</Empty>
-              : items.map(item=>"causes" in item ? <button className={`si-record${selectedProblem?.id===item.id?" si-record-selected":""}`} key={item.id} onClick={()=>choose({kind:"problem",id:item.id})} aria-label={`Open problem ${problemTitle(item,data)}`} aria-pressed={selectedProblem?.id===item.id}><div className="si-record-top"><span className="si-record-id">{item.id}</span><Badge tone={item.status==="resolved"?"good":"neutral"}>{item.status}</Badge></div><strong>{problemTitle(item,data)}</strong><p>{item.symptoms[0]?.text??"No symptom description recorded"}</p><footer><span>{item.category}</span><span>{item.solutionIds.length} linked {item.solutionIds.length===1?"solution":"solutions"}</span></footer></button>
+              : items.map(item=>"causes" in item ? <button className={`si-record${selectedProblem?.id===item.id?" si-record-selected":""}`} key={item.id} onClick={()=>choose({kind:"problem",id:item.id})} aria-label={`Open problem ${problemTitle(item,data)}`} aria-pressed={selectedProblem?.id===item.id}><div className="si-record-top"><span className="si-record-id">{item.id}</span><Badge tone={item.status==="resolved"?"good":"neutral"}>{item.status}</Badge></div><strong>{problemTitle(item,data)}</strong><p>{item.symptoms[0]?.text??"No symptom description recorded"}</p><footer><span>{item.impact?IMPACT_LABELS[item.impact.kind]:item.category}</span><span>{item.solutionIds.length} linked {item.solutionIds.length===1?"solution":"solutions"}</span></footer></button>
                 : <button className={`si-record${selectedSolution?.id===item.id?" si-record-selected":""}`} key={item.id} onClick={()=>choose({kind:"solution",id:item.id})} aria-label={`Open solution ${item.title}`} aria-pressed={selectedSolution?.id===item.id}><div className="si-record-top"><span className="si-record-id">{item.id}</span><SolutionStatus applied={data.improvements?.applied.find(a=>a.solutionId===item.id)} solution={item}/></div><strong>{item.title}</strong><p>{item.mechanism}</p><footer><span>{item.origin==="inventor"?"Invented":"From research"}</span><span>{item.attempts.length} {item.attempts.length===1?"attempt":"attempts"}</span></footer></button>)}
           </aside>
           <article ref={detailRef} tabIndex={-1} className="si-detail" aria-label="Selected record details">
@@ -171,6 +172,7 @@ function ProblemDetail({api,problem,data,selectSolution,onOpenThread}:{api:Dashb
   const votes=(data.votes??[]).filter(v=>v.problemId===problem.id).sort((a,b)=>b.occurredAtMs-a.occurredAtMs);
   return <div className="si-detail-body">
     {objective&&<section><h3>{objective.kind==="goal"?"Owner optimization goal":"Owner-reported problem"}</h3><p>{objective.description}</p><Badge>{objective.focus&&objective.focus.priority>0?"Owner focus":"Normal exploration"}</Badge>{objective.metric&&<dl className="si-kpi"><dt>{objective.metric.name}</dt><dd>Target {objective.metric.target} {objective.metric.unit} · {objective.metric.direction} is better</dd></dl>}<p className="si-section-note">This is an owner request. It does not count as observed failure evidence.</p></section>}
+    {problem.impact&&<section><h3>What it costs you</h3><p><strong>{IMPACT_LABELS[problem.impact.kind]}.</strong> {problem.impact.detail}</p></section>}
     <section><h3>What happened</h3><ul className="si-prose-list">{problem.symptoms.map(s=><li key={s.id}>{s.text}</li>)}</ul></section>
     <ProblemLocationSection api={api} problem={problem} forks={data.forks} onOpenThread={onOpenThread}/>
     <section><h3>Likely cause</h3><p className="si-section-note">A best guess from the evidence, not a confirmed cause.</p>{problem.causes.map(c=><div className="si-hypothesis" key={c.id}>{c.text}</div>)}</section>

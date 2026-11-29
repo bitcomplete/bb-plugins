@@ -33,6 +33,16 @@ describe("incremental miner", () => {
     const invalid = analysis("event-2"); (invalid.failures[0] as { location?: unknown }).location = { kind: "elsewhere", name: null };
     await expect(mineBatch({ store: db, sessions: [session("session-one", 2)], analyze: async () => invalid, redact, nowMs: NOW + 200 })).rejects.toThrow(/location/i);
   });
+  it("keeps the owner-facing headline and cost, redacted, and rejects an unknown cost", async () => {
+    const db = store(), described = analysis(); Object.assign(described.failures[0]!, { title: "Retries drop the credential-raw payload", impact: { kind: "rework", detail: "Resent by hand 3 times" } });
+    await mineBatch({ store: db, sessions: [session()], analyze: async () => described, redact, nowMs: NOW + 100 });
+    expect(readLedgers(db).problems[0]).toMatchObject({ title: "Retries drop the [redacted] payload", impact: { kind: "rework", detail: "Resent by hand 3 times" } });
+    const later = analysis("event-2"); Object.assign(later.failures[0]!, { title: "A different headline", impact: { kind: "time", detail: "x" } });
+    await mineBatch({ store: db, sessions: [session("session-one", 2)], analyze: async () => later, redact, nowMs: NOW + 200 });
+    expect(readLedgers(db).problems[0]!.title).toBe("Retries drop the [redacted] payload");
+    const invalid = analysis("event-3"); (invalid.failures[0] as { impact?: unknown }).impact = { kind: "annoyance", detail: "x" };
+    await expect(mineBatch({ store: db, sessions: [session("session-one", 3)], analyze: async () => invalid, redact, nowMs: NOW + 300 })).rejects.toThrow(/impact/i);
+  });
   it("rejects invented event pointers and wrong vote kinds without advancing that cursor", async () => {
     const db = store();
     await expect(mineBatch({ store: db, sessions: [session()], analyze: async () => analysis("invented-event"), redact, nowMs: NOW + 100 })).rejects.toThrow(/event/i);

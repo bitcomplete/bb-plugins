@@ -1,5 +1,6 @@
 import type { Problem, Solution, Vote } from "./domain/types.js";
 import type { AppliedImprovement } from "./improvements.js";
+import { IMPACT_LABELS } from "./miner-instructions.js";
 
 export interface ProblemReport { title: string; body: string; issueUrl: string | null }
 const WHERE: Record<NonNullable<Problem["location"]>["kind"], string> = {
@@ -20,6 +21,7 @@ export function problemReport(input: { problem: Problem; votes: Vote[]; solution
   const symptom = problem.symptoms[0]?.text ?? problem.category;
   const where = location.name ? `${WHERE[location.kind]}: ${location.name}` : WHERE[location.kind];
   const lines = [
+    ...(problem.impact ? ["## What it costs", `${IMPACT_LABELS[problem.impact.kind]}. ${problem.impact.detail}`, ""] : []),
     "## What happens", ...problem.symptoms.map(s => `- ${s.text}`), "",
     "## Where", where, "",
     "## Likely cause", ...problem.causes.map(c => `- ${c.text}`), "",
@@ -29,7 +31,7 @@ export function problemReport(input: { problem: Problem; votes: Vote[]; solution
     ...(linked.length ? ["## Suggested fixes", ...linked.map(s => `- ${s.title}: ${s.mechanism}`), ""] : []),
     "_Found by the Self improve plugin from this installation's BB threads._",
   ];
-  const title = `${symptom.length > 90 ? `${symptom.slice(0, 87)}…` : symptom}`;
+  const headline = problem.title ?? symptom, title = headline.length > 90 ? `${headline.slice(0, 87)}…` : headline;
   const body = lines.join("\n");
   const repo = input.sourceUrl ? /^(?:git\+)?https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?(?:[#/?].*)?$/.exec(input.sourceUrl)?.[1] ?? null : null;
   const issueUrl = repo ? `https://github.com/${repo}/issues/new?${new URLSearchParams({ title, body: body.slice(0, 6000) }).toString()}` : null;

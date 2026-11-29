@@ -92,6 +92,8 @@ export function mergeLedgers(input: Ledgers): Ledgers {
       causes: [...causesByText.values()].sort((a, b) => compareIds(a.id, b.id)), symptoms,
       solutionIds: unique(group.flatMap(p => p.solutionIds)), createdAtMs: Math.min(...group.map(p => p.createdAtMs)),
       ...((group.find(p => p.location && p.location.kind !== "unknown") ?? group.find(p => p.location))?.location ? { location: (group.find(p => p.location && p.location.kind !== "unknown") ?? group.find(p => p.location))!.location } : {}),
+      ...(group.find(p => p.title) ? { title: group.find(p => p.title)!.title } : {}),
+      ...(group.find(p => p.impact) ? { impact: group.find(p => p.impact)!.impact } : {}),
       status: group.some(p => p.status === "open") ? "open" : group.some(p => p.status === "monitoring") ? "monitoring" : "resolved",
       ...(canonicalParent && canonicalParent !== id ? { parentId: canonicalParent } : { parentId: undefined }) });
   }

@@ -1,3 +1,4 @@
+import { IMPACT_KINDS } from "../miner-instructions.js";
 import type { Store } from "../store.js";
 import type { EvidencePointer, Ledgers, Problem, SessionRecord, SessionSelection, TaskRun, Vote, VoteKind } from "../domain/types.js";
 import { appendVotes, makeVote } from "../domain/votes.js";
@@ -16,6 +17,7 @@ export interface MiningFailure {
   eventId: string; kind: "owner_correction" | "tool_error" | "tool_retry";
   symptom: string; rootCauseHypothesis: string; category: string; matchedProblemId: string | null;
   location?: import("../domain/types.js").ProblemLocation;
+  title?: string; impact?: import("../domain/types.js").ProblemImpact;
 }
 export interface MiningAnalysis {
   failures: MiningFailure[];
@@ -72,11 +74,15 @@ function validateAnalysis(result: MiningAnalysis, events: MiningEvent[], problem
     if (!["owner_correction", "tool_error", "tool_retry"].includes(failure.kind) || failure.kind !== event.kind) throw new Error("mining vote kind does not match observed event kind");
     if (failure.matchedProblemId !== null && typeof failure.matchedProblemId !== "string") throw new Error("invalid matched problem ID");
     if (failure.matchedProblemId !== null && !problems.some(p => p.id === failure.matchedProblemId || p.aliases.includes(failure.matchedProblemId!))) throw new Error("matched problem is not in the supplied ledger");
+    if (failure.impact !== undefined && (!failure.impact || !(IMPACT_KINDS as readonly string[]).includes(failure.impact.kind) || typeof failure.impact.detail !== "string")) throw new Error("invalid impact");
+    if (failure.title !== undefined && typeof failure.title !== "string") throw new Error("invalid title");
     if (failure.location !== undefined && (!failure.location || !["agent", "plugin", "skill", "bb", "configuration", "unknown"].includes(failure.location.kind) || (failure.location.name !== null && typeof failure.location.name !== "string"))) throw new Error("invalid cause location");
     const matchedProblemId = failure.matchedProblemId === null ? null : resolveProblemId(problems, failure.matchedProblemId);
     return { eventId: event.id, kind: failure.kind, matchedProblemId,
       symptom: clean(failure.symptom, "symptom", redact), rootCauseHypothesis: clean(failure.rootCauseHypothesis, "root cause hypothesis", redact), category: clean(failure.category, "category", redact),
-      ...(failure.location ? { location: { kind: failure.location.kind, name: failure.location.name === null ? null : clean(failure.location.name, "location", redact) } } : {}) };
+      ...(failure.location ? { location: { kind: failure.location.kind, name: failure.location.name === null ? null : clean(failure.location.name, "location", redact) } } : {}),
+      ...(failure.title !== undefined ? { title: clean(failure.title, "title", redact) } : {}),
+      ...(failure.impact !== undefined ? { impact: { kind: failure.impact.kind, detail: clean(failure.impact.detail, "impact", redact) } } : {}) };
   });
   return { failures, ...(prefix === undefined ? {} : { analyzedEvents: prefix.map(({ id, sequence }) => ({ id, sequence })) }) };
 }
@@ -95,6 +101,9 @@ function ensureObservation(ledgers: Ledgers, failure: MiningFailure, evidence: E
   if (!symptom) { symptom = { id: stableId("symptom", [cause.id, failure.symptom]), causeId: cause.id, text: failure.symptom }; problem.symptoms.push(symptom); }
   // A known location replaces an unknown one; a known one is not overwritten by later guesses.
   if (failure.location && (!problem.location || problem.location.kind === "unknown")) problem.location = failure.location;
+  // The first headline and cost stay, so a problem's name doesn't change under the owner.
+  if (failure.title && !problem.title) problem.title = failure.title;
+  if (failure.impact && !problem.impact) problem.impact = failure.impact;
   // New observed failures reopen a resolved problem, without erasing historical solution outcomes.
   problem.status = "open";
   ledgers.votes = appendVotes(ledgers.votes, [makeVote({ problemId: problem.id, symptomId: symptom.id, kind, evidence, day, occurredAtMs, originPluginId })]);
