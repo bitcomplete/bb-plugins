@@ -3,6 +3,7 @@ import type { DashboardData } from "../src/ui/types.js";
 import { listObjectives } from "../src/objectives.js";
 import { improvementScope, improvementsForTurn, improvementUsage, listImprovements } from "../src/improvements.js";
 import { stageErrorHelp } from "../src/stage-errors.js";
+import { builtinChanged, forkCommands, listForks } from "../src/forks.js";
 import type { Context } from "./wiring.js";
 
 const present = (values: unknown[]) => values.filter((v): v is string => typeof v === "string" && v.trim().length > 0).slice(0, 100);
@@ -72,5 +73,6 @@ export function dashboard(ctx: Context): DashboardData {
     usage: { total: usage.summary(), recentRuns: usage.recentRuns(),
       bySolution: Object.fromEntries(solutions.map(solution => [solution.id, usage.forSolution(solution.id)])) },
     objectives: listObjectives(store),
+    forks: listForks(store).map(fork => ({ ...fork, commands: forkCommands(fork), builtinChanged: ctx.bbVersion ? builtinChanged(fork, ctx.bbVersion) : false })),
   };
 }

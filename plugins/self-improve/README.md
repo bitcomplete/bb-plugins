@@ -14,7 +14,7 @@ Self improve reads your recent BB threads, finds failures that keep happening, t
 4. **Apply what works.** A fix that does better, with no regressions, is applied: its text is added to agent turns in your projects through BB's plugin hook. Nothing is written to disk and no skill or plugin is installed.
 5. **Stay in control.** The **Improvements** panel lists every applied fix, how many turns received it and what it adds, with **Disable**. Turn off **Apply tested improvements automatically** to approve each fix yourself.
 
-When a problem's cause is in a plugin, a skill, BB itself or a setting, Self improve can only work around it. The problem view then offers a report to send to whoever maintains it.
+When a problem's cause is in a plugin, a skill, BB itself or a setting, Self improve works around it and offers a report to send to whoever maintains it. For a plugin that ships with BB and can be forked, **Fork and fix** forks it locally, fixes it with a test and runs its checks; then you open a pull request upstream or keep the fork.
 
 ## Install
 

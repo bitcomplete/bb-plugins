@@ -2,13 +2,16 @@ import { executionSelectionSchema, type ExecutionSettingsView } from "./native-e
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { AppliedImprovement } from "./improvements.js";
+import type { ForkRecord } from "./forks.js";
 import type { DashboardData } from "./ui/types.js";
 const id = z.string().min(1).max(200);
 export const rpcContract = defineRpcContract({
   getExecution: { input: z.object({}).strict(), output: z.custom<ExecutionSettingsView>() },
   workerOptions: { input: z.object({}).strict(), output: z.custom<{ projects: Array<{ id: string; name: string }>; environments: Array<{ id: string; projectId: string; label: string }> }>() },
   findProblems: { input: z.object({}).strict(), output: z.object({ jobId: z.string() }) },
-  problemReport: { input: z.object({ problemId: id }).strict(), output: z.custom<{ title: string; body: string; issueUrl: string | null }>() },
+  problemReport: { input: z.object({ problemId: id }).strict(), output: z.custom<{ title: string; body: string; issueUrl: string | null; builtin: { id: string; name: string } | null }>() },
+  forkPlugin: { input: z.object({ problemId: id }).strict(), output: z.object({ forkId: z.string(), threadId: z.string() }) },
+  chooseForkOutcome: { input: z.object({ forkId: id, choice: z.enum(["upstream-pr", "keep"]) }).strict(), output: z.custom<ForkRecord>() },
   applyImprovement: { input: z.object({ solutionId: id }).strict(), output: z.custom<AppliedImprovement>() },
   setImprovementEnabled: { input: z.object({ solutionId: id, enabled: z.boolean() }).strict(), output: z.custom<AppliedImprovement>() },
   setAutoApply: { input: z.object({ autoApply: z.boolean() }).strict(), output: z.object({ autoApply: z.boolean() }) },

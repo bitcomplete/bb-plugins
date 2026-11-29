@@ -46,6 +46,41 @@ describe("BB-native server wiring", () => {
     } finally { await harness.lifecycle.dispose(); }
   });
 
+  it("forks a built-in plugin in a coding thread that reports back, and leaves publishing to the owner", async () => {
+    const config={...defaultConfig(),providerId:"codex",model:"m",projectId:"project",environmentId:"environment"};
+    const threads=new Map<string,ReturnType<typeof makeThreadResponse>>();
+    let dispatch: ReturnType<typeof createFakePluginHost>["harness"]["inspection"]["registrations"]["hooks"]["message.dispatch"];
+    const decisions:string[]=[];
+    const spawn=vi.fn(async(input:any)=>{
+      const thread=makeThreadResponse({id:"fork-thread",originPluginId:"self-improve",projectId:input.projectId,environmentId:input.environment.environmentId,providerId:input.providerId});
+      threads.set(thread.id,thread);
+      const decision=await dispatch!(makeMessageDispatchHookContext({thread,originPluginId:"self-improve",initiator:"agent",senderThreadId:null,input:{text:input.prompt,blocks:[{type:"text",text:input.prompt,mentions:[]}]},requestedExecution:{providerId:input.providerId,model:input.model,permissionMode:input.permissionMode,reasoningLevel:null,serviceTier:null}}));
+      decisions.push(decision.action);return thread;
+    });
+    const send=vi.fn(async()=>({delivery:"sent",ok:true}));
+    const {bb,harness}=createFakePluginHost({pluginId:"self-improve",settings:{config:JSON.stringify(config)},sdk:{
+      threads:{spawn,send,get:async({threadId}:{threadId:string})=>threads.get(threadId)!,list:async()=>[],getPluginMetadata:async()=>({selfImproveForkId:new Store(bb.storage.database()).list<{id:string}>("plugin-forks")[0]?.id})},
+      plugins:{list:async()=>[{id:"bb--drafts",source:"builtin:drafts",resolvedSource:{kind:"builtin"}}]},
+      system:{version:async()=>({currentVersion:"0.50.1",currentCommit:"abc1234"})},
+    } as any});
+    try {
+      await plugin(bb);dispatch=harness.inspection.registrations.hooks["message.dispatch"];
+      const store=new Store(bb.storage.database());
+      store.put("problems","p-drafts",{id:"p-drafts",aliases:[],category:"drafts",status:"open",causes:[{id:"c",text:"Drafts plugin drops text on reload"}],symptoms:[{id:"s",causeId:"c",text:"Draft lost"}],solutionIds:[],createdAtMs:1,location:{kind:"plugin",name:"bb--drafts"}});
+      const report=await harness.behavior.callRpc("problemReport",{problemId:"p-drafts"}) as {builtin:unknown};
+      expect(report.builtin).toEqual({id:"bb--drafts",name:"drafts"});
+      const started=await harness.behavior.callRpc("forkPlugin",{problemId:"p-drafts"}) as {threadId:string};
+      expect(started.threadId).toBe("fork-thread"); expect(decisions).toEqual(["proceed"]);
+      expect(spawn.mock.calls[0]![0].prompt).toContain("abc1234");
+      await expect(harness.behavior.callRpc("chooseForkOutcome",{forkId:(await harness.behavior.callRpc("dashboard",{}) as DashboardData).forks![0]!.id,choice:"keep"})).rejects.toThrow(/checks pass/);
+      await harness.behavior.callAgentTool("self_improve_fork_report",{outcome:"passed",summary:"Kept drafts on reload",checks:"npm test ok",forkPath:"/w/forks/drafts"},{threadId:"fork-thread"});
+      const fork=(await harness.behavior.callRpc("dashboard",{}) as DashboardData).forks![0]!;
+      expect(fork).toMatchObject({state:"passed",absolutePath:"/w/forks/drafts",builtinChanged:false});
+      await harness.behavior.callRpc("chooseForkOutcome",{forkId:fork.id,choice:"upstream-pr"});
+      expect(send).toHaveBeenCalledTimes(1); expect(JSON.stringify(send.mock.calls[0])).toContain("Do not push");
+    } finally { await harness.lifecycle.dispose(); }
+  });
+
   it("saves a coherent host picker selection without replacing unrelated configuration",async()=>{
     const config={...defaultConfig(),providerId:"codex",model:"original",projectId:"project",environmentId:"environment",concurrency:7};
     const {bb,harness}=createFakePluginHost({pluginId:"self-improve",settings:{config:JSON.stringify(config)}});

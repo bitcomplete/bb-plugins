@@ -37,7 +37,17 @@ The **Improvements** panel lists each applied fix, how many turns received it an
 
 ## Problems outside the agent
 
-When a problem's cause seems to be in a plugin, a skill, BB itself or a setting, Self improve can work around it with an instruction but not fix it. The problem view offers **Draft a report to send**: what happens, where, the likely cause, the evidence, any workaround in use and suggested fixes, ready to copy. For a plugin installed from GitHub it also links **Open an issue** in that plugin's repository. `bb self-improve problems --report <id>` prints the same report. Self improve never edits code or files it doesn't own.
+When a problem's cause seems to be in a plugin, a skill, BB itself or a setting, Self improve can work around it with an instruction but can't change that code. The problem view offers **Draft a report to send**: what happens, where, the likely cause, the evidence, any workaround in use and suggested fixes, ready to copy. For a plugin installed from GitHub it also links **Open an issue** in that plugin's repository. `bb self-improve problems --report <id>` prints the same report.
+
+## Fork and fix a built-in plugin
+
+Many plugins that ship with BB are forkable: a copy of the plugin's folder installs, typechecks, tests and builds outside BB's repository (see BB's [forkable plugins](https://github.com/get-bb/bb/blob/main/docs/forkable-plugins.md)). When the cause is one of these, the problem view also offers **Fork and fix**:
+
+1. **Fork locally.** A coding thread in the worker environment fetches the plugin's source at your BB version and checks that it is forkable. If it isn't, the thread stops and says why. Otherwise it copies the plugin to `forks/<plugin>/` as its own git repository and confirms the untouched copy passes its checks.
+2. **Test and iterate.** It makes the fix, adds a test that fails without it, and runs the fork's install, typecheck, tests and plugin build. It reports each round to Self improve. You can open the thread and work with it until the checks pass.
+3. **Choose.** Once the checks pass, pick **Prepare a pull request upstream**: the thread puts the same change on a branch of BB's repository and writes the pull request text, and you push it. Or pick **Keep the fork**: the problem view and Improvements show the commands to use it in place of the built-in, and to switch back.
+
+Self improve never pushes, installs, removes or enables a plugin itself. A kept fork shows a note when BB has updated since it was taken, so you can check whether the built-in still needs the fix.
 
 ## Where things are stored
 

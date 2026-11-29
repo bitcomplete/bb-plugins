@@ -14,6 +14,7 @@ import { redact } from "../src/adapters/privacy.js";
 import { createBuilder } from "../src/build.js";
 import { recoverInterruptedEvaluations } from "../src/evaluation.js";
 import { registerReactive } from "../src/reactive.js";
+import { bindForkThread, forkByThread, listForks } from "../src/forks.js";
 import { createResearch } from "./research.js";
 
 /** Builds the plugin's services and background work and wires them to BB. The returned context is shared by the RPC, agent and CLI modules. */
@@ -51,7 +52,8 @@ export async function createContext(bb: BbPluginApi) {
   chats = new NativeChatManager({ store, sdk: bb.sdk, execution, privacy,
     privacyGeneration: () => privacyGeneration, hooks: { beforeDispatch: async () => {} } });
 
-  const owns = (id: string) => nativeTasks.owns(id) || chats.owns(id);
+  // Fork threads are Self improve's too: never searched for problems, and their messages are always allowed through.
+  const owns = (id: string) => nativeTasks.owns(id) || chats.owns(id) || forkByThread(store, id) !== null;
   let miner: NativeMiner | null = null;
   const getMiner = () => miner ??= new NativeMiner({ store, runner: nativeTasks, execution, privacy,
     privacyGeneration: () => privacyGeneration, owns, timeoutMs: config.taskTimeoutMs });
@@ -63,6 +65,9 @@ export async function createContext(bb: BbPluginApi) {
     bb.realtime.publish("self-improve:changed", {});
     void exporter.flush().then(() => { exportError = null; }, () => { exportError = "Couldn't write the report files in the plugin's data folder; the dashboard is unaffected"; });
   };
+  // The running BB version, to tell when a built-in plugin may have changed since it was forked.
+  let bbVersion: { version: string; commit: string | null } | null = null;
+  void Promise.resolve().then(() => bb.sdk.system.version()).then(v => { bbVersion = { version: v.currentVersion, commit: v.currentCommit ?? null }; }, () => {});
   const research = createResearch({ store, config: () => config, token: () => values.dairToken, signal: stop.signal });
 
   const runtime = new Runtime({ bb, store, config: () => config, privacy, runner: nativeTasks, execution, privacyGeneration: () => privacyGeneration, workers: getMiner,
@@ -107,6 +112,13 @@ export async function createContext(bb: BbPluginApi) {
   });
   bb.experimental_hooks.on("message.dispatch", async context => {
     if (context.thread.originPluginId !== "self-improve" && !owns(context.thread.id)) return { action: "proceed" };
+    if (forkByThread(store, context.thread.id)) return { action: "proceed" };
+    // A fork thread's first message arrives before its spawn returns; it is matched by the fork ID in its metadata.
+    if (context.thread.originPluginId === "self-improve" && !nativeTasks.owns(context.thread.id) && !chats.owns(context.thread.id)) {
+      const metadata = await bb.sdk.threads.getPluginMetadata({ threadId: context.thread.id }).catch(() => null) as { selfImproveForkId?: unknown } | null;
+      const fork = listForks(store).find(f => f.id === metadata?.selfImproveForkId && f.threadId === null);
+      if (fork) { bindForkThread(store, fork.id, context.thread.id); return { action: "proceed" }; }
+    }
     try {
       if (configurationError) return { action: "reject", message: configurationError };
       const task = await nativeTasks.admit(context.thread, {
@@ -139,7 +151,7 @@ export async function createContext(bb: BbPluginApi) {
 
   return {
     bb, store, settings, usage, nativeTasks, chats, services, research,
-    get config() { return config; }, get values() { return values; },
+    get config() { return config; }, get values() { return values; }, get bbVersion() { return bbVersion; },
     get configurationError() { return configurationError; }, get exportError() { return exportError; },
     signal: stop.signal, privacy, clean, owns, changed, refreshExecution, updateConfig,
   };

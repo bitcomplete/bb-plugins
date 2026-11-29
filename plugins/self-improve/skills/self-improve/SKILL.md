@@ -27,7 +27,11 @@ evidence, not isolated proof.
 
 When a problem's cause is in a plugin, skill, BB or a setting, Self improve can only
 work around it with an instruction; the problem view offers a report to send to the
-maintainer. Do not edit other plugins, skills or settings on the owner's behalf.
+maintainer. For a forkable built-in plugin it also offers Fork and fix: a coding
+thread forks the plugin into forks/<plugin>/ in the worker environment, fixes it with
+a regression test and reports each round with self_improve_fork_report. The owner
+then prepares an upstream pull request or keeps the fork. Never push, install,
+remove or enable plugins, and do not edit other plugins, skills or settings in place.
 
 Every agent session is tracked with the tokens and cost BB reports. The only limit
 is how many sessions run at once (`concurrency`). A session with no report yet is

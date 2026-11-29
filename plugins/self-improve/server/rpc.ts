@@ -5,6 +5,8 @@ import type { Problem, Solution, Vote } from "../src/domain/types.js";
 import type { ExecutionSettingsView } from "../src/native-execution.js";
 import { addObjective, setObjectiveFocus } from "../src/objectives.js";
 import { problemReport } from "../src/problem-report.js";
+import { builtinPlugin, bindForkThread, chooseForkOutcome, createFork, forkPrompt, UPSTREAM_PR_MESSAGE } from "../src/forks.js";
+import { nativeExecution } from "../src/native-execution.js";
 import { applyTestedImprovement, setImprovementEnabled, listImprovements } from "../src/improvements.js";
 import { dashboard } from "./dashboard.js";
 import type { Context } from "./wiring.js";
@@ -33,15 +35,18 @@ export async function reportFor(ctx: Context, problemId: string) {
   const { bb, store } = ctx;
   const problem = store.list<Problem>("problems").find(p => p.id === problemId || p.aliases.includes(problemId));
   if (!problem) throw new Error("Problem not found");
-  let sourceUrl: string | null = null;
+  let sourceUrl: string | null = null, builtin: { id: string; name: string } | null = null;
   if (problem.location?.kind === "plugin" && problem.location.name) {
     const plugins = await bb.sdk.plugins.list().catch(() => null) as unknown;
     const rows = Array.isArray(plugins) ? plugins : (plugins as { plugins?: unknown[] } | null)?.plugins ?? [];
     const match = (rows as Array<Record<string, unknown>>).find(p => p.id === problem.location!.name || p.name === problem.location!.name);
     const resolved = match?.resolvedSource as { kind?: string; url?: unknown } | undefined;
     sourceUrl = resolved?.kind === "git" && typeof resolved.url === "string" ? resolved.url : null;
+    // A built-in plugin's source is in get-bb/bb; if it's forkable, the owner can fork and fix it.
+    builtin = builtinPlugin(rows, problem.location.name);
+    if (builtin) sourceUrl = "https://github.com/get-bb/bb";
   }
-  return problemReport({ problem, votes: store.list<Vote>("votes"), solutions: store.list<Solution>("solutions"), applied: listImprovements(store), sourceUrl });
+  return { ...problemReport({ problem, votes: store.list<Vote>("votes"), solutions: store.list<Solution>("solutions"), applied: listImprovements(store), sourceUrl }), problem, builtin };
 }
 
 export function registerRpc(ctx: Context): void {
@@ -58,7 +63,25 @@ export function registerRpc(ctx: Context): void {
           .map(e => ({ id: text(e.id), projectId: text(e.projectId), label: [text(e.name), text(e.kind) || text(e.workspaceKind), text(e.path)].filter(Boolean).join(" · ") || text(e.id) })),
       };
     },
-    problemReport: input => reportFor(ctx, input.problemId),
+    problemReport: async input => { const { problem: _, ...report } = await reportFor(ctx, input.problemId); return report; },
+    forkPlugin: async input => {
+      const { config } = ctx;
+      if (!config.projectId || !config.environmentId || !config.providerId || !config.model) throw new Error("Choose where agent work runs under Execution first");
+      const report = await reportFor(ctx, input.problemId);
+      if (!report.builtin) throw new Error("Only a built-in BB plugin can be forked; use the report for this one");
+      const version = await bb.sdk.system.version().catch(() => null) as { currentVersion?: string; currentCommit?: string | null } | null;
+      const fork = createFork(store, { problem: report.problem, plugin: report.builtin, bbVersion: version?.currentVersion ?? "unknown", bbCommit: version?.currentCommit ?? null }, { kind: "owner", id: "dashboard" });
+      const execution = nativeExecution({ providerId: config.providerId, model: config.model, projectId: config.projectId, environmentId: config.environmentId, permissionMode: config.permissionMode,
+        ...(config.reasoningLevel ? { reasoningLevel: config.reasoningLevel } : {}), ...(config.serviceTier ? { serviceTier: config.serviceTier } : {}) });
+      const thread = await bb.sdk.threads.spawn({ ...execution, prompt: forkPrompt(fork, report), title: `Self improve · Fork and fix ${report.builtin.name}`, parentNotifications: "off", pluginMetadata: { selfImproveForkId: fork.id } });
+      bindForkThread(store, fork.id, thread.id); changed();
+      return { forkId: fork.id, threadId: thread.id };
+    },
+    chooseForkOutcome: async input => {
+      const fork = chooseForkOutcome(store, input.forkId, input.choice, { kind: "owner", id: "dashboard" });
+      if (input.choice === "upstream-pr" && fork.threadId) await bb.sdk.threads.send({ threadId: fork.threadId, mode: "auto", input: [{ type: "text", text: UPSTREAM_PR_MESSAGE(fork), mentions: [] }] });
+      changed(); return fork;
+    },
     applyImprovement: input => { const result = applyTestedImprovement(store, input.solutionId, { kind: "owner", id: "dashboard" }); changed(); return result; },
     setImprovementEnabled: input => { const result = setImprovementEnabled(store, input.solutionId, input.enabled, { kind: "owner", id: "dashboard" }); changed(); return result; },
     setAutoApply: async input => {

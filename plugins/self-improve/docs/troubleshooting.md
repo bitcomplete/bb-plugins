@@ -16,6 +16,8 @@ Start with `bb self-improve doctor` and `bb self-improve status`. A failed or wa
 | **No task-outcome source is connected** | Problems come from thread activity only. To include task history, connect a [task-outcome source](task-outcomes.md). |
 | **This solution has no passing test result to apply** | The fix hasn't passed a test yet. Add development test cases (see [setup](setup.md#test-cases)) and let the builder run. |
 | A fix passed but isn't applied | **Apply tested improvements automatically** is off (apply it under Improvements), you disabled it, or the per-turn limit is full (it shows as waiting). |
+| **Only a built-in BB plugin can be forked** | The plugin was installed from Git or npm. Use the report and issue link instead. |
+| A fork says **This plugin can't be forked** | It isn't on BB's forkable list or doesn't meet the criteria; the fork's thread says why. Use the report instead. |
 | Solution marked **From an earlier version · not applied** | Its record comes from an earlier version of Self improve. It's kept for history and is not added to turns. |
 
 ## Retries

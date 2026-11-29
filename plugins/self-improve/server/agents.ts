@@ -4,6 +4,7 @@ import { modelLedgerRead } from "../src/adapters/privacy.js";
 import type { Problem, Solution } from "../src/domain/types.js";
 import { improvementsForTurn, improvementInstructions, recordImprovementDelivery, projectReceivesImprovements } from "../src/improvements.js";
 import { extractMiningEvent, MINED_TYPES } from "../src/sources.js";
+import { forkByThread, forkResultSchema, recordForkResult } from "../src/forks.js";
 import type { Context } from "./wiring.js";
 
 const idSchema = z.string().min(1).max(200);
@@ -52,7 +53,10 @@ export function registerAgents(ctx: Context): void {
       const last = ordered.at(-1)?.seq, first = ordered[0]?.seq;
       return JSON.stringify({ threadId: input.threadId, events, nextAfterSeq: rows.length === input.limit && last !== undefined ? last : null, previousBeforeSeq: first ?? null });
     } });
+  bb.agents.registerTool({ name: "self_improve_fork_report", description: "Report a round of work on a Self improve fork: passed (all of the fork's checks pass, including the new regression test), failed (still iterating) or not-forkable. Call it after every round.",
+    parameters: forkResultSchema, execute: (input, context) => { const fork = recordForkResult(store, context.threadId, input, clean); changed(); return JSON.stringify({ state: fork.state, rounds: fork.attempts.length }); } });
   bb.agents.configure(context => {
+    if (forkByThread(store, context.thread.id)) return { tools: ["self_improve_fork_report"], skills: [] };
     const chat = chats.get(context.thread.id);
     const task = nativeTasks.get(context.thread.id);
     if (task?.stage === "miner") return { tools: ["self_improve_thread_read"], skills: [] };

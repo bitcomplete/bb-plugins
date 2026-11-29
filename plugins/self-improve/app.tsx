@@ -31,6 +31,8 @@ function SelfImprovePage() {
     dashboard: input => rpc.call("dashboard", input),
     findProblems: input => rpc.call("findProblems", input),
     problemReport: input => rpc.call("problemReport", input),
+    forkPlugin: input => rpc.call("forkPlugin", input),
+    chooseForkOutcome: input => rpc.call("chooseForkOutcome", input),
     applyImprovement: input => rpc.call("applyImprovement", input),
     setImprovementEnabled: input => rpc.call("setImprovementEnabled", input),
     setAutoApply: input => rpc.call("setAutoApply", input),

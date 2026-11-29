@@ -53,8 +53,11 @@ it("requires explicit project context before creating a chat", async () => {
 it("routes the shared provider/model and permission pickers to the worker environment",async()=>{
   const slot=await page();
   // Once set up, execution settings live behind the header's Settings button.
-  expect(slot.queryByTestId("bb-provider-model-picker")).toBeNull();
+  // The panel stays mounted while closed so it opens with its values already loaded.
+  const panel=()=>slot.getByLabelText("Self improve settings") as HTMLElement;
+  await waitFor(()=>expect(panel().hidden).toBe(true));
   fireEvent.click(await slot.findByRole("button",{name:"Settings"}));
+  expect(panel().hidden).toBe(false);
   const picker=await slot.findByTestId("bb-provider-model-picker");
   await waitFor(()=>expect(picker.getAttribute("data-routing-id")).toBe("worker-env"));
   expect(picker.getAttribute("data-routing-kind")).toBe("environment");
