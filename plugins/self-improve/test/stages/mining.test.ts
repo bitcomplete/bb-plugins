@@ -26,6 +26,13 @@ describe("incremental miner", () => {
     expect(calls).toBe(1);
     expect(readLedgers(db).votes).toHaveLength(1);
   });
+  it("stores where the cause seems to be, redacted", async () => {
+    const db = store(), located = analysis(); located.failures[0]!.location = { kind: "plugin", name: "credential-raw-watcher" };
+    await mineBatch({ store: db, sessions: [session()], analyze: async () => located, redact, nowMs: NOW + 100 });
+    expect(readLedgers(db).problems[0]!.location).toEqual({ kind: "plugin", name: "[redacted]-watcher" });
+    const invalid = analysis("event-2"); (invalid.failures[0] as { location?: unknown }).location = { kind: "elsewhere", name: null };
+    await expect(mineBatch({ store: db, sessions: [session("session-one", 2)], analyze: async () => invalid, redact, nowMs: NOW + 200 })).rejects.toThrow(/location/i);
+  });
   it("rejects invented event pointers and wrong vote kinds without advancing that cursor", async () => {
     const db = store();
     await expect(mineBatch({ store: db, sessions: [session()], analyze: async () => analysis("invented-event"), redact, nowMs: NOW + 100 })).rejects.toThrow(/event/i);
