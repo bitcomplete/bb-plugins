@@ -13,6 +13,16 @@ bb plugin build
 
 Tests use SQLite, the SDK's fake host, React Testing Library and deterministic model and network fixtures; none need credentials. `migrations.test.ts` checks the storage migrations against `migrations.snapshot.json`.
 
+## Running your working copy
+
+```sh
+bb plugin remove self-improve                # if it's installed from Git; data and settings are kept
+bb plugin install ./plugins/self-improve     # from the repository root
+bb plugin dev ./plugins/self-improve         # rebuild and reload on every change
+```
+
+When removing a stage, a setting or a stored record kind, keep earlier data loading: migrations are append-only (`migrations.test.ts`), retired configuration keys go in `RETIRED_KEYS` in `src/config.ts`, and queued work for a removed stage is retired at startup (`retireUnknownJobs`).
+
 For an end-to-end check, install the plugin into a BB instance with its own data directory and a dedicated worker environment, and leave scheduling off until you have run a stage by hand.
 
 ## Where things are

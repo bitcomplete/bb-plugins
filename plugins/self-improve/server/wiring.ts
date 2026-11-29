@@ -6,7 +6,7 @@ import { Usage } from "../src/usage.js";
 import { NativeMiner } from "../src/native-miner.js";
 import { NativeChatManager } from "../src/native-chat.js";
 import { nativeExecution } from "../src/native-execution.js";
-import { Services, Deferred } from "../src/services.js";
+import { Services, Deferred, STAGES } from "../src/services.js";
 import { Runtime } from "../src/runtime.js";
 import { syncWorkerPrivacy } from "../src/worker-privacy.js";
 import { Exports, dataDirectory } from "../src/exports.js";
@@ -16,6 +16,25 @@ import { recoverInterruptedEvaluations } from "../src/evaluation.js";
 import { registerReactive } from "../src/reactive.js";
 import { bindForkThread, forkByThread, listForks } from "../src/forks.js";
 import { createResearch } from "./research.js";
+
+type SavedSettings = { config?: string; enabled?: boolean; evaluationSuite?: string };
+const SETTINGS_COPY = "settings-copy";
+function rememberSettings(store: Store, values: SavedSettings): void {
+  store.put(SETTINGS_COPY, "latest", { config: values.config ?? null, enabled: !!values.enabled, evaluationSuite: values.evaluationSuite ?? null });
+}
+/** After a reinstall BB's settings are back at their defaults; if the database has a copy, it is put back. */
+async function restoreSettings<T extends SavedSettings>(store: Store, settings: { experimental_set(v: Record<string, unknown>): Promise<unknown>; get(): Promise<T> }, values: T): Promise<T> {
+  const saved = store.get<{ config: string | null; enabled: boolean; evaluationSuite: string | null }>(SETTINGS_COPY, "latest");
+  let atDefaults = !values.enabled && !values.evaluationSuite;
+  try { atDefaults &&= !values.config || JSON.stringify(JSON.parse(values.config)) === JSON.stringify(defaultConfig()); } catch { atDefaults = false; }
+  const differs = saved && (saved.config !== (values.config ?? null) || saved.enabled !== !!values.enabled || saved.evaluationSuite !== (values.evaluationSuite ?? null));
+  if (saved && atDefaults && differs) {
+    await settings.experimental_set({ ...(saved.config ? { config: saved.config } : {}), enabled: saved.enabled, ...(saved.evaluationSuite ? { evaluationSuite: saved.evaluationSuite } : {}) });
+    values = await settings.get();
+  }
+  rememberSettings(store, values);
+  return values;
+}
 
 /** Builds the plugin's services and background work and wires them to BB. The returned context is shared by the RPC, agent and CLI modules. */
 export async function createContext(bb: BbPluginApi) {
@@ -27,6 +46,9 @@ export async function createContext(bb: BbPluginApi) {
   });
   let values = await settings.get();
   const db = bb.storage.database(); bb.storage.migrate(db, MIGRATIONS); const store = new Store(db);
+  // BB keeps a plugin's database when it is removed and reinstalled, but not its settings. A copy of the settings
+  // lives in the database, so a reinstall picks up where it left off. The DAIR token is a secret and isn't copied.
+  values = await restoreSettings(store, settings, values);
   recoverInterruptedEvaluations(store);
   let config = defaultConfig(), configurationError: string | null = null;
   const applyConfig = () => {
@@ -75,6 +97,8 @@ export async function createContext(bb: BbPluginApi) {
     build: createBuilder({ store, config: () => config, runner: nativeTasks, execution, privacyGeneration: () => privacyGeneration, suite: () => values.evaluationSuite, privacy }),
   });
   const services = new Services(bb, store, runtime.handlers, async () => values.enabled && configurationError === null, changed);
+  // Work queued by an earlier version for something this version no longer does is retired, not left waiting forever.
+  store.retireUnknownJobs(STAGES);
   services.register();
   // Reactive hints coalesce separately from the 15-minute sweep, including after that sweep completed.
   registerReactive({ bb, store, config: () => config, enabled: () => values.enabled && configurationError === null, privacy, redact: clean, owns,
@@ -102,7 +126,7 @@ export async function createContext(bb: BbPluginApi) {
     changed(); void reconcile(); void bb.experimental_hooks.recheck("message.dispatch");
   };
   settings.onChange(next => {
-    values = next; applyConfig(); research.reset();
+    values = next; rememberSettings(store, next); applyConfig(); research.reset();
     refreshExecution();
   });
   bb.onDispose(async () => {

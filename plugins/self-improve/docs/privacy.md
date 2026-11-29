@@ -45,3 +45,5 @@ Self improve adds no tools to its background agents except the read-only thread 
 These contribution rules control this plugin's tools. They do not remove tools supplied by BB, the provider, the workspace or another plugin. The current execution path uses BB threads and existing authentication; it has no private model gateway that filters all tool responses.
 
 Use a dedicated scratch worker environment and a permission mode you trust. Agent sessions run there with that environment's ordinary tools.
+
+A copy of Self improve's settings, including your test cases but not the DAIR token, is kept in its database so a reinstall can restore them.

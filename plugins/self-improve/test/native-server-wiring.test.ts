@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Store } from "../src/store.js";
+import { MIGRATIONS, Store } from "../src/store.js";
 import { dataDirectory } from "../src/exports.js";
 import { describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
@@ -97,6 +97,31 @@ describe("BB-native server wiring", () => {
       await expect(harness.behavior.callRpc("saveTestCases",{cases:[{input:"a",expected:"x"},{input:" A ",expected:"y"}]})).rejects.toThrow(/same input/);
       view=await harness.behavior.callRpc("setDairToken",{token:"secret-token"});
       expect(view.dairTokenSet).toBe(true); expect(JSON.stringify(view)).not.toContain("secret-token");
+    } finally { await harness.lifecycle.dispose(); }
+  });
+
+  it("picks up its settings again after BB removes and reinstalls it, since the database survives", async () => {
+    const config={...defaultConfig(),concurrency:6,redactedNames:["Acme"]};
+    const first=createFakePluginHost({pluginId:"self-improve",settings:{config:JSON.stringify(config),enabled:true,evaluationSuite:'{"id":"x"}'}});
+    let copy:unknown;
+    try { await plugin(first.bb); copy=new Store(first.bb.storage.database()).get("settings-copy","latest"); } finally { await first.harness.lifecycle.dispose(); }
+    expect(copy).toMatchObject({enabled:true,evaluationSuite:'{"id":"x"}'});
+    // A reinstall: same database, settings back at their defaults.
+    const second=createFakePluginHost({pluginId:"self-improve"});
+    try {
+      const db=second.bb.storage.database(); second.bb.storage.migrate(db,MIGRATIONS); new Store(db).put("settings-copy","latest",copy);
+      await plugin(second.bb);
+      expect(JSON.parse((await second.harness.behavior.runCli(["config"])).stdout!)).toMatchObject({concurrency:6,redactedNames:["Acme"]});
+      expect((await second.harness.behavior.callRpc("dashboard",{}) as DashboardData).health.enabled).toBe(true);
+    } finally { await second.harness.lifecycle.dispose(); }
+  });
+
+  it("doesn't bring back old settings you reset on purpose", async () => {
+    const {bb,harness}=createFakePluginHost({pluginId:"self-improve",settings:{config:JSON.stringify({...defaultConfig(),concurrency:6})}});
+    try {
+      await plugin(bb);
+      await harness.behavior.runCli(["config","--value",JSON.stringify(defaultConfig())]);
+      expect(new Store(bb.storage.database()).get<{config:string}>("settings-copy","latest")!.config).toContain('"concurrency": 3');
     } finally { await harness.lifecycle.dispose(); }
   });
 

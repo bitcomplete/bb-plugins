@@ -94,5 +94,10 @@ export class Store {
   runs(): Run[] {
     return (this.db.prepare("SELECT * FROM runs ORDER BY started_at,rowid").all() as Row[]).map(r => ({ id: String(r.id), jobId: String(r.job_id), stage: r.stage as Stage, status: String(r.status), startedAt: Number(r.started_at), endedAt: r.ended_at === null ? null : Number(r.ended_at), counts: JSON.parse(String(r.counts)), errors: JSON.parse(String(r.errors)) }));
   }
+  /** After an update: retires queued work for stages this version no longer has, and revalidation runs (removed). */
+  retireUnknownJobs(stages: readonly string[]): number {
+    const placeholders = stages.map(() => "?").join(",");
+    return this.db.prepare(`UPDATE jobs SET status='retired', lease=NULL WHERE status IN ('queued','running') AND (stage NOT IN (${placeholders}) OR (stage='builder' AND json_extract(input,'$.kind')='revalidation'))`).run(...stages).changes;
+  }
   pending(): Row[] { return this.db.prepare("SELECT id,stage,job_key,status,attempts,available_at FROM jobs WHERE status IN ('queued','running') ORDER BY created_at").all() as Row[]; }
 }

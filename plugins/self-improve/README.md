@@ -28,6 +28,14 @@ Then open **Self improve** in the sidebar and follow **Get started**:
 2. Press **Find problems now**.
 3. Optional: under **Settings**, add test cases so fixes can be tested and applied, and turn on scheduling.
 
+## Update
+
+```sh
+bb plugin update self-improve
+```
+
+Problems, fixes and history live in the plugin's database, which BB keeps even when the plugin is removed. Self improve also keeps a copy of its settings there, so removing and reinstalling it, or switching between a Git install and a local checkout, picks up where it left off. Only the DAIR token has to be entered again.
+
 ## What it uses
 
 Every agent session Self improve starts is recorded against its stage, run and solution with the tokens and cost BB reports. **Tokens used** and **Recent agent work** on the dashboard show what each run used. There are no spending limits. See [what it uses](docs/costs.md).
