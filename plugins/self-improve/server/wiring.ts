@@ -23,6 +23,7 @@ function rememberSettings(store: Store, values: SavedSettings): void {
   store.put(SETTINGS_COPY, "latest", { config: values.config ?? null, enabled: !!values.enabled, evaluationSuite: values.evaluationSuite ?? null });
 }
 /** After a reinstall BB's settings are back at their defaults; if the database has a copy, it is put back. */
+// ponytail: the DAIR token is a secret and isn't copied, so it has to be entered again after a reinstall.
 async function restoreSettings<T extends SavedSettings>(store: Store, settings: { experimental_set(v: Record<string, unknown>): Promise<unknown>; get(): Promise<T> }, values: T): Promise<T> {
   const saved = store.get<{ config: string | null; enabled: boolean; evaluationSuite: string | null }>(SETTINGS_COPY, "latest");
   let atDefaults = !values.enabled && !values.evaluationSuite;
