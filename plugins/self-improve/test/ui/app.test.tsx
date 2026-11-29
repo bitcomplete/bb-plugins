@@ -7,7 +7,7 @@ import { problem, vote } from "../domain/fixtures.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
-const snapshot = (): DashboardData => ({ problems: [problem()], solutions: [], ranking: [], runs: [], versions: {}, health: { enabled: false, issues: [] }, costs: { totals: [] }, votes: [vote()],
+const snapshot = (): DashboardData => ({ problems: [problem()], solutions: [], ranking: [], runs: [], versions: {}, health: { enabled: false, issues: [] }, usage: { total: { agentSessions: 0, chats: 0, tokens: 0, costs: [], unreported: 0 }, recentRuns: [], bySolution: {} }, votes: [vote()],
   setup: { worker: true, model: true, mined: true, scheduled: false, testCases: false, minerQueued: false } });
 async function page(context = { projectId: "project-1" as string | null }, overrides: Record<string, (input: any) => unknown> = {}) {
   const app = await loadPluginApp(() => import("../../app.js"));

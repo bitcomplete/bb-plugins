@@ -13,7 +13,7 @@ describe("persisted configuration recovery", () => {
     try {
       await plugin(bb);
       const dashboard = await harness.behavior.callRpc("dashboard", {}) as DashboardData;
-      expect(dashboard.health.issues).toContain("Invalid configuration");
+      expect(dashboard.health.issues[0]).toMatch(/^Invalid configuration(: not valid JSON| at permissionMode)/);
       const doctor = await harness.behavior.runCli(["doctor"]);
       expect(doctor.exitCode).toBe(0); expect(doctor.stdout).toContain("Invalid configuration");
       expect(doctor.stdout).not.toContain("dummy-one"); expect(doctor.stdout).not.toContain("dummy-two");

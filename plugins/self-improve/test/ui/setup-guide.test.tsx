@@ -31,11 +31,13 @@ it("folds into a quiet Find problems control after setup, and shows when a searc
   expect((screen.getByRole("button", { name: "Looking for problems…" }) as HTMLButtonElement).disabled).toBe(true);
 });
 
-it("shows the execution settings inside the guide only until a worker and model are chosen", () => {
+it("keeps the execution settings in the guide, with their saved confirmation, until Get started is done", () => {
   const settings = <div>Execution settings</div>;
   const { rerender } = render(<SetupGuide data={data({ worker: true })} api={api()} onQueued={() => {}} settings={settings}/>);
   expect(screen.getByText("Execution settings")).toBeTruthy();
   rerender(<SetupGuide data={data({ worker: true, model: true })} api={api()} onQueued={() => {}} settings={settings}/>);
+  expect(screen.getByText("Execution settings")).toBeTruthy();
+  rerender(<SetupGuide data={data({ worker: true, model: true, mined: true })} api={api()} onQueued={() => {}} settings={settings}/>);
   expect(screen.queryByText("Execution settings")).toBeNull();
 });
 

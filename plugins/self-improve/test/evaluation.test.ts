@@ -27,7 +27,7 @@ function context() {
 describe("native development evaluation and historical recovery",()=>{
   it("retains executed development observations without issuing held-out proof",async()=>{
     const {options,store,execute}=context(),result=await evaluateInstruction(options);
-    expect(result).toMatchObject({status:"completed",baselinePassed:0,treatmentPassed:1,evaluationId:null,adoptionGate:{status:"blocked"}});
+    expect(result).toMatchObject({status:"completed",baselinePassed:0,treatmentPassed:1,evaluationId:null});
     expect(execute).toHaveBeenCalledTimes(3);expect(JSON.stringify(execute.mock.calls)).not.toMatch(/sealed input|held-family|HIDDEN/);
     expect(store.list("trusted-evaluations")).toEqual([]);expect(store.list("validated-artifacts")).toEqual([]);expect(store.list("built-artifacts")).toEqual([]);
     expect(store.list("native-evaluation-artifacts")).toHaveLength(1);
@@ -40,13 +40,13 @@ describe("native development evaluation and historical recovery",()=>{
     const first=await evaluateInstruction(options);
     expect(first.artifactId).not.toBeNull();
     const replay=await evaluateInstruction({...options,attemptId:"attempt-two",revision:"revision-two"});
-    expect(replay).toMatchObject({status:"completed",evidenceKind:"exploratory-development-replay",adoptionGate:{status:"blocked"}});
+    expect(replay).toMatchObject({status:"completed",evidenceKind:"exploratory-development-replay"});
     expect(store.list("consumed-evaluation-cases")).toEqual([]);expect(store.list("exposed-evaluation-cases").length).toBeGreaterThan(0);
   });
   it("does not call a net gain with a per-case regression a successful observation",async()=>{
     const {options,store,execute}=context();options.suite.development=[1,2,3].map(n=>({id:`dev-${n}`,familyId:`dev-family-${n}`,input:`case-${n}`,expected:"OK"}));
     execute.mockImplementation(async request=>receipt(request,request.instructions.startsWith("Propose one")?{instruction:"Preserve request data."}:{output:JSON.parse(request.input).input==="case-1"?(request.instructions.includes("Additional instruction:")?"WRONG":"OK"):(request.instructions.includes("Additional instruction:")?"OK":"WRONG")}));
-    expect(await evaluateInstruction(options)).toMatchObject({status:"completed",regressions:1,baselinePassed:1,treatmentPassed:2,observationVerdict:"gain-or-regression-target-not-met",adoptionGate:{status:"blocked"}});
+    expect(await evaluateInstruction(options)).toMatchObject({status:"completed",regressions:1,baselinePassed:1,treatmentPassed:2,observationVerdict:"gain-or-regression-target-not-met"});
     expect(store.list("trusted-evaluations")).toEqual([]);
   });
   it("retains execution failure without exception text, hidden answers, or negative hypothesis evidence",async()=>{

@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { Store, MIGRATIONS } from "../src/store.js";
-import { Runtime, type MinedSessionExposure, type MiningCoverageWindow } from "../src/runtime.js";
+import { Runtime } from "../src/runtime.js";
 import { defaultConfig } from "../src/config.js";
 import type { NativeExecution } from "../src/native-tasks.js";
 import type { StageContext } from "../src/services.js";
@@ -30,17 +30,13 @@ async function prepareResearch(runtime:Runtime,snapshotId:string) {
   for(const stage of ["scout","inventor"] as const)await runtime.handlers[stage](context(stage,{},`${stage}:${snapshotId}`));
 }
 describe("runtime mining coverage", () => {
-  it("does not count capped or partly mined sessions as a favorable denominator", async () => {
+  it("reports a session as incomplete until all its events are analysed", async () => {
     const { store, runtime, config } = setup(); config.maxEventsPerSession = 10;
     const source: SourceResult = { sessions: ["chosen", "capped"].map((id, index) => ({ sessionId: id, threadId: id, taskId: "same-task", day: new Date(NOW).toISOString().slice(0, 10), firstEventAtMs: NOW - 100 + index, originPluginId: null, events: Array.from({ length: 11 }, (_, j) => ({ id: `${id}-${j}`, sequence: j + 1, atMs: NOW - 90 + j, turnIndex: 0, kind: "context" as const, excerpt: "A completed operation" })) })), taskRuns: [], jobRuns: [], sessionMetadata: [], observedThreads: 2, coverage: [{ source: "active-threads", complete: true, reason: null }, { source: "archived-threads", complete: true, reason: null }, { source: "task-identity", complete: true, reason: null }, { source: "thread:chosen", complete: true, reason: null }, { source: "thread:capped", complete: true, reason: null }] };
     mocks.sources.mockResolvedValue(source);
     source.coverage.push({ source: "task-outcomes", complete: false, reason: "structured-task-history-unavailable" });
-    await runtime.handlers.miner(context("miner"));
-    const records = store.list<MinedSessionExposure>("session-exposure");
-    expect(records).toHaveLength(1); expect(records[0]!.sessionId).toBe("chosen"); expect(records[0]!.complete).toBe(false);
-    await runtime.handlers.miner(context("miner", {}, "next-batch"));
-    expect(store.list<MinedSessionExposure>("session-exposure")[0]?.complete).toBe(true);
-    expect(store.get<MiningCoverageWindow>("mining-coverage","next-batch:1")?.complete).toBe(true);
+    expect((await runtime.handlers.miner(context("miner"))).incompleteSessions).toBe(1);
+    expect((await runtime.handlers.miner(context("miner", {}, "next-batch"))).incompleteSessions).toBe(0);
   });
 });
 describe("runtime ranking and restart-safe research", () => {

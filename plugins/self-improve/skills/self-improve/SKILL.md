@@ -12,13 +12,15 @@ turns through the plugin's `agents.configure` hook; nothing is written to disk. 
 can be disabled from the dashboard's Improvements panel, and automatic applying can
 be switched off (`autoApply`).
 
-Inspect state with `bb self-improve doctor`, `status`, `problems`, `solutions` and
-`costs`. Queue work with `bb self-improve run --stage <stage>` (miner,
-problem-ranker, scout, inventor, solution-ranker, builder, verifier) and then read
+Inspect state with `bb self-improve doctor`, `status`, `problems`, `solutions`,
+`improvements` and `costs`. `improvements --apply|--enable|--disable <id>` changes
+one; `config --set key=value` changes a setting; `problems --report <id>` drafts a
+report. Queue work with `bb self-improve run --stage <stage>` (miner,
+problem-ranker, scout, inventor, solution-ranker, builder) and then read
 the run in `status`. Queued is not finished, and a search that finds nothing new can
 be a correct result.
 
-In the editing chat, read before editing and use the audited ledger tools. Do not
+In the editing chat, read before editing and use the Self improve tools. Do not
 change the database directly, invent evidence or results, or edit expected answers
 in test cases. Test results come from ordinary BB threads, so they are exploratory
 evidence, not isolated proof.
@@ -27,8 +29,8 @@ When a problem's cause is in a plugin, skill, BB or a setting, Self improve can 
 work around it with an instruction; the problem view offers a report to send to the
 maintainer. Do not edit other plugins, skills or settings on the owner's behalf.
 
-Every agent session is tracked with the tokens and cost BB reports. Agent work is
-allowed by default; daily caps and spending limits are optional settings. Missing
-cost reports are unknown, not zero.
+Every agent session is tracked with the tokens and cost BB reports. The only limit
+is how many sessions run at once (`concurrency`). A session with no report yet is
+not reported, not zero.
 
 Setup: `docs/setup.md`. Settings: `docs/configuration.md`. Costs: `docs/costs.md`.

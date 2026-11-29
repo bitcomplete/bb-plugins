@@ -23,14 +23,6 @@ import type { NativeEvaluationAttempt } from "./evaluation.js";
 import type { Paper } from "./adapters/types.js";
 
 interface Snapshot { id: string; day: string; atMs: number; ranking: ProblemRanking; problems: Problem[]; focusProblemIds: string[] }
-export interface MinedSessionExposure {
-  sessionId: string; atMs: number; originPluginId: string | null;
-  day: string; taskId: string | null; complete: boolean; observedThroughSequence: number; minedThroughSequence: number;
-  projectId: string | null; model: ModelIdentity | null; minedAtMs: number; policyVersion: "mined-session-day-v1";
-}
-export interface MiningCoverageWindow { id: string; fromMs: number; toMs: number; atMs: number; complete: boolean; policyVersion: "mined-session-day-v1"; reasons: string[] }
-interface SessionMetadata { sessionId: string; day: string; projectId: string | null; providerId: string | null; model: string | null; firstSequence: number; lastSequence: number; complete: boolean; reasons: string[] }
-interface ModelBinding { threadId: string; boundAtMs: number; projectId: string; model: ModelIdentity }
 export interface FocusedSolutionRanking extends RankedSolution { focusPriority: number; qualityScore: number | null; selectionBasis: "owner-focus" | "observed-problem-priority" }
 export interface SolutionAssessment {
   id: string; solutionId: string; snapshotId: string; runId: string; atMs: number; model: ModelIdentity;
@@ -58,8 +50,6 @@ export interface RuntimeOptions {
   dair?: () => PaperSearch | undefined;
   weeklyIssue?: () => Promise<Paper[]>;
   build: (ctx: StageContext, candidate: Solution) => Promise<Record<string, number>>;
-  /** Runs builder jobs queued for a revalidation plan (job input kind "revalidation"). */
-  revalidation?: StageHandler;
 }
 const jobSnapshotSchema=z.object({snapshotId:z.string().min(1),explicitSnapshotId:z.string().min(1).nullable(),stage:z.string().min(1)}).strict();
 const rankingBindingSchema=z.object({taskId:z.string().min(1),runId:z.string().min(1),inputFingerprint:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
@@ -92,9 +82,7 @@ export class Runtime {
       miner: ctx => this.mine(ctx), "problem-ranker": ctx => this.rankProblems(ctx),
       scout: ctx => this.research(ctx, "scout"), inventor: ctx => this.research(ctx, "inventor"),
       "solution-ranker": ctx => this.rankCandidates(ctx),
-      builder: ctx => ctx.job.input.kind === "revalidation" && options.revalidation ? options.revalidation(ctx) : this.build(ctx),
-      // Kept registered so existing schedules and queued jobs settle; it has no work of its own.
-      verifier: async () => ({}),
+      builder: ctx => this.build(ctx),
     };
   }
   get store() { return this.options.store; }
@@ -130,48 +118,14 @@ export class Runtime {
     this.store.put("source-coverage", "latest", { atMs: now, coverage: sources.coverage });
     const selected = selectSessions(sources.sessions, this.store.list<SessionSelection>("mining-selections")).selected;
     const selectedKeys = new Set(selected.map(s => `${s.sessionId}:${s.day}`));
-    const metadata = (sources as typeof sources & { sessionMetadata?: SessionMetadata[] }).sessionMetadata ?? [];
-    const bindings = this.store.list<ModelBinding>("observation-model-bindings");
-    // Mark new/unprocessed deltas incomplete before any model work. Concurrent verification
-    // cannot reuse an older complete denominator while this batch has unseen observations.
-    for (const session of sources.sessions.filter(s => selectedKeys.has(`${s.sessionId}:${s.day}`))) {
-      const key = `${session.sessionId}:${session.day}`, previous = this.store.get<MinedSessionExposure>("session-exposure", key);
-      const observedThroughSequence = Math.max(previous?.observedThroughSequence ?? -1, ...session.events.map(e => e.sequence));
-      const atMs = Math.min(previous?.atMs ?? session.firstEventAtMs, session.firstEventAtMs);
-      const meta = metadata.find(m => m.sessionId === session.sessionId && m.day === session.day);
-      const preceding = bindings.filter(b => b.threadId === session.threadId && b.boundAtMs <= atMs).sort((a,b) => b.boundAtMs-a.boundAtMs)[0];
-      const lastEventAtMs = Math.max(atMs,...session.events.map(e => e.atMs));
-      const fallbackAllowed = !meta || meta.reasons.every(reason => reason === "historical-model-unavailable");
-      const actualModel = meta?.providerId && meta.model ? { provider: meta.providerId, model: meta.model } : fallbackAllowed ? preceding?.model ?? null : null;
-      const bindingChanged = bindings.some(b => b.threadId === session.threadId && b.boundAtMs > atMs && b.boundAtMs <= lastEventAtMs && stableJson(b.model) !== stableJson(actualModel));
-      const model = bindingChanged || previous && (previous.model === null || actualModel && stableJson(previous.model) !== stableJson(actualModel)) ? null : actualModel;
-      const record: MinedSessionExposure = { sessionId: session.sessionId, day: session.day, atMs, originPluginId: session.originPluginId, taskId: session.taskId,
-        observedThroughSequence, minedThroughSequence: previous?.minedThroughSequence ?? -1, complete: false,
-        projectId: meta?.projectId ?? preceding?.projectId ?? previous?.projectId ?? null, model,
-        minedAtMs: previous?.minedAtMs ?? 0, policyVersion: "mined-session-day-v1" };
-      this.store.put("session-exposure", key, record, now);
-    }
     let counts: Awaited<ReturnType<typeof mineBatch>> | null = null;
     let failure: unknown = null;
     try { counts = await mineBatch({ store: this.store, ...sources, sessions: sources.sessions.map(s => ({ ...s, events: s.events.filter(e => e.sequence > (this.store.get<{sequence:number}>("mining-cursors", domainId("cursor", [s.sessionId,s.day]))?.sequence ?? -1)).slice(0, config.maxEventsPerSession) })), nowMs: now, concurrency: config.concurrency, redact: this.clean,
       analyze: (session, events, problems) => this.options.workers().analyze(session, events, problems, { signal: ctx.signal, runId: this.runId(ctx) }),
     }); } catch (error) { failure = error; }
-    let incomplete = 0;
-    for (const session of sources.sessions.filter(s => selectedKeys.has(`${s.sessionId}:${s.day}`))) {
-      const key = `${session.sessionId}:${session.day}`, record = this.store.get<MinedSessionExposure>("session-exposure", key)!;
-      const sequence = this.store.get<{sequence:number}>("mining-cursors", domainId("cursor", [session.sessionId,session.day]))?.sequence ?? -1;
-      const meta = metadata.find(m => m.sessionId === session.sessionId && m.day === session.day);
-      const bindingResolvedModel = !!record.model && !!meta && meta.reasons.every(reason => reason === "historical-model-unavailable");
-      record.minedThroughSequence = sequence; record.complete = sequence >= record.observedThroughSequence && ((meta?.complete ?? true) || bindingResolvedModel);
-      record.minedAtMs = now; if (!record.complete) incomplete++;
-      this.store.put("session-exposure", key, record, now);
-    }
-    const relevant = sources.coverage.filter(c => ["active-threads", "archived-threads", "task-identity"].includes(c.source) || c.source.startsWith("thread:"));
-    const reasons = relevant.filter(c => !c.complete).map(c => `${c.source}:${c.reason ?? "incomplete"}`);
-    if (!["active-threads", "archived-threads", "task-identity"].every(source => relevant.some(c => c.source === source && c.complete))) reasons.push("required-source-coverage-absent");
-    if (incomplete) reasons.push("selected-sessions-not-fully-mined"); if (failure) reasons.push("mining-run-failed");
-    const scan: MiningCoverageWindow = { id: this.runId(ctx), fromMs: Math.max(0,now-lookbackMs), toMs: now, atMs: now, complete: reasons.length === 0, reasons, policyVersion: "mined-session-day-v1" };
-    this.store.put("mining-coverage", scan.id, scan, now);
+    // A session is incomplete when events remain past what was analysed.
+    const incomplete = sources.sessions.filter(s => selectedKeys.has(`${s.sessionId}:${s.day}`) &&
+      (this.store.get<{sequence:number}>("mining-cursors", domainId("cursor", [s.sessionId,s.day]))?.sequence ?? -1) < Math.max(-1, ...s.events.map(e => e.sequence))).length;
     if (failure) throw failure;
     return { ...counts!, coverageGaps: sources.coverage.filter(c => !c.complete).length, incompleteSessions: incomplete };
   }

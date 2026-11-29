@@ -1,31 +1,28 @@
-# When the loop needs attention
+# Troubleshooting
 
-Start with `bb self-improve doctor` and `bb self-improve status` in the intended BB instance. A failed or waiting run lists what to check next to its recorded codes. A quiet ledger can mean no eligible evidence, a deferred prerequisite or a failed run.
+Start with `bb self-improve doctor` and `bb self-improve status`. A failed or waiting run lists what to check next to its codes. An empty dashboard can mean nothing worth recording was found, a step that is waiting on another, or a failed run.
 
-| What you see | What to check |
+| What you see | What to do |
 | --- | --- |
-| **No problems recorded** | Inspect mining coverage, or add an owner problem/goal. A fresh ledger is empty. |
-| **Learning paused** | Scheduled enqueueing is off. Explicit manual requests can still run. |
-| Provider/model missing | Configure the worker project/environment, then use the dashboard's **Execution** pickers. |
-| Authentication failure | Use the selected provider's supported BB sign-in/routing diagnostics. There is no Self improve model API-key pool to repair. |
-| Worker environment missing | Supply real BB project/environment IDs. A directory string alone is not a registered environment. |
-| Unknown native costs not authorized | `budgets.allowUnknown` is set to `false`, which pauses agent work. Remove it or set it to `true`; see [costs](costs.md). |
-| Budget/admission refused | Inspect shared native/chat/detector observations, unknown reports and reservations before raising limits. |
-| Configuration changed while editing | Reload **Execution** settings before saving; do not overwrite newer settings with a stale selection. |
-| Chat became inactive | Reopen it from the ledger after privacy/execution changes. Old history is retained; old tool authorization is not reused. |
-| Native reconciliation pending | BB thread/event access or cleanup needs recovery. Preserve the stored identity; do not create duplicate tasks to hide an uncertain dispatch. |
-| Terminal task history unavailable | Configure a trusted [structured task-outcome producer](task-outcomes.md). A thread error is not authoritative task history. |
-| Awaiting research snapshot | Finish problem ranking, scout and inventor against the same snapshot before ranking solutions. |
-| Paper credibility pending | Required source evidence is missing; unknown citation measures do not satisfy a gate. |
-| No eligible solution | Read assessment reasons, dependencies and prior attempts. |
-| A fix passed but isn't applied | **Apply tested improvements automatically** is off (approve it under Improvements), the fix was disabled, or the per-turn limit is full (it shows as waiting). |
-| Solution marked **From an earlier version · not applied** | Its record comes from an earlier version of Self improve. It is kept for history and is not added to turns. |
+| **Scheduled runs off** | Nothing runs in the background. Turn on **Run scheduled improvements** in Settings → Plugins → Self improve, or press **Find problems now**. |
+| **Invalid configuration at …** | The saved `config` has a bad value at that field. Fix it in the settings editor or with `bb self-improve config --set field=value`. |
+| **Choose where agent work runs under Execution first** | Pick a project, environment, provider and model under **Execution**. |
+| **Configuration changed; reload execution settings before saving** | The settings changed elsewhere since you opened them. Refresh and save again. |
+| **Self improve couldn't check on its agent sessions** | BB didn't answer when Self improve checked its sessions. It retries every minute; if it stays, check that BB is running normally. |
+| **Couldn't write the report files in the plugin's data folder** | The files in the data folder are copies; the dashboard is unaffected. Check the folder's disk space and permissions. |
+| **This Self improve chat has ended** | Execution or privacy settings changed. Open a new chat from the problem or solution; the old one's history is kept. |
+| **Last search … found nothing new** | The search ran and found no failures worth recording. That can be the right answer. |
+| **N long threads were only partly read** | The search reached its limit for those threads; the rest is read on the next search. |
+| **No task-outcome source is connected** | Problems come from thread activity only. To include task history, connect a [task-outcome source](task-outcomes.md). |
+| **This solution has no passing test result to apply** | The fix hasn't passed a test yet. Add development test cases (see [setup](setup.md#test-cases)) and let the builder run. |
+| A fix passed but isn't applied | **Apply tested improvements automatically** is off (apply it under Improvements), you disabled it, or the per-turn limit is full (it shows as waiting). |
+| Solution marked **From an earlier version · not applied** | Its record comes from an earlier version of Self improve. It's kept for history and is not added to turns. |
 
-## Recover without losing attribution
+## Retries
 
-BB owns supported provider retries and account failover. Self improve retains native task/thread identities and reported usage. A timeout or lost spawn acknowledgement does not prove no work ran. Reconciliation should recover that identity before another attempt is authorized.
+BB handles provider retries and account failover. If BB doesn't confirm that an agent session started, Self improve checks again before starting another, so the same work isn't run twice.
 
-Optional Laya failure should not disable periodic mining. Diagnose the detector separately; enabling it does not make its infrastructure free.
+If the optional Laya detector fails, the 15-minute search still runs.
 
 ## Share a useful report
 

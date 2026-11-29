@@ -7,7 +7,7 @@
   "engines": { "bb": ">=0.49", "bbPluginSdk": ">=0.6.132" },
   "bb": {
     "name": "Self improve",
-    "description": "Evidence-led improvement: problems, experiments, proven solutions and their costs.",
+    "description": "Problems found in your threads, the fixes tested for them, and the improvements applied.",
     "branding": { "icon": "./icons/self-improve.svg" },
     "server": "./server.ts",
     "app": "./app.tsx",

@@ -39,6 +39,14 @@ export function applyImprovement(store: Store, input: { solutionId: string; arti
   });
 }
 
+/** Applies the latest passing test result for a solution on the owner's request (when automatic applying is off, or for a newer revision). */
+export function applyTestedImprovement(store: Store, solutionId: string, actor: Actor): AppliedImprovement {
+  const decision = store.list<{ solutionId: string; attemptId: string; status: string; artifactId: string | null }>("build-decisions")
+    .filter(d => d.solutionId === solutionId && d.artifactId && (d.status === "passed-awaiting-apply" || d.status === "applied")).at(-1);
+  if (!decision?.artifactId) throw new Error("This solution has no passing test result to apply");
+  return applyImprovement(store, { solutionId, artifactId: decision.artifactId, attemptId: decision.attemptId, source: "owner" }, actor);
+}
+
 /** Enables or disables an applied improvement from the next turn on. History is kept in the audit log. */
 export function setImprovementEnabled(store: Store, solutionId: string, enabled: boolean, actor: Actor, now = Date.now()): AppliedImprovement {
   return store.transaction(() => {

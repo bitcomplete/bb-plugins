@@ -16,7 +16,7 @@ Before candidate ranking, instruction proposal, risk review and model-change rea
 
 Ledger chat reads also apply the current privacy policy to a fresh structured copy, including notes and audit snapshots. Edit references and public citations remain exact; a reference that conflicts with the policy stops that read. Changing privacy rules revokes affected worker and ledger-chat authorization. The plugin rejects subsequent requests through its dispatch hook and attempts to stop/archive the affected threads. Reopen a chat from the ledger for a fresh conversation. Old history remains; stop/archive can require recovery, and BB operations outside the hook are not a global execution barrier. Pending miner results may still be recovered locally and revalidated before use.
 
-Revalidation test cases, including their expected answers, are stored as you wrote them and are sent to the model only as the case input; expected answers never are. Agent threads with shell access, such as the editing chat or a test run under a permissive worker permission mode, can call Self improve's owner actions through `bb plugin rpc call` and read its data, including expected answers. BB does not yet tell a plugin whether a call came from the app or from inside a thread. Choose a worker permission mode you trust for revalidation. Model answers are not stored: each run keeps a SHA-256 fingerprint of the answer and whether it matched. A short answer such as `42` can be recovered from its fingerprint by anyone who can read the plugin's database.
+Development test cases are kept in a secret setting. A test thread receives each case's input; the expected answer is compared on the server and never sent. Agent threads with shell access, such as the editing chat or a test run under a permissive worker permission mode, can call Self improve's owner actions through `bb plugin rpc call` and read its data. BB does not yet tell a plugin whether a call came from the app or from inside a thread, so choose a worker permission mode you trust.
 
 Your test cases are stored exactly as you wrote them. Only development cases are sent to test threads, as case inputs; expected answers stay on the server. Test threads can see ordinary BB and workspace context, so keep private material out of worker environments.
 
@@ -40,7 +40,7 @@ The dashboard inherits the selected chat thread's permissions. It does not prese
 
 ## Plugin permissions are not global tool isolation
 
-Self improve contributes no ledger tools to its autonomous workers. For an authorized ledger chat, it contributes `self_improve_read` and `self_improve_edit`, plus the revalidation draft tools for a chat opened on a solution. Those tools paginate reads and limit edits to permitted fields and notes. They cannot change test results or applied improvements.
+Self improve adds no tools to its background agents except the read-only thread reader its search uses. An editing chat gets `self_improve_read` and `self_improve_edit`. Those tools page their reads and can change only labels and notes. They cannot change test results or applied improvements.
 
 These contribution rules control this plugin's tools. They do not remove tools supplied by BB, the provider, the workspace or another plugin. The current execution path uses BB threads and existing authentication; it has no private model gateway that filters all tool responses.
 

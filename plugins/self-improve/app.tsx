@@ -28,13 +28,6 @@ function SelfImprovePage() {
     previousConnection.current = connection;
   }, [connection, refresh]);
   const api = useMemo<Required<DashboardApi>>(() => ({
-    revalidationOverview: input => rpc.call("revalidationOverview", input),
-    revalidationPlan: input => rpc.call("revalidationPlan", input),
-    editRevalidationDraft: input => rpc.call("editRevalidationDraft", input),
-    freezeRevalidation: input => rpc.call("freezeRevalidation", input),
-    queueRevalidation: input => rpc.call("queueRevalidation", input),
-    cancelRevalidation: input => rpc.call("cancelRevalidation", input),
-    startRevalidationChat: input => rpc.call("startRevalidationChat", input),
     dashboard: input => rpc.call("dashboard", input),
     findProblems: input => rpc.call("findProblems", input),
     problemReport: input => rpc.call("problemReport", input),

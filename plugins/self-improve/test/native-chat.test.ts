@@ -148,14 +148,9 @@ describe("native ledger chat", () => {
     expect(second).toEqual(first); expect(first).toMatchObject({ requests: 1, rootTurns: 1, completedRootTurns: 1, countsCaughtUp: true, billingCompleteness: "unknown" });
     expect(first.usage.sessions[0]).toMatchObject({ tokens: { totalTokens: 150 }, cost: { amount: 1.5, currency: "USD" } });
     expect(first.requestEvents).toEqual([{ requestId: "req-1", atMs: 1001, turnId: null }]); expect(first.costObservations).toHaveLength(2);
-    expect(f.manager.observations()[0]).toMatchObject({ requests: [{ requestId: "req-1", atMs: 1001 }], turns: [{ turnId: "turn-1", atMs: 1002, completed: true }], costObservations: [
-      { eventId: "event-7", sequence: 7, atMs: 1007, providerSessionId: "session", cost: { amount: 1, currency: "USD" } },
-      { eventId: "event-8", sequence: 8, atMs: 1008, providerSessionId: "session", cost: { amount: 1.5, currency: "USD" } },
-    ] });
     expect(JSON.stringify(f.store.list("native-chat-events"))).not.toContain("private message");
     f.events.get(threadId)!.push(event(9, "thread/contextWindowUsage/updated", { providerThreadId: "new-session", contextWindowUsage: {} }));
     expect((await f.manager.collect(threadId)).usage.sessions[1]!.cost).toBeNull();
-    expect(f.manager.observations()[0]!.costObservations.at(-1)!.cost).toBeNull();
     expect(f.store.list("native-accounting-tasks")).toEqual([]);
   });
 
@@ -164,7 +159,7 @@ describe("native ledger chat", () => {
     f.execution({ model: "" });
     expect(f.manager.owns(threadId)).toBe(true); expect(f.manager.get(threadId)?.active).toBe(false);
     await f.manager.reconcile();
-    expect(f.manager.get(threadId)?.state).toBe("revoked"); expect(f.manager.observations()[0]?.threadId).toBe(threadId);
+    expect(f.manager.get(threadId)?.state).toBe("revoked"); expect(f.manager.conversations()[0]?.threadId).toBe(threadId);
     await expect(f.manager.chat(run)).rejects.toThrow("native-chat-execution-invalid");
   });
 
@@ -175,7 +170,7 @@ describe("native ledger chat", () => {
     f.events.set(first.threadId, [row(first.threadId)]); f.events.set(second.threadId, [row(second.threadId)]);
     expect(await f.manager.reconcileUsage({ maxChats: 1 })).toMatchObject({ checked: 1, pending: 1 });
     f.restart(); expect(await f.manager.reconcileUsage({ maxChats: 1 })).toEqual({ checked: 1, pending: 0 });
-    expect(f.manager.observations().every(chat => chat.usage.sessions[0]?.cost?.amount === 2)).toBe(true);
+    expect(f.manager.conversations().every(chat => chat.usage.sessions[0]?.cost?.amount === 2)).toBe(true);
     expect(f.methods.spawn).toHaveBeenCalledTimes(2);
     await expect(f.manager.reconcileUsage({ maxChats: 101 })).rejects.toThrow("native-chat-reconcile-limit-invalid");
   });

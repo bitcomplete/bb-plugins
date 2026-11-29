@@ -35,7 +35,7 @@
 [data-bb-plugin="self-improve"] .si-badge-good { background: var(--si-accent-soft); color: var(--si-accent); }
 [data-bb-plugin="self-improve"] .si-badge-warn { background: color-mix(in srgb,var(--si-warn) 10%,transparent); color: var(--si-warn); }
 [data-bb-plugin="self-improve"] .si-badge-bad { background: color-mix(in srgb,var(--si-bad) 10%,transparent); color: var(--si-bad); }
-[data-bb-plugin="self-improve"] .si-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border: 1px solid var(--si-border); border-radius: 14px; background: var(--si-card); margin-bottom: 26px; }
+[data-bb-plugin="self-improve"] .si-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); border: 1px solid var(--si-border); border-radius: 14px; background: var(--si-card); margin-bottom: 26px; }
 [data-bb-plugin="self-improve"] .si-metrics > div { padding: 20px 22px; min-width: 0; }
 [data-bb-plugin="self-improve"] .si-metrics > div + div { border-left: 1px solid var(--si-border); }
 [data-bb-plugin="self-improve"] .si-metric-label { color: var(--si-muted); display: flex; align-items: center; gap: 7px; font-size: 12px; }

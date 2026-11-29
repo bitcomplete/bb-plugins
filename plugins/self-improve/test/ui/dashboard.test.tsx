@@ -12,7 +12,7 @@ function data(): DashboardData {
   const active = { ...solution("s-active"), status: "proven" as const, candidateState: "built" as const };
   const draft = { ...solution("s-draft"), title: "Check retry inputs", candidateState: "eligible" as const };
   return { problems: [p], solutions: [active, draft], ranking: [], runs: [], versions: { "solutions:s-active": 4 },
-    health: { enabled: true, issues: [] }, costs: { totals: [{ currency: "USD", reportedMicros: 0, estimatedMicros: 1_250_000, unknownAttempts: 2, attempts: 3 }] }, votes: [vote()] };
+    health: { enabled: true, issues: [] }, usage: { total: { agentSessions: 3, chats: 0, tokens: 1_250_000, costs: [], unreported: 0 }, recentRuns: [], bySolution: { "s-active": { agentSessions: 2, chats: 0, tokens: 4_000, costs: [{ currency: "USD", micros: 30_000 }], unreported: 1 } } }, votes: [vote()] };
 }
 function setup(snapshot = data(), overrides: Partial<DashboardApi> = {}, projectId: string|null = "project-1") {
   const api: DashboardApi = { dashboard: vi.fn(async () => snapshot), startChat: vi.fn(async () => ({ threadId: "chat-1" })), createObjective: vi.fn(async () => ({ id: "p-new" })), ...overrides };
@@ -20,9 +20,9 @@ function setup(snapshot = data(), overrides: Partial<DashboardApi> = {}, project
   return api;
 }
 it("shows an honest first-run state with no invented findings", async () => {
-  setup({ ...data(), problems: [], solutions: [], costs: { totals: [] } });
+  setup({ ...data(), problems: [], solutions: [], usage: { total: { agentSessions: 0, chats: 0, tokens: 0, costs: [], unreported: 0 }, recentRuns: [], bySolution: {} } });
   await screen.findByText("No problems recorded yet");
-  expect(screen.getByText("No cost records yet")).toBeTruthy();
+  expect(screen.getByText("0 agent sessions")).toBeTruthy();
   expect(screen.queryByText("Retain request payload across retry")).toBeNull();
 });
 it("explores real symptom evidence and linked solutions across tabs", async () => {
@@ -33,11 +33,11 @@ it("explores real symptom evidence and linked solutions across tabs", async () =
   fireEvent.click(screen.getByRole("button", { name: "View solution Retain request payload across retry" }));
   expect(screen.getByRole("tab", { name: /Solutions/ }).getAttribute("aria-selected")).toBe("true");
   expect(screen.getByRole("heading", { name: "Retain request payload across retry" })).toBeTruthy();
-  expect(screen.getByText("2 unknown cost records")).toBeTruthy();
+  expect(screen.getByText("4k tokens across 2 agent sessions; the provider reported 0.03 USD. 1 hasn't reported yet.")).toBeTruthy();
 });
 it("filters text and distinguishes an empty filter from an empty ledger", async () => {
   setup(); await screen.findByRole("button", { name: /Open problem/ });
-  fireEvent.change(screen.getByRole("searchbox", { name: "Search ledgers" }), { target: { value: "not present" } });
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search problems and solutions" }), { target: { value: "not present" } });
   expect(screen.getByText("No matches")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
   expect(screen.getByRole("button", { name: /Open problem/ })).toBeTruthy();
@@ -78,8 +78,8 @@ it("records a manually entered optimization goal with an explicit metric and pri
   fireEvent.change(screen.getByLabelText("Metric name"), { target: { value: "Feedback time in seconds" } });
   fireEvent.change(screen.getByLabelText("Unit"), { target: { value: "seconds" } });
   fireEvent.change(screen.getByLabelText("Target"), { target: { value: "30" } });
-  fireEvent.click(screen.getByRole("button", { name: "Add to ledger" }));
-  await screen.findByText("Added to the ledger. It is ready to explore.");
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
+  await screen.findByText("Added. You can explore it now.");
   expect(api.createObjective).toHaveBeenCalledExactlyOnceWith({ requestId: expect.any(String), kind: "goal", title: "Faster feedback", description: "Reduce time to run the targeted tests.", priority: "focus", metric: { name: "Feedback time in seconds", unit: "seconds", target: 30, direction: "lower" } });
 });
 it("preserves a failed objective draft for correction", async () => {
@@ -87,7 +87,7 @@ it("preserves a failed objective draft for correction", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Add problem / goal" }));
   fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Keep this draft" } });
   fireEvent.change(screen.getByLabelText("Description"), { target: { value: "A useful improvement" } });
-  fireEvent.click(screen.getByRole("button", { name: "Add to ledger" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add" }));
   await screen.findByText("Ledger is busy");
   expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Keep this draft");
 });
@@ -103,7 +103,7 @@ it("shows an owner goal's title and target without creating observed votes", asy
   const snapshot = data(); snapshot.votes = [];
   snapshot.objectives = [{id:"objective-1",problemId:"p-a",kind:"goal",title:"Faster feedback",description:"Reduce the wait for targeted tests",metric:{name:"Feedback time",unit:"seconds",target:30,direction:"lower"},focus:{priority:5}}];
   setup(snapshot);
-  fireEvent.change(await screen.findByRole("searchbox", { name: "Search ledgers" }), { target: { value: "Faster feedback" } });
+  fireEvent.change(await screen.findByRole("searchbox", { name: "Search problems and solutions" }), { target: { value: "Faster feedback" } });
   fireEvent.click(screen.getByRole("button", { name: "Open problem Faster feedback" }));
   expect(screen.getByText("Owner optimization goal")).toBeTruthy();
   expect(screen.getByText("Target 30 seconds · lower is better")).toBeTruthy();
@@ -117,20 +117,12 @@ it("opens ledger chat in the configured worker project from a projectless naviga
   await screen.findByTestId("native-chat");
   expect(api.startChat).toHaveBeenCalledExactlyOnceWith({kind:"problem",id:"p-a",projectId:"configured-worker-project"});
 });
-it("includes unknown infrastructure costs without labeling them as model attempts", async () => {
-  const snapshot=data(); snapshot.costs.totals[0]!.unknownExternalCosts=3;
-  setup(snapshot);
-  await screen.findByText("5 unknown cost records");
-  expect(screen.queryByText(/5 attempts/)).toBeNull();
-  expect(screen.getByText(/Owner-reported charges \+ estimates/)).toBeTruthy();
+it("leads with tokens used rather than an empty cost", async () => {
+  setup(data());
+  expect(await screen.findByText("Tokens used")).toBeTruthy();
+  expect(screen.getByText("1.3M")).toBeTruthy();
+  expect(screen.getByText("Scheduled runs on")).toBeTruthy();
 });
-it("shows unmetered research requests separately from monetary totals", async () => {
-  const snapshot=data();snapshot.costs.unmeteredAccessRequests=3;setup(snapshot);
-  await screen.findByText("3 research access requests without per-request prices");
-  expect(screen.getByText("$1.25")).toBeTruthy();
-  expect(screen.getByText("2 unknown cost records")).toBeTruthy();
-});
-
 it("resolves chat again when reopening so a revoked cached thread is not reused", async () => {
   const startChat = vi.fn<DashboardApi["startChat"]>().mockResolvedValueOnce({ threadId: "old-policy-chat" }).mockResolvedValueOnce({ threadId: "current-policy-chat" });
   setup(data(), { startChat });
@@ -237,20 +229,11 @@ it("shows only the selected solution's portability declaration without combining
   expect(second.queryByText("Original variant scope")).toBeNull();
 });
 
-it("includes retained aliases once in the displayed solution cost without changing original attribution", async () => {
-  const snapshot=data(); snapshot.solutions[0]!.aliases=["old","old"];
-  snapshot.costs.events=[
-    {solutionId:"s-active",currency:"USD",amountMicros:1_000_000,basis:"reported",status:"completed"},
-    {solutionId:"old",currency:"USD",amountMicros:2_000_000,basis:"estimated",status:"completed"},
-    {solutionId:"old",currency:"USD",amountMicros:null,basis:"unknown",status:"failed"},
-    {solutionId:"s-draft",currency:"USD",amountMicros:50_000_000,basis:"reported",status:"completed"},
-  ];
-  const original=structuredClone(snapshot.costs.events); setup(snapshot);
+it("shows what a solution's work used, including its earlier IDs", async () => {
+  const snapshot=data(); snapshot.solutions[0]!.aliases=["old"]; setup(snapshot);
   fireEvent.click(await screen.findByRole("tab",{name:/Solutions/}));
   fireEvent.click(screen.getByRole("button",{name:/Open solution Retain/}));
-  const section=screen.getByRole("heading",{name:"Cost of this solution"}).closest("section")!;
-  expect(within(section).getByText(/Includes retained solution aliases/)).toBeTruthy();
-  expect(within(section).getByText(new Intl.NumberFormat(undefined,{style:"currency",currency:"USD"}).format(3))).toBeTruthy();
-  expect(within(section).getByText(/1 unknown/)).toBeTruthy();
-  expect(snapshot.costs.events).toEqual(original);
+  const section=screen.getByRole("heading",{name:"What it used"}).closest("section")!;
+  expect(within(section).getByText(/4k tokens across 2 agent sessions/)).toBeTruthy();
+  expect(within(section).getByText(/earlier IDs/)).toBeTruthy();
 });

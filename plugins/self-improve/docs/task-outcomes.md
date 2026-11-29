@@ -2,7 +2,7 @@
 
 A thread can fail while its task remains open. A task can be blocked without any thread crashing. Those are different facts, so Self improve does not translate thread status into a failed or blocked task.
 
-The default BB task listing does not provide the complete structured history this miner needs. Without a configured producer, doctor reports **terminal task history is unavailable**. Thread evidence can still be mined, but the missing task coverage stays visible.
+The default BB task listing does not provide the complete structured history this miner needs. Without a configured producer, the dashboard notes that **no task-outcome source is connected**. Thread evidence can still be mined, but the missing task coverage stays visible.
 
 ## Configure an installed producer
 
@@ -17,7 +17,7 @@ Add a `taskOutcomeSource` object to your ordinary plugin configuration:
 }
 ```
 
-This is a configuration fragment; preserve your model, scope and budget settings when updating the complete config. The producer must be an installed, trusted plugin that owns an authoritative history of task runs. Self improve calls its **public SDK RPC**, not BB's private database or a guessed endpoint. It cannot name Self improve itself as the producer.
+Set it with `bb self-improve config --set 'taskOutcomeSource={"pluginId":"your-task-history-plugin","method":"taskOutcomes"}'`, which keeps the rest of your configuration. The producer must be an installed, trusted plugin that owns an authoritative history of task runs. Self improve calls its **public SDK RPC**, not BB's private database or a guessed endpoint. It cannot name Self improve itself as the producer.
 
 After configuring the source, run a miner pass and inspect `bb self-improve doctor`. Its `task-outcomes` coverage entry shows whether the producer supplied complete history or which bounded validation check failed.
 

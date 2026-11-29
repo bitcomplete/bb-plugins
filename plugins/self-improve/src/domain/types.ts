@@ -1,6 +1,6 @@
 /** Persisted domain records. Times are Unix milliseconds; calendar days are explicit YYYY-MM-DD values. */
 export type VoteKind = "owner_correction" | "failed_task" | "blocked_task" | "failed_job" | "task_looped" | "tool_error" | "tool_retry";
-export type Stage = "miner" | "problem-ranker" | "scout" | "inventor" | "solution-ranker" | "builder" | "verifier";
+export type Stage = "miner" | "problem-ranker" | "scout" | "inventor" | "solution-ranker" | "builder";
 export type EvidencePointer =
   | { kind: "thread"; threadId: string; sessionId: string; turnIndex: number; eventId: string; taskId?: string }
   | { kind: "task"; taskId: string; runId: string }

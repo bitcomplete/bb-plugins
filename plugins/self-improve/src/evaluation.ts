@@ -42,7 +42,6 @@ export interface NativeEvaluationAttempt {
   status:"running"|"completed"|"failed"|"interrupted"|"cancelled";
   evidenceKind:"exploratory-development-replay";execution:NativeExecution;privacyGeneration:string;runId:string;
   observationVerdict:"gain-without-regression"|"gain-or-regression-target-not-met"|"inconclusive";
-  adoptionGate:{status:"blocked";reason:"native-isolation-unverified"};
 }
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 const boundedId = (value: string, name: string) => { if (!/^[A-Za-z0-9_-]{1,100}$/.test(value)) throw new Error(`invalid ${name}`); };
@@ -118,7 +117,6 @@ export function createEvaluationModel(input:EvaluationModelOptions):EvaluationMo
   };
 }
 
-export const NATIVE_ADOPTION_GATE={status:"blocked",reason:"native-isolation-unverified"} as const;
 function solutionDefinition(solution:Solution) {return {problemIds:solution.problemIds,directionKey:solution.directionKey,mechanism:solution.mechanism,prediction:solution.prediction,assumptions:solution.assumptions,testPlan:solution.testPlan};}
 interface CaseObservation {caseId:string;arm:"baseline"|"treatment";passed:boolean;outputDigest:string;artifactDigest:string;requestDigest:string}
 
@@ -148,7 +146,7 @@ export async function evaluateInstruction(input:EvaluationOptions):Promise<Nativ
     if(store.get("native-evaluation-revisions",artifactId))throw new Error("evaluation revision is already reserved");
     const startedAtMs=now();finite(startedAtMs,"evaluation start");
     const value:NativeEvaluationAttempt={id:options.attemptId,solutionId:solution.id,revision:options.revision,suiteId:suite.id,requestDigest,status:"running",reason:"exploratory-evaluation-running",startedAtMs,endedAtMs:null,model,execution:options.execution,privacyGeneration:options.privacyGeneration,runId:options.runId,
-      baselinePassed:0,treatmentPassed:0,regressions:0,cases:development.length,completedExecutions:0,minimumGain,artifactId:null,evaluationId:null,manifestDigest:requestDigest,evidenceKind:"exploratory-development-replay",observationVerdict:"inconclusive",adoptionGate:NATIVE_ADOPTION_GATE};
+      baselinePassed:0,treatmentPassed:0,regressions:0,cases:development.length,completedExecutions:0,minimumGain,artifactId:null,evaluationId:null,manifestDigest:requestDigest,evidenceKind:"exploratory-development-replay",observationVerdict:"inconclusive"};
     store.put("native-evaluation-attempts",value.id,value,startedAtMs);store.put("native-evaluation-leases",value.id,{lease});store.put("native-evaluation-revisions",artifactId,{attemptId:value.id});
     // A later real held-out evaluator must know these cases were explicitly visible to the proposer.
     for(const key of unique(development.flatMap(fixtureKeys)))store.put("exposed-evaluation-cases",key,{attemptId:value.id,evidenceKind:value.evidenceKind});

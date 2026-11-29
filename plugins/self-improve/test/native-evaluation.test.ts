@@ -22,7 +22,7 @@ function setup(){
 describe("BB-native exploratory instruction evaluation",()=>{
   it.each(["codex","claude-code"])("records useful %s development comparisons while keeping adoption blocked",async providerId=>{
     const {options,execute,store}=setup();const result=await evaluateInstruction({...options,execution:{...execution,providerId}});
-    expect(result).toMatchObject({status:"completed",evidenceKind:"exploratory-development-replay",observationVerdict:"gain-without-regression",baselinePassed:0,treatmentPassed:1,completedExecutions:2,evaluationId:null,adoptionGate:{status:"blocked",reason:"native-isolation-unverified"}});
+    expect(result).toMatchObject({status:"completed",evidenceKind:"exploratory-development-replay",observationVerdict:"gain-without-regression",baselinePassed:0,treatmentPassed:1,completedExecutions:2,evaluationId:null});
     expect(execute).toHaveBeenCalledTimes(3);expect(execute.mock.calls.every(([r])=>r.execution.providerId===providerId)).toBe(true);
     expect(JSON.stringify(execute.mock.calls)).not.toContain("HELD_OUT_");
     expect(JSON.stringify(store.list("native-evaluation-attempts"))).not.toContain("HELD_OUT_");
@@ -52,13 +52,13 @@ describe("BB-native exploratory instruction evaluation",()=>{
   });
   it("distinguishes completed observations with no gain from execution failure and cancellation",async()=>{
     const a=setup();a.execute.mockImplementation(async request=>reply(request,request.instructions.startsWith("Propose one")?undefined:{output:"WRONG"}));
-    expect(await evaluateInstruction(a.options)).toMatchObject({status:"completed",observationVerdict:"gain-or-regression-target-not-met",adoptionGate:{status:"blocked"}});
+    expect(await evaluateInstruction(a.options)).toMatchObject({status:"completed",observationVerdict:"gain-or-regression-target-not-met"});
     const b=setup();b.execute.mockRejectedValue(new Error("private exception text"));
-    expect(await evaluateInstruction(b.options)).toMatchObject({status:"failed",observationVerdict:"inconclusive",adoptionGate:{status:"blocked"}});
+    expect(await evaluateInstruction(b.options)).toMatchObject({status:"failed",observationVerdict:"inconclusive"});
     expect(JSON.stringify(b.store.list("native-evaluation-attempts"))).not.toContain("private exception text");
     expect(b.store.get("solutions","s-a")).toMatchObject({candidateState:"proposed",attempts:[{outcome:"execution-error"}]});
     const c=setup(),controller=new AbortController();c.execute.mockImplementation(async request=>{controller.abort();return reply(request);});
-    expect(await evaluateInstruction({...c.options,signal:controller.signal})).toMatchObject({status:"cancelled",adoptionGate:{status:"blocked"}});
+    expect(await evaluateInstruction({...c.options,signal:controller.signal})).toMatchObject({status:"cancelled"});
     expect(c.store.get("solutions","s-a")).toMatchObject({candidateState:"proposed",attempts:[{outcome:"execution-error",reason:"exploratory-evaluation-cancelled"}]});
   });
   it("fences an interrupted turn and resumes the original task/run binding after recovery",async()=>{

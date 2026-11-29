@@ -36,7 +36,7 @@ export function SetupGuide({ data, api, onQueued, settings }: { data: DashboardD
     { done: setup.model, title: "Choose a provider and model", detail: "Also under Execution. Agent work uses your existing BB sign-in." },
     { done: setup.mined, title: "Find problems", detail: "Looks through the last two days of your BB threads for failures and corrections worth learning from.", action: findButton(true) },
     { done: setup.scheduled, optional: true, title: "Keep looking automatically", detail: "Turn on “Run scheduled improvements” in Settings → Plugins → Self improve to look every 15 minutes and run research and ranking daily." },
-    { done: setup.testCases, optional: true, title: "Add development test cases", detail: "Builds need test cases (the evaluationSuite setting) to try candidate fixes." },
+    { done: setup.testCases, optional: true, title: "Add development test cases", detail: "Fixes are tested, and then applied, only once you add some: inputs with the exact answer you expect. Add them under Development evaluation suite in Settings → Plugins → Self improve." },
   ];
   const required = steps.filter(s => !s.optional), status = message || searchStatus(setup);
   if (required.every(s => s.done)) {
@@ -48,7 +48,8 @@ export function SetupGuide({ data, api, onQueued, settings }: { data: DashboardD
       <span aria-hidden="true">{s.done ? "✓" : "○"}</span>
       <div><strong>{s.title}{s.optional ? " (optional)" : ""}</strong><p>{s.detail}</p>{!s.done && s.action}</div>
     </li>)}</ol>
-    {!ready && settings && <div className="si-setup-settings">{settings}</div>}
+    {/* Execution stays here, with its saved confirmation, until Get started is done; then it moves behind Settings. */}
+    {settings && <div className="si-setup-settings">{settings}</div>}
     {status && <p role="status">{status}</p>}
   </section>;
 }

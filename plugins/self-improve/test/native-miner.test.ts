@@ -157,15 +157,6 @@ describe("native miner", () => {
     expect(f.execute).toHaveBeenCalledTimes(2);
   });
 
-  it("separates retrospective scopes and retains solution/run attribution", async () => {
-    const f = fixture();
-    await f.miner.analyze(session, events, [], { runId: "live-run" });
-    await f.miner.analyze(session, events, [], { analysisScope: "retro_1", runId: "retro-run", solutionId: "solution" });
-    await f.miner.analyze(session, events, [], { analysisScope: "retro_2", runId: "retro-2-run", solutionId: "solution" });
-    expect(new Set(f.execute.mock.calls.map(([request]) => request.id)).size).toBe(3);
-    expect(f.execute.mock.calls[1]![0]).toMatchObject({ stage: "retro", runId: "retro-run", solutionId: "solution" });
-  });
-
   it("rejects wrong evidence identity/kind, unknown problem matches, duplicates and model-supplied prefix metadata", async () => {
     for (const change of [
       { eventId: "invented" }, { kind: "owner_correction" }, { matchedProblemId: "invented-problem" },

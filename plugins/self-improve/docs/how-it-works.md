@@ -12,7 +12,6 @@
 | Inventor | 02:15 | Proposes fixes from the problem alone. |
 | Solution ranker | 03:00 | Orders candidate fixes by expected benefit, effort and risk. |
 | Builder | 03:15 | Tests the top candidate on your development cases and applies it if it passes. |
-| Verifier | 04:00 | Has no work of its own; it stays registered so existing schedules and queued jobs settle. |
 
 Times use the BB server's local timezone. Each stage can also be run by hand with `bb self-improve run --stage <stage>`. Self improve's own threads are never treated as problems.
 
@@ -38,12 +37,8 @@ The **Improvements** panel lists each applied fix, how many turns received it an
 
 ## Problems outside the agent
 
-When a problem's cause seems to be in a plugin, a skill, BB itself or a setting, Self improve can work around it with an instruction but not fix it. The problem view offers **Draft a report to send**: what happens, where, the likely cause, the evidence, any workaround in use and suggested fixes, ready to copy. For a plugin installed from GitHub it also links **Open an issue** in that plugin's repository. Self improve never edits code or files it doesn't own.
-
-## Checking a claim again
-
-If you doubt that a fix really helps, a revalidation plan tests it again on cases you choose. The engine runs on the server; there is no screen for it yet, but the editing chat can draft plans. See [revalidation](revalidation.md).
+When a problem's cause seems to be in a plugin, a skill, BB itself or a setting, Self improve can work around it with an instruction but not fix it. The problem view offers **Draft a report to send**: what happens, where, the likely cause, the evidence, any workaround in use and suggested fixes, ready to copy. For a plugin installed from GitHub it also links **Open an issue** in that plugin's repository. `bb self-improve problems --report <id>` prints the same report. Self improve never edits code or files it doesn't own.
 
 ## Where things are stored
 
-Everything lives in the plugin's own database, with an audit history of every change. Reports in the plugin's data directory are read-only exports. Make changes through the dashboard, the editing chat or the CLI.
+Everything lives in the plugin's own database, with an audit history of every change. Reports in the plugin's data directory are read-only exports. Make changes through the dashboard, the editing chat or the CLI (`bb self-improve improvements --disable <id>` turns one off).

@@ -5,7 +5,7 @@ import type { Problem, Solution, Vote } from "../src/domain/types.js";
 import type { ExecutionSettingsView } from "../src/native-execution.js";
 import { addObjective, setObjectiveFocus } from "../src/objectives.js";
 import { problemReport } from "../src/problem-report.js";
-import { applyImprovement, setImprovementEnabled, listImprovements } from "../src/improvements.js";
+import { applyTestedImprovement, setImprovementEnabled, listImprovements } from "../src/improvements.js";
 import { dashboard } from "./dashboard.js";
 import type { Context } from "./wiring.js";
 
@@ -28,21 +28,25 @@ export function executionView(ctx: Context): ExecutionSettingsView {
   };
 }
 
+/** A report for a problem whose cause is outside what Self improve changes; the owner decides where it goes. */
+export async function reportFor(ctx: Context, problemId: string) {
+  const { bb, store } = ctx;
+  const problem = store.list<Problem>("problems").find(p => p.id === problemId || p.aliases.includes(problemId));
+  if (!problem) throw new Error("Problem not found");
+  let sourceUrl: string | null = null;
+  if (problem.location?.kind === "plugin" && problem.location.name) {
+    const plugins = await bb.sdk.plugins.list().catch(() => null) as unknown;
+    const rows = Array.isArray(plugins) ? plugins : (plugins as { plugins?: unknown[] } | null)?.plugins ?? [];
+    const match = (rows as Array<Record<string, unknown>>).find(p => p.id === problem.location!.name || p.name === problem.location!.name);
+    const resolved = match?.resolvedSource as { kind?: string; url?: unknown } | undefined;
+    sourceUrl = resolved?.kind === "git" && typeof resolved.url === "string" ? resolved.url : null;
+  }
+  return problemReport({ problem, votes: store.list<Vote>("votes"), solutions: store.list<Solution>("solutions"), applied: listImprovements(store), sourceUrl });
+}
+
 export function registerRpc(ctx: Context): void {
-  const { bb, store, chats, revalidationOwner, changed } = ctx;
+  const { bb, store, chats, changed } = ctx;
   bb.rpc.register(rpcContract, ownerOnlyHandlers({
-    revalidationOverview: input => revalidationOwner.overview(input.solutionId),
-    revalidationPlan: input => revalidationOwner.detail(input.planId),
-    editRevalidationDraft: input => revalidationOwner.edit(input),
-    freezeRevalidation: input => revalidationOwner.freeze(input),
-    queueRevalidation: input => revalidationOwner.queue(input),
-    cancelRevalidation: input => revalidationOwner.cancel(input),
-    startRevalidationChat: async (input, context) => {
-      if (input.projectId !== ctx.config.projectId) throw new Error("Open Self improve in its configured worker project");
-      const plan = ctx.revalidation.plans.get(input.planId).plan;
-      return chats.chat({ signal: context.experimental_signal, selection: { kind: "solution", id: plan.definition.target.solutionId }, solutionId: plan.definition.target.solutionId,
-        context: `Help clarify revalidation plan ${plan.id}. Read it with self_improve_revalidation_read. Help the owner formulate measurable criteria and counterexamples. Edit only a new draft version; the owner freezes and runs it. Do not invent test results.` });
-    },
     getExecution: () => executionView(ctx),
     workerOptions: async () => {
       // Projects and their ready environments, for choosing where agent work runs.
@@ -54,27 +58,8 @@ export function registerRpc(ctx: Context): void {
           .map(e => ({ id: text(e.id), projectId: text(e.projectId), label: [text(e.name), text(e.kind) || text(e.workspaceKind), text(e.path)].filter(Boolean).join(" · ") || text(e.id) })),
       };
     },
-    problemReport: async input => {
-      // A report for a problem whose cause is outside what Self improve changes; the owner decides where it goes.
-      const problem = store.list<Problem>("problems").find(p => p.id === input.problemId || p.aliases.includes(input.problemId));
-      if (!problem) throw new Error("Problem not found");
-      let sourceUrl: string | null = null;
-      if (problem.location?.kind === "plugin" && problem.location.name) {
-        const plugins = await bb.sdk.plugins.list().catch(() => null) as unknown;
-        const rows = Array.isArray(plugins) ? plugins : (plugins as { plugins?: unknown[] } | null)?.plugins ?? [];
-        const match = (rows as Array<Record<string, unknown>>).find(p => p.id === problem.location!.name || p.name === problem.location!.name);
-        const resolved = match?.resolvedSource as { kind?: string; url?: unknown } | undefined;
-        sourceUrl = resolved?.kind === "git" && typeof resolved.url === "string" ? resolved.url : null;
-      }
-      return problemReport({ problem, votes: store.list<Vote>("votes"), solutions: store.list<Solution>("solutions"), applied: listImprovements(store), sourceUrl });
-    },
-    applyImprovement: input => {
-      // Owner applies a fix whose test passed (used when automatic applying is off, or to re-apply a newer revision).
-      const decision = store.list<{solutionId:string;attemptId:string;status:string;artifactId:string|null}>("build-decisions").filter(d => d.solutionId === input.solutionId && d.artifactId && (d.status === "passed-awaiting-apply" || d.status === "applied")).at(-1);
-      if (!decision?.artifactId) throw new Error("This solution has no passing test result to apply");
-      const result = applyImprovement(store, { solutionId: input.solutionId, artifactId: decision.artifactId, attemptId: decision.attemptId, source: "owner" }, { kind: "owner", id: "dashboard" });
-      changed(); return result;
-    },
+    problemReport: input => reportFor(ctx, input.problemId),
+    applyImprovement: input => { const result = applyTestedImprovement(store, input.solutionId, { kind: "owner", id: "dashboard" }); changed(); return result; },
     setImprovementEnabled: input => { const result = setImprovementEnabled(store, input.solutionId, input.enabled, { kind: "owner", id: "dashboard" }); changed(); return result; },
     setAutoApply: async input => {
       const next = await ctx.updateConfig({ autoApply: input.autoApply }); changed();
@@ -102,7 +87,7 @@ export function registerRpc(ctx: Context): void {
     startChat: async (input, context) => {
       if (input.projectId !== ctx.config.projectId) throw new Error("Open Self improve in its configured worker project");
       const namespace = input.kind === "problem" ? "problems" : "solutions";
-      if (!store.get(namespace, input.id)) throw new Error("Ledger record no longer exists");
+      if (!store.get(namespace, input.id)) throw new Error("This problem or solution no longer exists");
       return chats.chat({ signal: context.experimental_signal, selection: { kind: input.kind, id: input.id }, context: `Explore this ${input.kind}: ${input.id}. Use self_improve_read before edits.`, ...(input.kind === "solution" ? { solutionId: input.id } : {}) });
     },
     createObjective: input => {

@@ -9,7 +9,7 @@ import { AdapterError } from "./adapters/transport.js";
 import { redact, type PrivacyPolicy } from "./adapters/privacy.js";
 import { compareIds, stableId, stableJson } from "./domain/shared.js";
 
-export interface NativeMiningRun { signal?: AbortSignal; runId?: string; solutionId?: string; analysisScope?: string }
+export interface NativeMiningRun { signal?: AbortSignal; runId?: string; solutionId?: string }
 export interface NativeMinerOptions {
   store: Store; runner: TaskRunner; execution: () => NativeExecution; privacy: () => PrivacyPolicy;
   privacyGeneration: () => string; owns: (threadId: string) => boolean; timeoutMs?: number; now?: () => number;
@@ -31,7 +31,7 @@ const operationSchema = z.object({
   events: z.array(descriptor).min(1).max(500), problems: z.array(projection).max(1000),
   execution: z.custom<NativeExecution>(value => executionShape.safeParse(value).success), executionDigest: z.string().regex(/^[a-f0-9]{64}$/),
   privacyGeneration: z.string().min(1).max(500), inputDigest: z.string().regex(/^[a-f0-9]{64}$/),
-  runId: z.string().min(1).max(500), solutionId: reference.optional(), analysisScope: reference.optional(),
+  runId: z.string().min(1).max(500), solutionId: reference.optional(),
   timeoutMs: z.number().int().min(1).max(900000), attempt: z.number().int().min(1).max(3),
   state: z.enum(["pending", "ready", "retired"]), analysis: z.object({ failures: z.array(failure).max(64) }).strict().nullable(),
   createdAtMs: z.number().finite().nonnegative(), lastError: z.string().nullable(), retirementReason: z.string().nullable(),
@@ -160,10 +160,10 @@ export class NativeMiner {
   async analyze(session: MiningSession, events: MiningEvent[], problems: Problem[], run: NativeMiningRun = {}): Promise<MiningAnalysis> {
     if (!session || typeof session !== "object" || !run || typeof run !== "object" || !Array.isArray(events) || events.some(event => !event || typeof event !== "object")) return fail("native-miner-input-invalid");
     const date = new Date(`${session.day}T00:00:00Z`);
-    if (![session.sessionId, session.threadId, session.taskId ?? "absent", run.analysisScope ?? "live", run.solutionId ?? "absent"].every(value => reference.safeParse(value).success) || !/^\d{4}-\d{2}-\d{2}$/.test(session.day) || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== session.day || !Array.isArray(events)) return fail("native-miner-input-invalid");
+    if (![session.sessionId, session.threadId, session.taskId ?? "absent", run.solutionId ?? "absent"].every(value => reference.safeParse(value).success) || !/^\d{4}-\d{2}-\d{2}$/.test(session.day) || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== session.day || !Array.isArray(events)) return fail("native-miner-input-invalid");
     const descriptors = snapshotEvents(events);
     if (!z.array(descriptor).min(1).max(500).safeParse(descriptors).success || new Set(events.map(event => event.id)).size !== events.length || events.some((event, index) => index > 0 && event.sequence <= events[index - 1]!.sequence)) return fail("native-miner-input-invalid");
-    const analysisKey = stableId("native-mining", [session.sessionId, session.day, run.analysisScope ?? "live"]);
+    const analysisKey = stableId("native-mining", [session.sessionId, session.day, "live"]);
     const previous = this.locks.get(analysisKey) ?? Promise.resolve();
     const operation = previous.catch(() => {}).then(() => this.analyzeLocked(analysisKey, session, events, problems, run)); this.locks.set(analysisKey, operation);
     try { return await operation; } finally { if (this.locks.get(analysisKey) === operation) this.locks.delete(analysisKey); }
@@ -174,7 +174,7 @@ export class NativeMiner {
     if (!generation || generation.length > 500) return fail("native-miner-privacy-invalid");
     const executionDigest = digest(execution), source = { sessionId: session.sessionId, threadId: session.threadId, taskId: session.taskId, day: session.day };
     const operations = this.operations(analysisKey);
-    if (operations.some(operation => stableJson(operation.session) !== stableJson(source) || operation.analysisScope !== run.analysisScope || operation.solutionId !== run.solutionId)) return fail("native-miner-source-changed");
+    if (operations.some(operation => stableJson(operation.session) !== stableJson(source) || operation.solutionId !== run.solutionId)) return fail("native-miner-source-changed");
     const cached = operations.filter(operation => operation.state === "ready" && this.matches(operation, events)).sort((a, b) => b.events.length - a.events.length)[0];
     if (cached) return this.deliver(cached, events, policy, generation);
     const pending = operations.filter(operation => operation.state === "pending");
@@ -208,7 +208,7 @@ export class NativeMiner {
       const timeoutMs = this.options.timeoutMs ?? 120000, requestId = randomUUID(), projected = this.problems(problems, policy);
       const input = this.input({ requestId, problems: projected, session: { threadId: session.threadId } }, selectedEvents, policy);
       operation = { id: operationId, analysisKey, batchKey, taskId: stableId("native-mining-task", operationId), requestId, session: source, events: snapshotEvents(selectedEvents), problems: projected,
-        execution, executionDigest, privacyGeneration: generation, inputDigest: digest(input), runId: run.runId ?? randomUUID(), ...(run.solutionId ? { solutionId: run.solutionId } : {}), ...(run.analysisScope ? { analysisScope: run.analysisScope } : {}), timeoutMs, attempt, state: "pending", analysis: null, createdAtMs: this.now(), lastError: null, retirementReason: null };
+        execution, executionDigest, privacyGeneration: generation, inputDigest: digest(input), runId: run.runId ?? randomUUID(), ...(run.solutionId ? { solutionId: run.solutionId } : {}), timeoutMs, attempt, state: "pending", analysis: null, createdAtMs: this.now(), lastError: null, retirementReason: null };
       if (!operationSchema.safeParse(operation).success) return fail("native-miner-operation-invalid");
       if (this.options.privacyGeneration() !== generation) return fail("native-miner-privacy-changed");
       this.register(operation, retirement);
@@ -216,7 +216,7 @@ export class NativeMiner {
     const batch = events.slice(0, operation.events.length), input = this.input(operation, batch, this.options.privacy());
     if (digest(input) !== operation.inputDigest) return fail("native-miner-input-changed");
     if (this.options.privacyGeneration() !== operation.privacyGeneration) return fail("native-miner-privacy-changed");
-    const request: NativeTaskRequest & { runId: string } = { id: operation.taskId, stage: operation.analysisScope ? "retro" : "miner", instructions: NATIVE_MINER_INSTRUCTION, input, execution: operation.execution, privacyGeneration: operation.privacyGeneration, runId: operation.runId, ...(operation.solutionId ? { solutionId: operation.solutionId } : {}), timeoutMs: operation.timeoutMs, maxReplyCharacters: 200000 };
+    const request: NativeTaskRequest & { runId: string } = { id: operation.taskId, stage: "miner", instructions: NATIVE_MINER_INSTRUCTION, input, execution: operation.execution, privacyGeneration: operation.privacyGeneration, runId: operation.runId, ...(operation.solutionId ? { solutionId: operation.solutionId } : {}), timeoutMs: operation.timeoutMs, maxReplyCharacters: 200000 };
     const pendingOperation = operation, version = this.version(pendingOperation);
     let saved = false;
     try {

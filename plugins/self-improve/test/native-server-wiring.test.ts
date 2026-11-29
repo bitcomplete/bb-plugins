@@ -14,12 +14,35 @@ describe("BB-native server wiring", () => {
     try {
       await plugin(bb);
       const data=await harness.behavior.callRpc("dashboard",{}) as DashboardData;
-      expect(data.health.issues).toContain("Choose a BB provider");
-      expect(data.costs.activity).toMatchObject({nativeTasks:0,chatConversations:0,totals:[]});
-      expect(harness.inspection.registrations.services.map(service=>service.name).sort()).toEqual(["builder","inventor","miner","problem-ranker","scout","solution-ranker","verifier"]);
+      // Setup steps belong to Get started, not to the issues list.
+      expect(data.health.issues).toEqual([]); expect(data.setup).toMatchObject({worker:false,model:false});
+      expect(data.usage.total).toMatchObject({agentSessions:0,chats:0,tokens:0,costs:[]});
+      expect(harness.inspection.registrations.services.map(service=>service.name).sort()).toEqual(["builder","inventor","miner","problem-ranker","scout","solution-ranker"]);
       const result=await harness.behavior.callRpc("createObjective",{requestId:"owner-objective",kind:"problem",title:"Keep useful history",description:"Retries should preserve the original request",priority:"normal"});
       expect(result).toHaveProperty("id");
       expect((await harness.behavior.runCli(["doctor"])).exitCode).toBe(0);
+    } finally { await harness.lifecycle.dispose(); }
+  });
+
+  it("names the broken setting and lets the CLI repair it", async () => {
+    const {bb,harness}=createFakePluginHost({pluginId:"self-improve",settings:{config:JSON.stringify({...defaultConfig(),concurrency:0})}});
+    try {
+      await plugin(bb);
+      const data=await harness.behavior.callRpc("dashboard",{}) as DashboardData;
+      expect(data.health.issues[0]).toMatch(/^Invalid configuration at concurrency/);
+      const repaired=await harness.behavior.runCli(["config","--set","concurrency=2"]);
+      expect(repaired.exitCode).toBe(0); expect(JSON.parse(repaired.stdout!).concurrency).toBe(2);
+      expect((await harness.behavior.callRpc("dashboard",{}) as DashboardData).health.issues).toEqual([]);
+      expect(JSON.parse((await harness.behavior.runCli(["config","--set","autoApply=false"])).stdout!).autoApply).toBe(false);
+    } finally { await harness.lifecycle.dispose(); }
+  });
+
+  it("lists improvements from the CLI and refuses to change one that doesn't exist", async () => {
+    const {bb,harness}=createFakePluginHost({pluginId:"self-improve"});
+    try {
+      await plugin(bb);
+      expect(JSON.parse((await harness.behavior.runCli(["improvements"])).stdout!)).toEqual({autoApply:true,applied:[]});
+      expect((await harness.behavior.runCli(["improvements","--disable","missing"])).exitCode).not.toBe(0);
     } finally { await harness.lifecycle.dispose(); }
   });
 
@@ -39,7 +62,7 @@ describe("BB-native server wiring", () => {
   });
 
   it.each(["codex","claude-code"])("opens scoped native chat and accounts its admission through %s", async providerId => {
-    const config={...defaultConfig(),providerId,model:"owner-selected",projectId:"project",environmentId:"environment",budgets:{...defaultConfig().budgets,allowUnknown:true}};
+    const config={...defaultConfig(),providerId,model:"owner-selected",projectId:"project",environmentId:"environment"};
     const threads=new Map<string,ReturnType<typeof makeThreadResponse>>(),metadata=new Map<string,Record<string,unknown>>();
     const events:any[]=[];
     let dispatch: ReturnType<typeof createFakePluginHost>["harness"]["inspection"]["registrations"]["hooks"]["message.dispatch"];
@@ -58,19 +81,18 @@ describe("BB-native server wiring", () => {
       await harness.behavior.callAgentTool("self_improve_edit",{kind:"problem",id:created.id,expectedVersion:1,label:"retries",reason:"Clarify the problem category"},{threadId:chat.threadId});
       const data=await harness.behavior.callRpc("dashboard",{}) as DashboardData;
       expect(data.problems[0]!.category).toBe("retries");
-      expect(data.costs.activity).toMatchObject({chatConversations:1,unknownBillingActivities:1,unknownCurrencyActivities:1,totals:[]});
+      expect(data.usage.total).toMatchObject({chats:1,costs:[],unreported:1});
       const costs=JSON.parse((await harness.behavior.runCli(["costs"])).stdout!);
-      expect(costs.calls.initialChatAdmissions).toBe(1);expect(costs.legacy.events).toEqual([]);
-      expect(costs.chats[0]).toMatchObject({providerId,model:"owner-selected",billingCompleteness:"unknown"});
+      expect(costs.total).toMatchObject({chats:1});
       await harness.behavior.runSchedule("native-execution-reconciliation");
       const signals=harness.inspection.realtimeSignals.length;
       events.push({id:"late-cost",seq:1,type:"thread/contextWindowUsage/updated",threadId:chat.threadId,createdAt:Date.now(),scope:{kind:"thread"},data:{providerThreadId:"provider-session",contextWindowUsage:{cost:{amount:2,currency:"USD"}}}});
       await harness.behavior.runSchedule("native-execution-reconciliation");
       expect(harness.inspection.realtimeSignals.length).toBeGreaterThan(signals);
       const refreshed=await harness.behavior.callRpc("dashboard",{}) as DashboardData;
-      expect(refreshed.costs.activity?.totals).toEqual([{currency:"USD",observedSessionFloorMicros:2_000_000}]);
+      expect(refreshed.usage.total.costs).toEqual([{currency:"USD",micros:2_000_000}]);
       const directory=dataDirectory(new Store(bb.storage.database()));
-      await vi.waitFor(async()=>expect(JSON.parse(await readFile(join(directory,"activity-costs.json"),"utf8")).totals[0].sharedNativeAndChatObservedFloorMicros).toBe(2_000_000));
+      await vi.waitFor(async()=>expect(JSON.parse(await readFile(join(directory,"usage.json"),"utf8")).costs).toEqual([{currency:"USD",micros:2_000_000}]));
     } finally { await harness.lifecycle.dispose(); }
   });
 });

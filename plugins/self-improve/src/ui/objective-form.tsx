@@ -46,7 +46,7 @@ export function ObjectiveForm({ api, onCreated, onClose }: {
         {kind === "problem" ? <label className="si-checkbox"><input type="checkbox" checked={withMetric} onChange={e => setWithMetric(e.target.checked)}/>I have a measurable target</label> : <p className="si-section-note">An optimization goal needs a target so progress can be measured.</p>}
         {(withMetric || kind === "goal") && <div className="si-form-row"><label>Metric name<input required maxLength={100} value={metricName} onChange={e => setMetricName(e.target.value)} placeholder="Test feedback time"/></label><label>Unit<input required maxLength={100} value={metricUnit} onChange={e => setMetricUnit(e.target.value)} placeholder="seconds"/></label><label>Target<input required type="number" step="any" value={target} onChange={e => setTarget(e.target.value)}/></label><label>Better means<select value={direction} onChange={e => setDirection(e.target.value as "lower" | "higher")}><option value="lower">A lower value</option><option value="higher">A higher value</option></select></label></div>}
         {error && <p className="si-action-error" role="alert">{error}</p>}
-        <div className="si-form-actions"><small>Saved to the ledger with an audit record.</small><button className="si-button si-button-primary" type="submit">{busy ? "Saving…" : "Add to ledger"}</button></div>
+        <div className="si-form-actions"><small>Every change is kept in the history.</small><button className="si-button si-button-primary" type="submit">{busy ? "Saving…" : "Add"}</button></div>
       </fieldset>
     </form>
   </section>;

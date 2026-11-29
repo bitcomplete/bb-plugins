@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import type { MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { Store } from "./store.js";
-import type { ActivityChatConversation } from "./activity-accounting.js";
 import type { NativeExecution, NativeTaskSdk, NativeTaskThread } from "./native-tasks.js";
 import { EVENT_PAGE, NativeUsageLedger, type NativeUsageRead, type NativeUsageObservation } from "./native-usage.js";
 import { redact, type PrivacyPolicy } from "./adapters/privacy.js";
@@ -259,18 +258,6 @@ export class NativeChatManager {
   }
   conversations(): NativeChatAccounting[] {
     return this.options.store.entries(NS).map(({ key }) => this.read(key)!).filter(record => record.threadId !== null).map(record => this.accounting(record.threadId!));
-  }
-  /** No hook-invocation counts: these are only durable public event observations. */
-  observations(): ActivityChatConversation[] {
-    return this.conversations().map(chat => ({
-      chatId: chat.chatId, threadId: chat.threadId, providerId: chat.providerId, model: chat.model, createdAtMs: chat.createdAtMs,
-      ...(chat.solutionId ? { solutionId: chat.solutionId } : {}),
-      requests: chat.requestEvents.map(({ requestId, atMs }) => ({ requestId, atMs })), turns: chat.turnEvents,
-      countsCaughtUp: chat.countsCaughtUp, countsIssue: chat.countsIssue, usage: chat.usage,
-      costObservations: chat.costObservations.filter(event => event.kind === "cost").map(event => ({
-        eventId: event.eventId, sequence: event.sequence, atMs: event.atMs, providerSessionId: event.providerSessionId, cost: event.cost ?? null,
-      })),
-    }));
   }
   /** Bounded round-robin collection includes retired conversations for late reports. Never dispatches work. */
   async reconcileUsage(options: { signal?: AbortSignal; maxChats?: number } = {}): Promise<{ checked: number; pending: number }> {

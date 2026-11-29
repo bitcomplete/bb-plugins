@@ -37,8 +37,8 @@ function stageDiagnostic(error: unknown): string {
   }
   return [...codes].join(",") || "stage-failed";
 }
-export const STAGES: Stage[] = ["miner", "problem-ranker", "scout", "inventor", "solution-ranker", "builder", "verifier"];
-export const SCHEDULES: Record<Stage, string> = { miner: "*/15 * * * *", "problem-ranker": "0 2 * * *", scout: "15 2 * * *", inventor: "15 2 * * *", "solution-ranker": "0 3 * * *", builder: "15 3 * * *", verifier: "0 4 * * *" };
+export const STAGES: Stage[] = ["miner", "problem-ranker", "scout", "inventor", "solution-ranker", "builder"];
+export const SCHEDULES: Record<Stage, string> = { miner: "*/15 * * * *", "problem-ranker": "0 2 * * *", scout: "15 2 * * *", inventor: "15 2 * * *", "solution-ranker": "0 3 * * *", builder: "15 3 * * *" };
 export interface StageContext { job: Job; signal: AbortSignal; boot: string }
 export type StageHandler = (context: StageContext) => Promise<Record<string, number>>;
 export class Deferred extends Error { constructor(readonly code: string) { super(code); } }

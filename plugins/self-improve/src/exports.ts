@@ -1,9 +1,8 @@
-import type { ActivityAccounting } from "./activity-accounting.js";
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Store } from "./store.js";
-import type { Accounting } from "./costs.js";
+import type { Usage } from "./usage.js";
 import type { ProblemRanking, RankedSolution } from "./domain/types.js";
 import type { PaperAssessment } from "./stages/native-research.js";
 import type { Paper } from "./adapters/types.js";
@@ -23,17 +22,17 @@ async function atomic(path: string, text: string): Promise<void> {
 /** The DB is authoritative; any interrupted publication is recreated on the next sweep. */
 export class Exports {
   private current: Promise<void> = Promise.resolve();
-  constructor(readonly store: Store, readonly directory: string,readonly accounting?:Accounting, readonly activity?: Pick<ActivityAccounting,"report">) {}
+  constructor(readonly store: Store, readonly directory: string,readonly usage?: Pick<Usage,"report">) {}
   flush(): Promise<void> {
     this.current = this.current.catch(() => {}).then(async () => {
       const s = this.store;
       const snapshots = s.transaction(() => {
-        // One read of charges and usage, filtered per run below.
-        const charges = this.accounting?.report(), usage = this.activity?.report();
+        // One read of usage, filtered per run below.
+        const usage = this.usage?.report();
         return {
-        problems: s.list("problems"), solutions: s.list("solutions"), votes: s.list("votes"), costs: charges?.summary().events ?? s.list("costs"), externalCosts:s.list("external-costs"),
-        activity: usage?.summary(),
-        runs: s.runs().map(run=>({...run,costs:charges?.forRun(run.id).totals??[],...(usage?{activityCosts:usage.forRun(run.id)}:{})})), ranking: s.get<ProblemRanking>("ranking", "latest"),
+        problems: s.list("problems"), solutions: s.list("solutions"), votes: s.list("votes"),
+        usage: usage?.summary(),
+        runs: s.runs().map(run=>({...run,...(usage?{usage:usage.forRun(run.id)}:{})})), ranking: s.get<ProblemRanking>("ranking", "latest"),
         solutionRanking: s.get<RankedSolution[]>("solution-ranking", "latest") ?? [],
         papers:s.list<Paper>("papers"),assessments:s.list<PaperAssessment&{snapshotId:string}>("paper-assessments").filter(a=>a.snapshotId===s.get("snapshot","latest")),
         research:s.list<{snapshotId:string;warnings:string[]}>("research-results").filter(r=>r.snapshotId===s.get("snapshot","latest")),accessCosts:s.list("access-costs"),
@@ -43,8 +42,8 @@ export class Exports {
       await mkdir(join(this.directory, "reports"), { recursive: true });
       await mkdir(join(this.directory, "runs"), { recursive: true });
       for (const [name, value] of [["problems.json", snapshots.problems], ["solutions.json", snapshots.solutions], ["solutions-ranked.json", snapshots.solutionRanking]] as const) await atomic(join(this.directory, name), JSON.stringify(value, null, 2) + "\n");
-      for (const [name, values] of [["votes.jsonl", snapshots.votes], ["costs.jsonl", snapshots.costs],["cost-attestations.jsonl",snapshots.externalCosts]] as const) await atomic(join(this.directory, name), values.map(v => JSON.stringify(v)).join("\n") + (values.length ? "\n" : ""));
-      if (snapshots.activity) await atomic(join(this.directory, "activity-costs.json"), JSON.stringify(snapshots.activity, null, 2) + "\n");
+      for (const [name, values] of [["votes.jsonl", snapshots.votes]] as const) await atomic(join(this.directory, name), values.map(v => JSON.stringify(v)).join("\n") + (values.length ? "\n" : ""));
+      if (snapshots.usage) await atomic(join(this.directory, "usage.json"), JSON.stringify(snapshots.usage, null, 2) + "\n");
       const ranked = snapshots.ranking;
       await atomic(join(this.directory, "top.md"), "# Problems worth solving\n\n" + (ranked ? ranked.top.map((p,i) => `${i+1}. ${p.problemId} — score ${p.score.toFixed(3)}, ${p.voteCount} observations`).join("\n") + "\n\n## Wildcard discovery\n\n" + ranked.wildcards.map(w => `- ${w.id} — no recorded problem assumed`).join("\n") : "No ranking has completed yet.") + "\n");
       await atomic(join(this.directory, "solutions-ranked.md"), "# Possible solutions\n\n" + snapshots.solutionRanking.map(c => `- ${c.solutionId}: ${c.eligible ? `rank ${c.rank}` : "deferred"}; ${c.reasons.join("; ") || "eligible for a build experiment"}`).join("\n") + "\n");

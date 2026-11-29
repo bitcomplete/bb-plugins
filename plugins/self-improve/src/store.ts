@@ -11,6 +11,9 @@ export const MIGRATIONS = [
   `CREATE TABLE audit (id TEXT PRIMARY KEY, at INTEGER NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, before_value TEXT, after_value TEXT NOT NULL)`,
   `CREATE TABLE accounting (id TEXT PRIMARY KEY, at INTEGER NOT NULL, data TEXT NOT NULL)`,
   `CREATE TABLE reservations (id TEXT PRIMARY KEY, at INTEGER NOT NULL, scope TEXT NOT NULL, currency TEXT NOT NULL, amount_micros INTEGER NOT NULL, status TEXT NOT NULL)`,
+  // Never used: everything is kept in records.
+  `DROP TABLE IF EXISTS accounting`,
+  `DROP TABLE IF EXISTS reservations`,
 ];
 export interface Job { id: string; runId?: string; stage: Stage; key: string; input: Record<string, unknown>; attempts: number; createdAt: number }
 export interface Run { id: string; jobId: string; stage: Stage; status: string; startedAt: number; endedAt: number | null; counts: Record<string, number>; errors: string[] }

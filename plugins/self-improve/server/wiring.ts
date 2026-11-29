@@ -1,14 +1,11 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { Store, MIGRATIONS } from "../src/store.js";
-import { Accounting } from "../src/costs.js";
 import { checkConfig, defaultConfig, parseConfig, type Config } from "../src/config.js";
 import { NativeTaskRunner } from "../src/native-tasks.js";
-import { NativeAccounting } from "../src/native-accounting.js";
+import { Usage } from "../src/usage.js";
 import { NativeMiner } from "../src/native-miner.js";
 import { NativeChatManager } from "../src/native-chat.js";
-import { ActivityAccounting } from "../src/activity-accounting.js";
-import { activityCostView } from "../src/activity-view.js";
-import { nativeExecution, executionSelectionSchema } from "../src/native-execution.js";
+import { nativeExecution } from "../src/native-execution.js";
 import { Services, Deferred } from "../src/services.js";
 import { Runtime } from "../src/runtime.js";
 import { syncWorkerPrivacy } from "../src/worker-privacy.js";
@@ -17,10 +14,6 @@ import { redact } from "../src/adapters/privacy.js";
 import { createBuilder } from "../src/build.js";
 import { recoverInterruptedEvaluations } from "../src/evaluation.js";
 import { registerReactive } from "../src/reactive.js";
-import { createRevalidation } from "../src/revalidation.js";
-import { createRevalidationRunner } from "../src/revalidation-runner.js";
-import { createRevalidationDraftEditor } from "../src/revalidation-edit.js";
-import { createRevalidationOwnerApi } from "../src/revalidation-owner.js";
 import { createResearch } from "./research.js";
 
 /** Builds the plugin's services and background work and wires them to BB. The returned context is shared by the RPC, agent and CLI modules. */
@@ -37,7 +30,7 @@ export async function createContext(bb: BbPluginApi) {
   let config = defaultConfig(), configurationError: string | null = null;
   const applyConfig = () => {
     try { config = parseConfig(values.config); configurationError = null; }
-    catch { config = defaultConfig(); configurationError = "Invalid configuration"; }
+    catch (error) { config = defaultConfig(); configurationError = error instanceof Error ? error.message : "Invalid configuration"; }
   };
   applyConfig();
   const privacy = () => ({ clientNames: config.redactedNames, secrets: [values.dairToken ?? ""].filter(Boolean), maxCharacters: 100000 });
@@ -51,55 +44,35 @@ export async function createContext(bb: BbPluginApi) {
     catch { throw new Deferred("configure-bb-provider-model-project-environment"); }
   };
 
-  // Costs: BB usage for agent tasks and chats, owner-recorded charges and detector reservations, and the one budget check over all of them.
-  let activity: ActivityAccounting;
-  const accounting = new Accounting(store, () => config.budgets, admission => activity.legacyGuard(admission));
-  accounting.recoverInterrupted();
-  const nativeAccounting = new NativeAccounting({ store, sdk: bb.sdk, maxConcurrent: () => config.concurrency,
-    admissionGuard: (admission, atMs) => activity.nativeGuard(admission, atMs) });
-  const nativeTasks = new NativeTaskRunner({ store, sdk: bb.sdk, currentPrivacyGeneration: () => privacyGeneration, hooks: nativeAccounting.hooks() });
-  const chats = new NativeChatManager({ store, sdk: bb.sdk, execution, privacy,
-    privacyGeneration: () => privacyGeneration, hooks: { beforeDispatch: async admission => { activity.admitChat(admission); } } });
-  activity = new ActivityAccounting({ store, policy: () => config.budgets,
-    native: () => nativeAccounting, legacy: () => accounting, chats: () => chats.observations() });
+  // Every agent task and editing chat is measured from BB's usage reports. The only limit is how many tasks run at once.
+  let chats: NativeChatManager;
+  const usage = new Usage({ store, sdk: bb.sdk, maxConcurrent: () => config.concurrency, chats: () => chats.conversations() });
+  const nativeTasks = new NativeTaskRunner({ store, sdk: bb.sdk, currentPrivacyGeneration: () => privacyGeneration, hooks: usage.hooks() });
+  chats = new NativeChatManager({ store, sdk: bb.sdk, execution, privacy,
+    privacyGeneration: () => privacyGeneration, hooks: { beforeDispatch: async () => {} } });
 
-  const owns = (id: string) => nativeTasks.owns(id) || chats.owns(id) || store.get("worker-threads", id) !== null;
+  const owns = (id: string) => nativeTasks.owns(id) || chats.owns(id);
   let miner: NativeMiner | null = null;
   const getMiner = () => miner ??= new NativeMiner({ store, runner: nativeTasks, execution, privacy,
     privacyGeneration: () => privacyGeneration, owns, timeoutMs: config.taskTimeoutMs });
   const stop = new AbortController();
   bb.onDispose(() => stop.abort());
-  const exporter = new Exports(store, dataDirectory(store), accounting, activity);
+  const exporter = new Exports(store, dataDirectory(store), usage);
   let exportError: string | null = null;
   const changed = () => {
     bb.realtime.publish("self-improve:changed", {});
-    void exporter.flush().then(() => { exportError = null; }, () => { exportError = "Ledger file export failed; database remains authoritative"; });
+    void exporter.flush().then(() => { exportError = null; }, () => { exportError = "Couldn't write the report files in the plugin's data folder; the dashboard is unaffected"; });
   };
   const research = createResearch({ store, config: () => config, token: () => values.dairToken, signal: stop.signal });
 
-  const workerSelection = () => {
-    const parsed = executionSelectionSchema.safeParse({ providerId: config.providerId, model: config.model, projectId: config.projectId,
-      environmentId: config.environmentId, permissionMode: config.permissionMode, ...(config.reasoningLevel === undefined ? {} : { reasoningLevel: config.reasoningLevel }),
-      ...(config.serviceTier === undefined ? {} : { serviceTier: config.serviceTier }) });
-    return parsed.success ? parsed.data : null;
-  };
-  const revalidation = createRevalidation(store, { redact: clean });
-  const editRevalidationDraft = createRevalidationDraftEditor(revalidation.plans);
-  const revalidationRunner = createRevalidationRunner({ store, revalidation, runner: nativeTasks, selection: workerSelection,
-    allowed: () => values.enabled && configurationError === null && !stop.signal.aborted,
-    privacyGeneration: () => privacyGeneration, taskTimeoutMs: () => config.taskTimeoutMs });
   const runtime = new Runtime({ bb, store, config: () => config, privacy, runner: nativeTasks, execution, privacyGeneration: () => privacyGeneration, workers: getMiner,
-    dair: research.dair, weeklyIssue: research.weeklyIssue, revalidation: ctx => revalidationRunner.handle(ctx),
+    dair: research.dair, weeklyIssue: research.weeklyIssue,
     build: createBuilder({ store, config: () => config, runner: nativeTasks, execution, privacyGeneration: () => privacyGeneration, suite: () => values.evaluationSuite, privacy }),
   });
   const services = new Services(bb, store, runtime.handlers, async () => values.enabled && configurationError === null, changed);
-  const revalidationOwner = createRevalidationOwnerApi({ store, domain: revalidation, editDraft: editRevalidationDraft, runner: revalidationRunner,
-    selection: workerSelection, redact: clean, changed, costs: runId => activityCostView(activity.forRun(runId)) });
-  revalidationRunner.recover();
-  revalidationOwner.repairQueuedJobs();
   services.register();
   // Reactive hints coalesce separately from the 15-minute sweep, including after that sweep completed.
-  registerReactive({ bb, store, accounting, config: () => config, enabled: () => values.enabled && configurationError === null, privacy, redact: clean, owns,
+  registerReactive({ bb, store, config: () => config, enabled: () => values.enabled && configurationError === null, privacy, redact: clean, owns,
     enqueue: () => { if (values.enabled) services.enqueue("miner", `reactive:${Math.floor(Date.now() / 30000)}`); } });
 
   let reconciliation: Promise<void> | null = null;
@@ -109,7 +82,7 @@ export async function createContext(bb: BbPluginApi) {
       await nativeTasks.reconcileCleanup();
       await chats.reconcile();
       await chats.reconcileUsage({ maxChats: 100, signal: stop.signal });
-      await nativeAccounting.reconcileUsage({ maxTasks: 100, signal: stop.signal });
+      await usage.reconcileUsage({ maxTasks: 100, signal: stop.signal });
       store.remove("native-execution-health", "latest");
     })().catch(() => {
       store.put("native-execution-health", "latest", { atMs: Date.now(), issue: "native-reconciliation-pending" });
@@ -142,7 +115,7 @@ export async function createContext(bb: BbPluginApi) {
       });
       if (task) return task.active ? { action: "proceed" } : { action: "reject", message: "Self improve task is inactive" };
       const chat = await chats.admit(context.thread, context);
-      return chat?.active ? { action: "proceed" } : { action: "reject", message: "Self improve conversation is inactive; reopen it from the ledger" };
+      return chat?.active ? { action: "proceed" } : { action: "reject", message: "This Self improve chat has ended; open a new one from the dashboard" };
     } catch { return { action: "reject", message: "Self improve execution is unavailable or its settings changed" }; }
   });
 
@@ -154,7 +127,8 @@ export async function createContext(bb: BbPluginApi) {
    */
   const updateConfig = (patch: Partial<Config> | ((current: Config, raw: string) => unknown | Promise<unknown>)): Promise<Config> => {
     const next = configurationWrite.catch(() => {}).then(async () => {
-      const raw = (await settings.get()).config, current = parseConfig(raw);
+      // A broken saved configuration is replaced rather than blocking its own repair.
+      const raw = (await settings.get()).config; let current: Config; try { current = parseConfig(raw); } catch { current = defaultConfig(); }
       const value = checkConfig(typeof patch === "function" ? await patch(current, raw) : { ...current, ...patch });
       await settings.experimental_set({ config: JSON.stringify(value) });
       values = await settings.get(); applyConfig();
@@ -164,8 +138,7 @@ export async function createContext(bb: BbPluginApi) {
   };
 
   return {
-    bb, store, settings, accounting, nativeAccounting, activity, nativeTasks, chats, services, research,
-    revalidation, revalidationOwner, editRevalidationDraft,
+    bb, store, settings, usage, nativeTasks, chats, services, research,
     get config() { return config; }, get values() { return values; },
     get configurationError() { return configurationError; }, get exportError() { return exportError; },
     signal: stop.signal, privacy, clean, owns, changed, refreshExecution, updateConfig,

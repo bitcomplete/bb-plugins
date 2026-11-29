@@ -30,13 +30,13 @@ Then open **Self improve** in the sidebar and follow **Get started**:
 
 ## What it uses
 
-Every agent session Self improve starts is recorded against its stage, run and solution with the tokens and cost BB reports. **Recent agent work** on the dashboard lists each run. Agent work is allowed by default; daily caps and spending limits are optional. See [costs](docs/costs.md).
+Every agent session Self improve starts is recorded against its stage, run and solution with the tokens and cost BB reports. **Tokens used** and **Recent agent work** on the dashboard show what each run used. There are no spending limits. See [what it uses](docs/costs.md).
 
 ## Read next
 
 - [Setup](docs/setup.md): first run, test cases and scheduling.
 - [How it works](docs/how-it-works.md): searching, testing, applying and reports.
 - [Configuration](docs/configuration.md): every setting.
-- [Costs](docs/costs.md): what's tracked and optional limits.
+- [What it uses](docs/costs.md): tokens and cost per run and per solution.
 - [Privacy](docs/privacy.md): what is read, stored and sent.
 - [Troubleshooting](docs/troubleshooting.md): common messages and what to do.
