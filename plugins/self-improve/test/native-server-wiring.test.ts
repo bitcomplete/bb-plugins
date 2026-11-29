@@ -81,6 +81,25 @@ describe("BB-native server wiring", () => {
     } finally { await harness.lifecycle.dispose(); }
   });
 
+  it("reads and saves settings section by section, keeping secrets out of the response", async () => {
+    const {bb,harness}=createFakePluginHost({pluginId:"self-improve"});
+    try {
+      await plugin(bb);
+      let view=await harness.behavior.callRpc("getSettings",{}) as any;
+      expect(view).toMatchObject({scheduled:false,dairTokenSet:false,testCases:{cases:[],error:null}}); expect(view.config.concurrency).toBe(3);
+      view=await harness.behavior.callRpc("saveSettings",{expectedRevision:view.revision,patch:{concurrency:5,redactedNames:["Acme"]}});
+      expect(view.config).toMatchObject({concurrency:5,redactedNames:["Acme"]});
+      await expect(harness.behavior.callRpc("saveSettings",{expectedRevision:"stale",patch:{concurrency:2}})).rejects.toThrow(/changed somewhere else/);
+      await expect(harness.behavior.callRpc("saveSettings",{expectedRevision:view.revision,patch:{concurrency:0}})).rejects.toThrow(/at concurrency/);
+      view=await harness.behavior.callRpc("setScheduled",{enabled:true}); expect(view.scheduled).toBe(true);
+      view=await harness.behavior.callRpc("saveTestCases",{cases:[{input:"Retry it",expected:"Retried",group:"Retries"},{input:"Run store tests",expected:"npx vitest run test/store.test.ts"}]});
+      expect(view.testCases.cases).toEqual([{input:"Retry it",expected:"Retried",group:"retries"},{input:"Run store tests",expected:"npx vitest run test/store.test.ts",group:"case-2"}]);
+      await expect(harness.behavior.callRpc("saveTestCases",{cases:[{input:"a",expected:"x"},{input:" A ",expected:"y"}]})).rejects.toThrow(/same input/);
+      view=await harness.behavior.callRpc("setDairToken",{token:"secret-token"});
+      expect(view.dairTokenSet).toBe(true); expect(JSON.stringify(view)).not.toContain("secret-token");
+    } finally { await harness.lifecycle.dispose(); }
+  });
+
   it("saves a coherent host picker selection without replacing unrelated configuration",async()=>{
     const config={...defaultConfig(),providerId:"codex",model:"original",projectId:"project",environmentId:"environment",concurrency:7};
     const {bb,harness}=createFakePluginHost({pluginId:"self-improve",settings:{config:JSON.stringify(config)}});
@@ -91,7 +110,7 @@ describe("BB-native server wiring", () => {
       const saved=await harness.behavior.callRpc("setExecution",{expectedRevision:initial.revision,selection});
       expect(saved).toMatchObject({selection:{providerId:"claude-code",model:"chosen-model",reasoningLevel:"high"},permissionMode:"auto"});
       const publicConfig=JSON.parse((await harness.behavior.runCli(["config"])).stdout!);expect(publicConfig.concurrency).toBe(7);
-      await expect(harness.behavior.callRpc("setExecution",{expectedRevision:initial.revision,selection:{...selection,model:"stale"}})).rejects.toThrow("Configuration changed");
+      await expect(harness.behavior.callRpc("setExecution",{expectedRevision:initial.revision,selection:{...selection,model:"stale"}})).rejects.toThrow("changed somewhere else");
       expect((await harness.behavior.callRpc("getExecution",{}))).toMatchObject({selection:{model:"chosen-model"}});
     } finally {await harness.lifecycle.dispose();}
   });

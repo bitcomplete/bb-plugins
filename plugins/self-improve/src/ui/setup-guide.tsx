@@ -32,11 +32,11 @@ export function SetupGuide({ data, api, onQueued, settings }: { data: DashboardD
   const ready = setup.worker && setup.model, searching = busy || setup.minerQueued;
   const findButton = (primary: boolean) => <button className={`si-button${primary ? " si-button-primary" : ""}`} disabled={!ready || searching} onClick={() => void find()}>{searching ? "Looking for problems…" : "Find problems now"}</button>;
   const steps: Step[] = [
-    { done: setup.worker, title: "Choose where agent work runs", detail: "Under Execution below, pick a project and environment. A scratch environment is safest." },
-    { done: setup.model, title: "Choose a provider and model", detail: "Also under Execution. Agent work uses your existing BB sign-in." },
+    { done: setup.worker, title: "Choose where agent work runs", detail: "Under Agent configuration below, pick a project and environment. A scratch environment is safest." },
+    { done: setup.model, title: "Choose a provider and model", detail: "Also under Agent configuration. Self improve's agents use your existing BB sign-in." },
     { done: setup.mined, title: "Find problems", detail: "Looks through the last two days of your BB threads for failures and corrections worth learning from.", action: findButton(true) },
-    { done: setup.scheduled, optional: true, title: "Keep looking automatically", detail: "Turn on “Run scheduled improvements” in Settings → Plugins → Self improve to look every 15 minutes and run research and ranking daily." },
-    { done: setup.testCases, optional: true, title: "Add development test cases", detail: "Fixes are tested, and then applied, only once you add some: inputs with the exact answer you expect. Add them under Development evaluation suite in Settings → Plugins → Self improve." },
+    { done: setup.scheduled, optional: true, title: "Keep looking automatically", detail: "Turn on “Run scheduled improvements” under Settings to look every 15 minutes and run research and ranking daily." },
+    { done: setup.testCases, optional: true, title: "Add development test cases", detail: "Fixes are tested, and then applied, only once you add some: inputs with the exact answer you expect. Add them under Test cases in Settings." },
   ];
   const required = steps.filter(s => !s.optional), status = message || searchStatus(setup);
   if (required.every(s => s.done)) {
@@ -48,7 +48,7 @@ export function SetupGuide({ data, api, onQueued, settings }: { data: DashboardD
       <span aria-hidden="true">{s.done ? "✓" : "○"}</span>
       <div><strong>{s.title}{s.optional ? " (optional)" : ""}</strong><p>{s.detail}</p>{!s.done && s.action}</div>
     </li>)}</ol>
-    {/* Execution stays here, with its saved confirmation, until Get started is done; then it moves behind Settings. */}
+    {/* Agent configuration stays here, with its saved confirmation, until Get started is done; then it moves behind Settings. */}
     {settings && <div className="si-setup-settings">{settings}</div>}
     {status && <p role="status">{status}</p>}
   </section>;

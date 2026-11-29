@@ -24,9 +24,9 @@ bb plugin install git:https://github.com/bitcomplete/bb-plugins.git --subdirecto
 
 Then open **Self improve** in the sidebar and follow **Get started**:
 
-1. Under **Execution**, choose the project and environment where agent work runs (a scratch environment is safest), then the provider and model. Self improve uses your existing BB sign-in.
+1. Under **Agent configuration**, choose the project and environment where agent work runs (a scratch environment is safest), then the provider and model. Self improve uses your existing BB sign-in.
 2. Press **Find problems now**.
-3. Optional: add development test cases (see [setup](docs/setup.md#test-cases)) so fixes can be tested and applied, and turn on scheduling.
+3. Optional: under **Settings**, add test cases so fixes can be tested and applied, and turn on scheduling.
 
 ## What it uses
 

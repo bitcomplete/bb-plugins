@@ -7,6 +7,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import type { Problem, Solution, Vote } from "../domain/types.js";
 import type { DashboardApi, DashboardData, Selection } from "./types.js";
 import { ObjectiveForm } from "./objective-form.js";
+import { SettingsPage } from "./settings-page.js";
 import { IMPACT_LABELS } from "../miner-instructions.js";
 import "./styles.css";
 
@@ -71,7 +72,7 @@ function Portability({declaration}:{declaration:Solution["portability"]}) {
 
 export function Dashboard({api,projectId,refreshKey,renderChat,onOpenThread,settings}:{
   api:DashboardApi; projectId:string|null; refreshKey:number; renderChat:(threadId:string)=>ReactNode; onOpenThread:(threadId:string)=>void;
-  /** Execution settings: shown inside Get started until set up, then behind the header's Settings button. */
+  /** Agent configuration: shown inside Get started until set up, then behind the header's Settings button. */
   settings?:ReactNode;
 }) {
   const [data,setData] = useState<DashboardData|null>(null);
@@ -127,10 +128,11 @@ export function Dashboard({api,projectId,refreshKey,renderChat,onOpenThread,sett
   const title=selectedProblem?problemTitle(selectedProblem,data):selectedSolution?.title;
   useEffect(()=>{if(selection&&window.innerWidth<=760){detailRef.current?.focus({preventScroll:true});detailRef.current?.scrollIntoView?.({block:"start"});}},[selection,title]);
   return <main className="si-root" data-bb-plugin="self-improve" aria-label="Self improve">
-    <header className="si-header"><div className="si-brand"><span className="si-brand-icon"><LoopIcon size={26}/></span><div><h1>Self improve</h1><p>Find patterns. Test ideas. Keep the evidence.</p></div></div><div className="si-header-actions">{data&&<Badge tone={data.health.issues.length?"warn":data.health.enabled?"good":"neutral"}>{data.health.issues.length?"Needs attention":data.health.enabled?"Scheduled runs on":"Scheduled runs off"}</Badge>}{setupReady&&settings&&<button className="si-button si-button-quiet" aria-expanded={settingsOpen} onClick={()=>setSettingsOpen(open=>!open)}>Settings</button>}<button className="si-button si-button-quiet" onClick={()=>void reload()} disabled={loading}>{loading?"Refreshing…":"Refresh"}</button><button className="si-button si-button-primary" onClick={()=>{setIntakeOpen(true);setIntakeNotice("");}} disabled={intakeOpen}>Add problem / goal</button></div></header>
+    <header className="si-header"><div className="si-brand"><span className="si-brand-icon"><LoopIcon size={26}/></span><div><h1>Self improve</h1><p>Find patterns. Test ideas. Keep the evidence.</p></div></div><div className="si-header-actions">{data&&<Badge tone={data.health.issues.length?"warn":data.health.enabled?"good":"neutral"}>{data.health.issues.length?"Needs attention":data.health.enabled?"Scheduled runs on":"Scheduled runs off"}</Badge>}<button className="si-button si-button-quiet" aria-expanded={settingsOpen} onClick={()=>setSettingsOpen(open=>!open)}>Settings</button><button className="si-button si-button-quiet" onClick={()=>void reload()} disabled={loading}>{loading?"Refreshing…":"Refresh"}</button><button className="si-button si-button-primary" onClick={()=>{setIntakeOpen(true);setIntakeNotice("");}} disabled={intakeOpen}>Add problem / goal</button></div></header>
     {data&&<SetupGuide data={data} api={api} onQueued={()=>void reload()} settings={settings}/>}
     {/* Kept mounted while closed so opening Settings shows loaded values straight away. */}
-    {setupReady&&<section className="si-settings-panel" aria-label="Self improve settings" hidden={!settingsOpen}>{settings}</section>}
+    {/* While Get started is showing, Agent configuration lives there; the rest of the settings are always here. */}
+    <section className="si-settings-panel" aria-label="Self improve settings" hidden={!settingsOpen}><div className="si-settings-title"><h2>Settings</h2><button className="si-button si-button-quiet" onClick={()=>setSettingsOpen(false)}>Close</button></div>{setupReady&&settings}{api.getSettings&&<SettingsPage api={api as Parameters<typeof SettingsPage>[0]["api"]} refreshKey={refreshKey}/>}</section>
     {intakeOpen&&<ObjectiveForm api={api} onClose={()=>setIntakeOpen(false)} onCreated={recordId=>{setIntakeOpen(false);setIntakeNotice("Added. You can explore it now.");setTab("problems");setSearch("");setFilter("all");choose({kind:"problem",id:recordId});void reload();}}/>}
     {intakeNotice&&<p role="status" className="si-notice">{intakeNotice}</p>}
     {loadError&&<div className="si-notice si-notice-bad" role="alert"><span>{loadError}{data?" Showing the last loaded snapshot.":""}</span><button className="si-button" onClick={()=>void reload()}>Try again</button></div>}

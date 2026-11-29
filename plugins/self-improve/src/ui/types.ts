@@ -34,6 +34,12 @@ export interface DashboardApi {
   dashboard(input: Record<string, never>): Promise<DashboardData>;
   findProblems?(input: Record<string, never>): Promise<{ jobId: string }>;
   problemReport?(input: { problemId: string }): Promise<{ title: string; body: string; issueUrl: string | null; builtin?: { id: string; name: string } | null }>;
+  getSettings?(input: Record<string, never>): Promise<import("../../server/settings.js").SettingsView>;
+  saveSettings?(input: { expectedRevision: string; patch: Record<string, unknown> }): Promise<import("../../server/settings.js").SettingsView>;
+  setScheduled?(input: { enabled: boolean }): Promise<import("../../server/settings.js").SettingsView>;
+  saveTestCases?(input: { cases: Array<{ input: string; expected: string; group?: string }> }): Promise<import("../../server/settings.js").SettingsView>;
+  setDairToken?(input: { token: string | null }): Promise<import("../../server/settings.js").SettingsView>;
+  workerOptions?(input: Record<string, never>): Promise<{ projects: Array<{ id: string; name: string }>; environments: Array<{ id: string; projectId: string; label: string }> }>;
   forkPlugin?(input: { problemId: string }): Promise<{ forkId: string; threadId: string }>;
   chooseForkOutcome?(input: { forkId: string; choice: "upstream-pr" | "keep" }): Promise<unknown>;
   applyImprovement?(input: { solutionId: string }): Promise<unknown>;

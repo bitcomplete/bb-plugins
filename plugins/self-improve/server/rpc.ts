@@ -9,6 +9,7 @@ import { builtinPlugin, bindForkThread, chooseForkOutcome, createFork, forkPromp
 import { nativeExecution } from "../src/native-execution.js";
 import { applyTestedImprovement, setImprovementEnabled, listImprovements } from "../src/improvements.js";
 import { dashboard } from "./dashboard.js";
+import { saveSettings, saveTestCases, setDairToken, setScheduled, settingsView } from "./settings.js";
 import type { Context } from "./wiring.js";
 
 /** Owner actions come from the BB app, CLI or the owner's agents; another plugin cannot invoke them on the owner's behalf. */
@@ -52,6 +53,11 @@ export async function reportFor(ctx: Context, problemId: string) {
 export function registerRpc(ctx: Context): void {
   const { bb, store, chats, changed } = ctx;
   bb.rpc.register(rpcContract, ownerOnlyHandlers({
+    getSettings: () => settingsView(ctx),
+    saveSettings: async input => { const view = await saveSettings(ctx, input.expectedRevision, input.patch); ctx.refreshExecution(); return view; },
+    setScheduled: async input => { const view = await setScheduled(ctx, input.enabled); changed(); return view; },
+    saveTestCases: async input => { const view = await saveTestCases(ctx, input.cases); changed(); return view; },
+    setDairToken: async input => setDairToken(ctx, input.token),
     getExecution: () => executionView(ctx),
     workerOptions: async () => {
       // Projects and their ready environments, for choosing where agent work runs.
@@ -66,7 +72,7 @@ export function registerRpc(ctx: Context): void {
     problemReport: async input => { const { problem: _, ...report } = await reportFor(ctx, input.problemId); return report; },
     forkPlugin: async input => {
       const { config } = ctx;
-      if (!config.projectId || !config.environmentId || !config.providerId || !config.model) throw new Error("Choose where agent work runs under Execution first");
+      if (!config.projectId || !config.environmentId || !config.providerId || !config.model) throw new Error("Set up the agent configuration first: choose where Self improve's agents run and which model they use");
       const report = await reportFor(ctx, input.problemId);
       if (!report.builtin) throw new Error("Only a built-in BB plugin can be forked; use the report for this one");
       const version = await bb.sdk.system.version().catch(() => null) as { currentVersion?: string; currentCommit?: string | null } | null;
@@ -90,12 +96,12 @@ export function registerRpc(ctx: Context): void {
     },
     findProblems: () => {
       const { config } = ctx;
-      if (!config.projectId || !config.environmentId || !config.providerId || !config.model) throw new Error("Choose where agent work runs under Execution first");
+      if (!config.projectId || !config.environmentId || !config.providerId || !config.model) throw new Error("Set up the agent configuration first: choose where Self improve's agents run and which model they use");
       const jobId = ctx.services.enqueue("miner", `manual:${randomUUID()}`); changed(); return { jobId };
     },
     setExecution: async input => {
       await ctx.updateConfig(async (existing, raw) => {
-        if (stableId("configuration", raw) !== input.expectedRevision) throw new Error("Configuration changed; reload execution settings before saving");
+        if (stableId("configuration", raw) !== input.expectedRevision) throw new Error("The agent configuration changed somewhere else. Reload it before saving.");
         // The worker project and environment are chosen here too; the environment must belong to the project and be ready.
         if (input.selection.projectId !== existing.projectId || input.selection.environmentId !== existing.environmentId) {
           const environment = await bb.sdk.environments.get({ environmentId: input.selection.environmentId }).catch(() => null) as { projectId?: string; status?: string } | null;

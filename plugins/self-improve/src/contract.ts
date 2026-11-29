@@ -3,9 +3,15 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { AppliedImprovement } from "./improvements.js";
 import type { ForkRecord } from "./forks.js";
+import type { SettingsView } from "../server/settings.js";
 import type { DashboardData } from "./ui/types.js";
 const id = z.string().min(1).max(200);
 export const rpcContract = defineRpcContract({
+  getSettings: { input: z.object({}).strict(), output: z.custom<SettingsView>() },
+  saveSettings: { input: z.object({ expectedRevision: z.string().min(1).max(200), patch: z.record(z.string(), z.unknown()) }).strict(), output: z.custom<SettingsView>() },
+  setScheduled: { input: z.object({ enabled: z.boolean() }).strict(), output: z.custom<SettingsView>() },
+  saveTestCases: { input: z.object({ cases: z.array(z.object({ input: z.string().max(16000), expected: z.string().max(8000), group: z.string().max(100).optional() }).strict()).max(50) }).strict(), output: z.custom<SettingsView>() },
+  setDairToken: { input: z.object({ token: z.string().max(10000).nullable() }).strict(), output: z.custom<SettingsView>() },
   getExecution: { input: z.object({}).strict(), output: z.custom<ExecutionSettingsView>() },
   workerOptions: { input: z.object({}).strict(), output: z.custom<{ projects: Array<{ id: string; name: string }>; environments: Array<{ id: string; projectId: string; label: string }> }>() },
   findProblems: { input: z.object({}).strict(), output: z.object({ jobId: z.string() }) },

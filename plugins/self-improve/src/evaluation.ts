@@ -47,7 +47,7 @@ const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 const boundedId = (value: string, name: string) => { if (!/^[A-Za-z0-9_-]{1,100}$/.test(value)) throw new Error(`invalid ${name}`); };
 const boundedText = (value: string, name: string, limit: number) => { if (typeof value !== "string" || !value.length || value.length > limit || value.includes("\0")) throw new Error(`invalid ${name}`); };
 function fixtureKeys(fixture: EvaluationCase): string[] { return [`task:${fixture.id}`, `family:${fixture.familyId}`, `input:${sha(fixture.input.normalize("NFKC").trim().toLowerCase())}`].map(sha); }
-function validateSuite(suite: EvaluationSuite): void {
+export function validateSuite(suite: EvaluationSuite): void {
   boundedId(suite.id, "suite ID");
   if (!Array.isArray(suite.development) || !Array.isArray(suite.heldOut) || suite.development.length < 1 || suite.development.length > 50 || suite.heldOut.length > 100) throw new Error("evaluation needs 1–50 development and at most 100 reserved held-out cases");
   const ids = new Set<string>();

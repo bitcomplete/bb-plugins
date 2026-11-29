@@ -25,7 +25,7 @@ it("decides which projects receive improvements in one place", () => {
 });
 
 it("explains recorded stage codes in plain language", () => {
-  expect(stageErrorHelp("configure-bb-provider-model-project-environment")).toBe("Execution isn't set up");
+  expect(stageErrorHelp("configure-bb-provider-model-project-environment")).toBe("the agent configuration isn't set up");
   expect(stageErrorHelp("native-task-timeout,invalid-model-json")).toBe("an agent session took longer than the task timeout (taskTimeoutMs); the model's answer couldn't be read");
   expect(stageErrorHelp("something-new")).toBe("something-new");
 });

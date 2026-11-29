@@ -1,17 +1,29 @@
 # Configuration
 
-Choose where agent work runs, the provider, model and permission mode under **Execution** on the dashboard. Other settings live in the `config` JSON setting (**Settings → Plugins → Self improve**); the DAIR token and test cases are separate secret settings, and **Run scheduled improvements** is a separate switch.
+Everything is on the **Settings** page in Self improve (the **Settings** button on the dashboard):
 
-Read the configuration with `bb self-improve config`. Change one setting with `bb self-improve config --set key=value` (for example `autoApply=false`), or replace the whole JSON with `--value '<JSON>'`; omitted fields take their defaults. An invalid value is refused with the field that failed. If the saved configuration is already invalid, the dashboard names the field and `--set` repairs it.
+| Section | What it sets |
+| --- | --- |
+| Agent configuration | Where Self improve's agents run (project and environment), the provider and model, reasoning level and permission mode. |
+| Agent sessions | How many run at once (`concurrency`) and the time limit per session (`taskTimeoutMs`). |
+| Schedule | **Run scheduled improvements**. |
+| Improvements | **Apply tested improvements automatically** (`autoApply`) and which projects receive them (`scopeProjectIds`). |
+| Test cases | Development test cases, as a table. |
+| Privacy | Names to hide (`redactedNames`). |
+| Advanced | Search limits, a task history source, research and the Laya detector, problem ranking, and the whole configuration as JSON. |
 
-## BB execution and scope
+Each section saves on its own and names the field if a value is invalid. The same settings are in BB's plugin settings as JSON (pretty-printed), and the CLI has `bb self-improve config` to read them and `config --set key=value` to change one. If the saved configuration is invalid, the dashboard names the field and `--set` repairs it.
+
+The fields, for reference:
+
+## Agent configuration and scope
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `providerId`, `model` | Empty | Explicit BB provider and model selection. No provider is silently chosen. |
 | `reasoningLevel`, `serviceTier` | Unset | Optional BB execution preferences. Host picker changes save one coherent selection. |
 | `permissionMode` | `accept-edits` | Requested BB permission mode; BB/provider capabilities still govern execution. |
-| `projectId`, `environmentId` | Empty | The project and environment where agent work runs. Chosen under **Execution**. |
+| `projectId`, `environmentId` | Empty | The project and environment where agent work runs. Chosen under **Agent configuration**. |
 | `taskTimeoutMs` | `120000` | Autonomous task deadline; range 1,000–900,000 ms. Cancellation is best effort at the provider boundary. |
 | `scopeProjectIds` | `[]` | Projects whose turns receive applied improvements. Empty means every project except the worker project. |
 | `autoApply` | `true` | Apply fixes that pass their test runs without waiting for you. Each applied improvement can still be disabled. |

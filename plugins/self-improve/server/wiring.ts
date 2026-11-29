@@ -20,10 +20,10 @@ import { createResearch } from "./research.js";
 /** Builds the plugin's services and background work and wires them to BB. The returned context is shared by the RPC, agent and CLI modules. */
 export async function createContext(bb: BbPluginApi) {
   const settings = bb.settings.define({
-    enabled: { type: "boolean", label: "Run scheduled improvements", default: false },
-    config: { type: "string", label: "Configuration (JSON)", experimental_multiline: true, default: JSON.stringify(defaultConfig(), null, 2) },
+    enabled: { type: "boolean", label: "Run scheduled improvements", description: "Also on the Settings page in Self improve.", default: false },
+    config: { type: "string", label: "Configuration (JSON)", description: "Easier to change on the Settings page in Self improve.", experimental_multiline: true, default: JSON.stringify(defaultConfig(), null, 2) },
     dairToken: { type: "string", secret: true, label: "DAIR OAuth access token" },
-    evaluationSuite: { type: "string", secret: true, label: "Development evaluation suite (JSON)", description: "Test cases for trying fixes: inputs with the exact expected answer. See the setup guide for the format." },
+    evaluationSuite: { type: "string", secret: true, label: "Development test cases (JSON)", description: "Easier to edit as a table on the Settings page in Self improve." },
   });
   let values = await settings.get();
   const db = bb.storage.database(); bb.storage.migrate(db, MIGRATIONS); const store = new Store(db);
@@ -142,18 +142,22 @@ export async function createContext(bb: BbPluginApi) {
       // A broken saved configuration is replaced rather than blocking its own repair.
       const raw = (await settings.get()).config; let current: Config; try { current = parseConfig(raw); } catch { current = defaultConfig(); }
       const value = checkConfig(typeof patch === "function" ? await patch(current, raw) : { ...current, ...patch });
-      await settings.experimental_set({ config: JSON.stringify(value) });
+      // Pretty-printed, so the JSON in BB's plugin settings stays readable.
+      await settings.experimental_set({ config: JSON.stringify(value, null, 2) });
       values = await settings.get(); applyConfig();
       return value;
     });
     configurationWrite = next; return next;
   };
 
+  /** Writes other settings (scheduling, test cases, the DAIR token) and reloads them before returning. */
+  const setSettings = async (next: Parameters<typeof settings.experimental_set>[0]) => { await settings.experimental_set(next); values = await settings.get(); applyConfig(); };
+
   return {
     bb, store, settings, usage, nativeTasks, chats, services, research,
     get config() { return config; }, get values() { return values; }, get bbVersion() { return bbVersion; },
     get configurationError() { return configurationError; }, get exportError() { return exportError; },
-    signal: stop.signal, privacy, clean, owns, changed, refreshExecution, updateConfig,
+    signal: stop.signal, privacy, clean, owns, changed, refreshExecution, updateConfig, setSettings,
   };
 }
 export type Context = Awaited<ReturnType<typeof createContext>>;
