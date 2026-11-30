@@ -1288,10 +1288,11 @@ export type Binding = {
    * BB-414 (C4): the stored assessment's liveness, joined into every binding
    * read (`assessments.liveness`), never a column of its own. `stalled` is the
    * reconcile's own derivation; `live` is the composed live-source answer the
-   * untyped and ops `observedStall` rule reads on read. Null with no
-   * assessment; a derived read, never patched.
+   * untyped and ops `observedStall` rule reads on read; `waited` is the typed
+   * wait's prior fingerprint (BB-333), read by the reconcile's waited-ref
+   * transition check. Null with no assessment; a derived read, never patched.
    */
-  assessedLiveness?: { stalled: boolean; live: boolean } | null;
+  assessedLiveness?: { stalled: boolean; live: boolean; waited?: string | null } | null;
   /** The reason the last wake was delivered (BB-154); cleared by the report it produced. */
   lastWakeReason: string | null;
   /** Consecutive requeue-only wakes with the same wait (BB-154). */
@@ -1317,8 +1318,8 @@ type BindingRow = Record<string, unknown> & { id: string };
 
 const readyDefault = (): ReadyState => readyStateSchema.parse({});
 
-/** BB-414: the joined `assessments.liveness`, the part `Binding` carries; the extra fields are dropped. */
-const assessedLivenessSchema = z.object({ stalled: z.boolean(), live: z.boolean().default(false) });
+/** BB-414: the joined `assessments.liveness`, the part `Binding` carries (BB-423 adds `waited`); the other fields are dropped. */
+const assessedLivenessSchema = z.object({ stalled: z.boolean(), live: z.boolean().default(false), waited: z.string().nullable().default(null) });
 
 function rowToBinding(r: BindingRow): Binding {
   const str = (k: string) => (r[k] === null || r[k] === undefined ? null : String(r[k]));
