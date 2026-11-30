@@ -81,8 +81,7 @@ export function currentStoredGate(gate: unknown, pull: EntitySnapshot): StoredGa
  * when the project steward has just forwarded a `project`-entry approval to
  * the owner (BB-322 round 2), so the key changes and the read refreshes.
  */
-export function assessedGate(store: AssessmentStore, binding: Binding, pull: EntitySnapshot, at: number, bigDecisions: readonly BigDecision[] = [], forceMark?: DecideMark): PrGate {
-  const row = store.assessment(binding.id);
+export function assessedGate(store: AssessmentStore, binding: Binding, pull: EntitySnapshot, at: number, bigDecisions: readonly BigDecision[] = [], forceMark?: DecideMark, row: ReturnType<AssessmentStore["assessment"]> = store.assessment(binding.id)): PrGate {
   const known = storedPullGate(row?.gate, pull);
   // BB-322 owner review: the stored decide mark is reused only while the head
   // is unchanged. A push can add a file that moves the pull between the owner's

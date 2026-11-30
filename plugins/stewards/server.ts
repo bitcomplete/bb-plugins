@@ -4489,7 +4489,7 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       // the one `needsYou` builds. The caller passes the project's open questions
       // and the open bindings' id set, read once (BB-294), so a row's predicate
       // does not re-query them per binding.
-      if (store.openNeeds(b.id).some((n) => needView(n, b).actionable)) return true;
+      if (store.openNeeds(b.id).some((n) => needView(n, b, n.kind === "approve-pr" || n.kind === "merge" ? storedAssessment(b.id) : undefined).actionable)) return true;
       if (questions.some((q) => q.bindingId === b.id)) return true;
       const escalations = store.openEscalations(b.id).filter((x) => x.route === "user" && !x.isQuestion && x.resolutionKind === null);
       if (escalations.length === 0) return false;
@@ -5675,6 +5675,22 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
     const pendingCompare = new Map<string, { input: AssessmentInput; assessment: Assessment; composed: ComposedAssessment }>();
 
     /**
+     * BB-423: one stored assessment read per reconcile, reused by every surface
+     * in the look. A reconcile marks its binding active (`reconcileBinding`),
+     * the first read caches the row, `recordAssessed` drops it so the look's own
+     * write is seen, and the look clears both when it ends. Outside a look this
+     * is exactly `store.assessment`, so the board, the report path and the CLI
+     * are unchanged.
+     */
+    const activeLooks = new Set<string>();
+    const lookAssessment = new Map<string, ReturnType<typeof store.assessment>>();
+    function storedAssessment(bindingId: string): ReturnType<typeof store.assessment> {
+      if (!activeLooks.has(bindingId)) return store.assessment(bindingId);
+      if (!lookAssessment.has(bindingId)) lookAssessment.set(bindingId, store.assessment(bindingId));
+      return lookAssessment.get(bindingId) ?? null;
+    }
+
+    /**
      * BB-293/BB-322/BB-333/BB-375/BB-400/BB-414: the binding's one assessment,
      * from the rows the look already holds. BB-333 made the typed-wait
      * derivation authoritative; BB-375 made the reconcile its only writer;
@@ -5686,6 +5702,9 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
      */
     function recordAssessed(b: Binding, input: AssessmentInput, composed: ComposedAssessment, assessment: Assessment): void {
       store.recordAssessment({ bindingId: b.id, at: input.now, gate: assessment.gate, worker: assessment.worker, liveness: assessment.liveness, resources: composed.resources, holds: composed.holds });
+      // BB-423: the look's cached row is now stale; the next `storedAssessment`
+      // reads the row this write just made, once.
+      lookAssessment.delete(b.id);
       // BB-414: the `noWakeSource` divergence surface is retired with the column
       // it compared, so the other surfaces' rows are all that record now. BB-415
       // (C8) keeps the `compose.reasons` row for the look's end
@@ -5740,12 +5759,16 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
         // not leak into this look's `compose.reasons` comparison.
         declinedThisLook.delete(bindingId);
         pendingCompare.delete(bindingId);
+        activeLooks.add(bindingId);
+        lookAssessment.delete(bindingId);
         try {
           await reconcileOnce(bindingId, force);
         } finally {
           const after = store.binding(bindingId);
           if (after !== null && interest(after) !== leased) pushInterest();
           recordLookDivergences(bindingId);
+          activeLooks.delete(bindingId);
+          lookAssessment.delete(bindingId);
         }
       });
     }
@@ -6133,7 +6156,7 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       const waitedKind = b.wait?.kind ?? null;
       const priorWaited =
         waitedKind === "pull" || waitedKind === "review"
-          ? ((store.assessment(b.id)?.liveness as { waited?: string | null } | null | undefined)?.waited ?? null)
+          ? (b.assessedLiveness?.waited ?? null)
           : null;
       // BB-351: a wait stored before `wait_since` existed (or by a report that
       // predates it) starts its clock on the first look that sees it, so a wait
@@ -6229,7 +6252,14 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       const workerInFlight = assessment?.worker.inFlight ?? assessWorker(workers).inFlight;
       // BB-203: an open need or `user` escalation keeps the worker's own pull
       // request activity loud, so the steward can reconcile the user's item.
-      const userWaiting = store.openNeeds(b.id).length > 0 || store.openEscalations(b.id).some((x) => x.status === "open" && x.route === "user");
+      // BB-423: the assessment input already read the binding's open needs and
+      // escalations this look (`buildAssessmentInput`), and only the overdue
+      // path (which refreshes `assessmentInput`) can have changed them since,
+      // so reuse them rather than re-reading the store.
+      const userWaiting =
+        assessmentInput !== null
+          ? assessmentInput.needs.length > 0 || assessmentInput.escalations.some((x) => x.status === "open" && x.route === "user")
+          : store.openNeeds(b.id).length > 0 || store.openEscalations(b.id).some((x) => x.status === "open" && x.route === "user");
       const fresh = prev === null ? [] : diffObserved(prev, observed, { own: ownThreads(b), stewardThreadId: b.threadId, approved: ready.approval !== null, cursor: b.commentCursor, workerInFlight, userWaiting, ownPulls, stageOf: (state) => phaseOf(playbook, state)?.stage ?? null, activeStages: activeStageSet(playbook.stages), userThread: (threadId) => isUserThread(approvalsCtx, threadId), source: observed.entity.source, owner: observed.entity.source === "local" ? observed.entity.viewer : null });
       changes.push(...fresh);
       // BB-248: a label that changes the phase with no state change is news
@@ -15618,14 +15648,14 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
     });
 
     /** One open "needs you" item, with whether its button can act now and why not when it cannot. */
-    function needView(n: Need, b: Binding): { id: string; bindingId: string; key: string; kind: string; url: string | null; entityUrl: string | null; escalationId: string | null; choices: string[]; lessonId: string | null; prUrl: string | null; what: string; how: string | null; why: string | null; details: string | null; specDiff: string | null; specChangedLines: number | null; specCommentUrl: string | null; specFullText: string | null; destination: string | null; threadId: string | null; createdAt: number; actionable: boolean; notActionable: string | null; actions: NeedAction[]; freeText: boolean } {
+    function needView(n: Need, b: Binding, assessmentRow?: ReturnType<typeof store.assessment>): { id: string; bindingId: string; key: string; kind: string; url: string | null; entityUrl: string | null; escalationId: string | null; choices: string[]; lessonId: string | null; prUrl: string | null; what: string; how: string | null; why: string | null; details: string | null; specDiff: string | null; specChangedLines: number | null; specCommentUrl: string | null; specFullText: string | null; destination: string | null; threadId: string | null; createdAt: number; actionable: boolean; notActionable: string | null; actions: NeedAction[]; freeText: boolean } {
       let actionable = true;
       let notActionable: string | null = null;
       let threadId: string | null = null;
       if (n.kind === "approve-pr" || n.kind === "merge") {
         const observed = b.lastSnapshot;
         const target = observed === null ? null : [observed.entity, ...observed.pulls].find((e) => (e.url ?? e.key) === n.url || e.key === n.url) ?? null;
-        const gate = target === null ? null : assessedGate(store, b, target, now());
+        const gate = target === null ? null : assessedGate(store, b, target, now(), undefined, undefined, assessmentRow);
         if (n.kind === "approve-pr") {
           actionable = gate?.needsOwnerApproval ?? false;
           notActionable = actionable ? null : (gate?.missing ?? "the pull request has not been observed yet");
@@ -15669,9 +15699,14 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       const needs = store.openNeeds(b.id);
       if (needs.length === 0) return;
       const after: Binding = { ...b, lastSnapshot: observed, ...(ready === undefined ? {} : { ready }) };
+      // BB-423: read the stored assessment once for the whole signal, not once
+      // per gate item and once per view; only a gate item needs it. The row is
+      // reused for the before and after views (the gate itself still recomputes
+      // from each binding's `ready`, so the answer is unchanged).
+      const assessmentRow = needs.some((n) => n.kind === "approve-pr" || n.kind === "merge") ? storedAssessment(b.id) : undefined;
       const flipped = needs.some((n) => {
-        const before = needView(n, b);
-        const next = needView(n, after);
+        const before = needView(n, b, assessmentRow);
+        const next = needView(n, after, assessmentRow);
         return before.actionable !== next.actionable || before.notActionable !== next.notActionable;
       });
       if (flipped) store.signal(b.projectId, ["last_snapshot"]);

@@ -6,11 +6,12 @@
 // loosen it to an inequality.
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { playbookPath } from "./config.js";
-import { issue, pull } from "./fixtures.js";
+import { playbookPath, PROJECT_FILE } from "./config.js";
+import { comment, issue, pull } from "./fixtures.js";
+import type { KubectlResult } from "./kubectl.js";
 import { countingDatabase, createReadCounts } from "./read-counts.js";
 import { SOURCE_PLUGIN_IDS } from "./source-contract.js";
-import { LINEAR_TICKETS } from "./templates.js";
+import { LINEAR_TICKETS, OPS_WATCH } from "./templates.js";
 import { setup } from "./test-world.js";
 
 describe("the read counters (BB-297)", () => {
@@ -196,7 +197,15 @@ describe("a reconcile pass over a fixed binding set (BB-297)", () => {
     // `store.openNeeds` (two statements) duplicated rows the look already held.
     // That is four store reads per binding, sixteen over the four bindings. No
     // read is added.
-    expect(reconcile).toEqual({ storeReads: 169, sourceCalls: 12, reconciles: 4, bindings: 4 });
+    // BB-423 lowered them 169 → 157: `userWaiting` reuses the assessment
+    // input's `needs`/`escalations` (`buildAssessmentInput` already read them)
+    // instead of re-reading `store.openNeeds` (two statements) and
+    // `store.openEscalations` (one), three reads per binding, twelve over the
+    // four bindings. The stored assessment row is read at most once per
+    // reconcile: the `signalNeedActionability` before/after views share one
+    // read, and the typed-wait prior fingerprint comes from the joined
+    // `assessedLiveness` rather than a second `store.assessment` read.
+    expect(reconcile).toEqual({ storeReads: 157, sourceCalls: 12, reconciles: 4, bindings: 4 });
     expect(wake).toEqual({ storeReads: 15, sourceCalls: 0, wakes: 1 });
   });
 
@@ -216,5 +225,62 @@ describe("a reconcile pass over a fixed binding set (BB-297)", () => {
     expect(text).toMatch(/Reads and source calls \(BB-297\):/u);
     expect(text).toMatch(/reconcile pass: \d+ store reads, \d+ source calls over \d+ reconciles? at 1 binding \(\d+\.\d reads, \d+\.\d calls per reconcile\)/u);
     expect(text).toMatch(/wake: \d+ store reads, \d+ source calls over \d+ wakes? \(\d+\.\d reads, \d+\.\d calls per wake\)/u);
+  });
+});
+
+// BB-423: the stored assessment row is read at most once per reconcile and the
+// value reused. `signalNeedActionability` computes a before and an after view
+// of every open gate item and used to read `store.assessment` (and the
+// project approvals, remembered requesters and re-requested delegates) once per
+// view; it now reads the row once and hands it to both. The typed-wait prior
+// fingerprint reads the joined `assessedLiveness.waited` instead of a second
+// `store.assessment`. A ticket binding with an open gate item exercises the
+// first path; an ops binding has no assessment to compose and exercises the
+// second. The counts are pinned, not loosened to an inequality.
+describe("the stored assessment is read at most once per reconcile (BB-423)", () => {
+  /** Count `store.assessment` calls; the counter adds no store read of its own. */
+  const countAssessmentReads = (t: Awaited<ReturnType<typeof setup>>): (() => number) => {
+    let calls = 0;
+    const store = t.hooks.store as unknown as Record<string, unknown>;
+    const original = (store.assessment as (...a: unknown[]) => unknown).bind(store);
+    store.assessment = (...args: unknown[]) => {
+      calls += 1;
+      return original(...args);
+    };
+    return () => calls;
+  };
+
+  it("a ticket binding with an open merge item reads it once", async () => {
+    const t = await setup();
+    t.entities.set("uuid-12", issue({ id: "uuid-12", key: "ENG-12", state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", state: "open", comments: [comment({ id: "r1", author: "jane", body: "<!-- bb-review round=1 sha=aaaaaaa1 verdict=approved lane=no-review -->", signedBy: "thr_reviewer", createdAt: "2026-10-14T16:00:00Z" })] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+    const b = t.hooks.store.create({ projectId: "p1", source: "linear", entityId: "uuid-12", entityKey: "ENG-12", url: null, title: "ENG-12", kind: "ticket", playbook: "linear-tickets", playbookVersion: "v1", parentBindingId: null, phase: "In Progress", stage: "build" });
+    t.hooks.store.patch(b.id, { threadId: "thr_steward" });
+    t.hooks.store.addWorker("thr_w1", b.id, "ENG-12: implement");
+    t.hooks.store.setWorker("thr_w1", "finished", "Watching acme/web#7 for the review.");
+    t.hooks.store.fileNeed({ bindingId: b.id, kind: "merge", url: "https://github.com/acme/web/pull/7", what: "Merge acme/web#7", how: null, filedBy: "steward" });
+    t.threads.set("thr_steward", { status: "idle", archivedAt: null });
+    await t.hooks.loadConfig("p1");
+    // The first look writes the snapshot the second look's gate item reads.
+    await t.hooks.reconcilePass("p1");
+    const assessmentReads = countAssessmentReads(t);
+    await t.hooks.reconcilePass("p1");
+    expect(assessmentReads()).toBe(1);
+  });
+
+  it("an ops binding reads it zero times", async () => {
+    const kubectl = async (args: string[]): Promise<KubectlResult> => (args[0] === "get" ? { exitCode: 0, stdout: args.includes("json") ? JSON.stringify({ items: [] }) : "", stderr: "" } : { exitCode: 0, stdout: "yes\n", stderr: "" });
+    const t = await setup({ kubectl });
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["ENG"] }, ops: { targets: [{ kind: "k8s-namespace", name: "web-production" }] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.hooks.forgetConfigs();
+    const target = "k8s-namespace/web-production";
+    const b = t.hooks.store.create({ projectId: "p1", source: "ops", entityId: target, entityKey: target, url: null, title: "Ops watch: web-production", kind: "ops", playbook: "ops-watch", playbookVersion: "v1", parentBindingId: null, phase: "watching", stage: "watch" });
+    t.hooks.store.patch(b.id, { threadId: "thr_ops" });
+    t.threads.set("thr_ops", { status: "idle", archivedAt: null });
+    await t.hooks.loadConfig("p1");
+    const assessmentReads = countAssessmentReads(t);
+    await t.hooks.reconcilePass("p1");
+    expect(assessmentReads()).toBe(0);
   });
 });
