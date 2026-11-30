@@ -111,7 +111,7 @@ import { acceptServedContribution, composeAssessment, type ComposedAssessment, t
 import { bindingHeld, schedulingHolds } from "./holds.js";
 import { nonActionsSchema, sortedNonActions, type NonActionCode } from "./non-actions.js";
 import { ASK_ON_SLACK_CHOICE, NOT_ON_SLACK_CHOICE, SLACK_PLUGIN_ID, slackCanSend, slackCandidateLabel, slackNameCandidates, slackPersonKey, slackPersonLabel, slackPersonNotOnSlack, waitSlackAskOnceWhat, waitSlackInstruction, waitSlackTerminalWhat, type SlackCandidate, type SlackPerson, type SlackStatus, type WaitSlackContext } from "./wait-slack.js";
-import { assessedGate, currentStoredGate, storedGates } from "./assessed-gate.js";
+import { assessedGate, currentStoredGate, storedGates, type AssessmentStore } from "./assessed-gate.js";
 import { ADOPTION_CHOICES, adoptionChoices, adoptionHow, adoptionQuestion, alertClockAt, alertFingerprint, batchAlert, deadlineAt, depsLookSchema, dueDate, isBatchable, overdue, priorityFor, priorityLabel, priorityLabelForSeverity, reminderText, repoOfFingerprint, sightingOf, snoozeUntil, type DepsFinding, type DepsLook, type DepsTicket } from "./deps.js";
 import { hostContract } from "./host-contract.js";
 import { MULTI_REPO_ENVIRONMENT_PROVIDER_ID, MULTI_REPO_PLUGIN_ID, multiRepoEnvironmentFlags, multiRepoFreshEnvironment, multiRepoSource, nativeSource, projectSourceLabel, sourceRpcMissing, type FreshEnvironment, type NativeGitRead, type ProjectSource } from "./project-source.js";
@@ -4489,7 +4489,7 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       // the one `needsYou` builds. The caller passes the project's open questions
       // and the open bindings' id set, read once (BB-294), so a row's predicate
       // does not re-query them per binding.
-      if (store.openNeeds(b.id).some((n) => needView(n, b, n.kind === "approve-pr" || n.kind === "merge" ? storedAssessment(b.id) : undefined).actionable)) return true;
+      if (store.openNeeds(b.id).some((n) => needView(n, b, n.kind === "approve-pr" || n.kind === "merge" ? storedAssessment(b.id) : undefined, lookGateStore(b.id)).actionable)) return true;
       if (questions.some((q) => q.bindingId === b.id)) return true;
       const escalations = store.openEscalations(b.id).filter((x) => x.route === "user" && !x.isQuestion && x.resolutionKind === null);
       if (escalations.length === 0) return false;
@@ -5688,6 +5688,39 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       if (!activeLooks.has(bindingId)) return store.assessment(bindingId);
       if (!lookAssessment.has(bindingId)) lookAssessment.set(bindingId, store.assessment(bindingId));
       return lookAssessment.get(bindingId) ?? null;
+    }
+
+    /**
+     * BB-423: the store `assessedGate` writes through inside a look. Its gate
+     * refresh is a read-modify-write (it rebuilds `pulls` from the row and
+     * stores them), so a write must update the look's cached row: otherwise a
+     * later view rebuilds from the pre-write row and drops the entry the
+     * earlier view just stored. The wrapper refreshes the cache with exactly
+     * the row it wrote, so a look still reads the stored assessment once.
+     */
+    function lookGateStore(bindingId: string): AssessmentStore {
+      return {
+        assessment: (id) => store.assessment(id),
+        recordAssessment: (fields) => {
+          store.recordAssessment(fields);
+          if (activeLooks.has(bindingId)) {
+            const previous = lookAssessment.get(bindingId);
+            lookAssessment.set(bindingId, {
+              bindingId: fields.bindingId,
+              at: fields.at,
+              gate: fields.gate,
+              worker: fields.worker,
+              liveness: fields.liveness,
+              resources: previous?.resources ?? [],
+              holds: previous?.holds ?? [],
+              nonActions: previous?.nonActions ?? {},
+            });
+          }
+        },
+        projectApprovals: (id) => store.projectApprovals(id),
+        pullRequesters: (id, url) => store.pullRequesters(id, url),
+        reviewerRequests: (id, url, headSha) => store.reviewerRequests(id, url, headSha),
+      };
     }
 
     /**
@@ -15648,14 +15681,14 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
     });
 
     /** One open "needs you" item, with whether its button can act now and why not when it cannot. */
-    function needView(n: Need, b: Binding, assessmentRow?: ReturnType<typeof store.assessment>): { id: string; bindingId: string; key: string; kind: string; url: string | null; entityUrl: string | null; escalationId: string | null; choices: string[]; lessonId: string | null; prUrl: string | null; what: string; how: string | null; why: string | null; details: string | null; specDiff: string | null; specChangedLines: number | null; specCommentUrl: string | null; specFullText: string | null; destination: string | null; threadId: string | null; createdAt: number; actionable: boolean; notActionable: string | null; actions: NeedAction[]; freeText: boolean } {
+    function needView(n: Need, b: Binding, assessmentRow?: ReturnType<typeof store.assessment>, gateStore: AssessmentStore = store): { id: string; bindingId: string; key: string; kind: string; url: string | null; entityUrl: string | null; escalationId: string | null; choices: string[]; lessonId: string | null; prUrl: string | null; what: string; how: string | null; why: string | null; details: string | null; specDiff: string | null; specChangedLines: number | null; specCommentUrl: string | null; specFullText: string | null; destination: string | null; threadId: string | null; createdAt: number; actionable: boolean; notActionable: string | null; actions: NeedAction[]; freeText: boolean } {
       let actionable = true;
       let notActionable: string | null = null;
       let threadId: string | null = null;
       if (n.kind === "approve-pr" || n.kind === "merge") {
         const observed = b.lastSnapshot;
         const target = observed === null ? null : [observed.entity, ...observed.pulls].find((e) => (e.url ?? e.key) === n.url || e.key === n.url) ?? null;
-        const gate = target === null ? null : assessedGate(store, b, target, now(), undefined, undefined, assessmentRow);
+        const gate = target === null ? null : assessedGate(gateStore, b, target, now(), undefined, undefined, assessmentRow);
         if (n.kind === "approve-pr") {
           actionable = gate?.needsOwnerApproval ?? false;
           notActionable = actionable ? null : (gate?.missing ?? "the pull request has not been observed yet");
@@ -15699,14 +15732,16 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       const needs = store.openNeeds(b.id);
       if (needs.length === 0) return;
       const after: Binding = { ...b, lastSnapshot: observed, ...(ready === undefined ? {} : { ready }) };
-      // BB-423: read the stored assessment once for the whole signal, not once
-      // per gate item and once per view; only a gate item needs it. The row is
-      // reused for the before and after views (the gate itself still recomputes
-      // from each binding's `ready`, so the answer is unchanged).
-      const assessmentRow = needs.some((n) => n.kind === "approve-pr" || n.kind === "merge") ? storedAssessment(b.id) : undefined;
+      // BB-423: read the stored assessment once for the whole signal and reuse
+      // it. `storedAssessment` caches the look's row; `lookGateStore` refreshes
+      // that cache when a view's `assessedGate` writes, so the second view and
+      // the later `needsUser` see the entry the first view stored. The gate
+      // itself still recomputes from each binding's `ready`.
+      const gateStore = lookGateStore(b.id);
       const flipped = needs.some((n) => {
-        const before = needView(n, b, assessmentRow);
-        const next = needView(n, after, assessmentRow);
+        const isGate = n.kind === "approve-pr" || n.kind === "merge";
+        const before = needView(n, b, isGate ? storedAssessment(b.id) : undefined, gateStore);
+        const next = needView(n, after, isGate ? storedAssessment(b.id) : undefined, gateStore);
         return before.actionable !== next.actionable || before.notActionable !== next.notActionable;
       });
       if (flipped) store.signal(b.projectId, ["last_snapshot"]);

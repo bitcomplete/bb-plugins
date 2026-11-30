@@ -11,6 +11,7 @@ import { comment, issue, pull } from "./fixtures.js";
 import type { KubectlResult } from "./kubectl.js";
 import { countingDatabase, createReadCounts } from "./read-counts.js";
 import { SOURCE_PLUGIN_IDS } from "./source-contract.js";
+import type { Observed } from "./store.js";
 import { LINEAR_TICKETS, OPS_WATCH } from "./templates.js";
 import { setup } from "./test-world.js";
 
@@ -282,5 +283,28 @@ describe("the stored assessment is read at most once per reconcile (BB-423)", ()
     const assessmentReads = countAssessmentReads(t);
     await t.hooks.reconcilePass("p1");
     expect(assessmentReads()).toBe(0);
+  });
+
+  // BB-423 review round 1: `assessedGate` is a read-modify-write. With the row
+  // cached, the second view's rebuild must start from the row the first view
+  // stored, not the pre-write row, or the first pull's entry is dropped. The
+  // two gate items on two pulls must both survive. Fails on the pre-fix head.
+  it("keeps both gate entries when two gate items write in one signal", async () => {
+    const t = await setup();
+    const web = pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", state: "open" });
+    const api = pull({ id: "acme/api#8", key: "acme/api#8", url: "https://github.com/acme/api/pull/8", state: "open" });
+    const entity = issue({ id: "uuid-12", key: "ENG-12", state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }, { key: "acme/api#8", url: "https://github.com/acme/api/pull/8" }] });
+    const b = t.hooks.store.create({ projectId: "p1", source: "linear", entityId: "uuid-12", entityKey: "ENG-12", url: null, title: "ENG-12", kind: "ticket", playbook: "linear-tickets", playbookVersion: "v1", parentBindingId: null, phase: "In Progress", stage: "build" });
+    t.hooks.store.patch(b.id, { threadId: "thr_steward" });
+    t.hooks.store.fileNeed({ bindingId: b.id, kind: "merge", url: "https://github.com/acme/web/pull/7", what: "Merge acme/web#7", how: null, filedBy: "steward" });
+    t.hooks.store.fileNeed({ bindingId: b.id, kind: "merge", url: "https://github.com/acme/api/pull/8", what: "Merge acme/api#8", how: null, filedBy: "steward" });
+    const snap: Observed = { entity, pulls: [web, api], at: t.now() };
+    t.hooks.store.patch(b.id, { lastSnapshot: snap });
+    // An assessment with no gate entries, so each view's `assessedGate` misses
+    // its key and rebuilds the pull list from the row it holds.
+    t.hooks.store.recordAssessment({ bindingId: b.id, at: t.now(), gate: { pulls: [] }, worker: {}, liveness: {} });
+    t.hooks.signalNeedActionability(b.id, snap);
+    const gate = t.hooks.store.assessment(b.id)?.gate as { pulls?: Array<{ pull: string }> };
+    expect((gate.pulls ?? []).map((p) => p.pull).sort()).toEqual(["acme/api#8", "acme/web#7"]);
   });
 });
