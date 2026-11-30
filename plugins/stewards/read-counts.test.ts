@@ -288,8 +288,11 @@ describe("the stored assessment is read at most once per reconcile (BB-423)", ()
   // BB-423 review round 1: `assessedGate` is a read-modify-write. With the row
   // cached, the second view's rebuild must start from the row the first view
   // stored, not the pre-write row, or the first pull's entry is dropped. The
-  // two gate items on two pulls must both survive. Fails on the pre-fix head.
-  it("keeps both gate entries when two gate items write in one signal", async () => {
+  // two gate items on two pulls must both survive. The outside-look case reads
+  // the store fresh per view; the inside-look case exercises `lookGateStore`'s
+  // cache refresh (BB-423 review round 2), and fails when that refresh is
+  // disabled.
+  const twoPullSignal = async () => {
     const t = await setup();
     const web = pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", state: "open" });
     const api = pull({ id: "acme/api#8", key: "acme/api#8", url: "https://github.com/acme/api/pull/8", state: "open" });
@@ -303,8 +306,21 @@ describe("the stored assessment is read at most once per reconcile (BB-423)", ()
     // An assessment with no gate entries, so each view's `assessedGate` misses
     // its key and rebuilds the pull list from the row it holds.
     t.hooks.store.recordAssessment({ bindingId: b.id, at: t.now(), gate: { pulls: [] }, worker: {}, liveness: {} });
+    return { t, b, snap };
+  };
+  const storedPulls = (t: Awaited<ReturnType<typeof setup>>, bindingId: string) => ((t.hooks.store.assessment(bindingId)?.gate as { pulls?: Array<{ pull: string }> }).pulls ?? []).map((p) => p.pull).sort();
+
+  it("keeps both gate entries when two gate items write outside a look", async () => {
+    const { t, b, snap } = await twoPullSignal();
     t.hooks.signalNeedActionability(b.id, snap);
-    const gate = t.hooks.store.assessment(b.id)?.gate as { pulls?: Array<{ pull: string }> };
-    expect((gate.pulls ?? []).map((p) => p.pull).sort()).toEqual(["acme/api#8", "acme/web#7"]);
+    expect(storedPulls(t, b.id)).toEqual(["acme/api#8", "acme/web#7"]);
+  });
+
+  it("keeps both gate entries when two gate items write inside a look", async () => {
+    const { t, b, snap } = await twoPullSignal();
+    // Inside a look the row is cached; the write must refresh the cache, or the
+    // second pull's rebuild drops the first pull's entry.
+    t.hooks.signalNeedActionabilityInLook(b.id, snap);
+    expect(storedPulls(t, b.id)).toEqual(["acme/api#8", "acme/web#7"]);
   });
 });
