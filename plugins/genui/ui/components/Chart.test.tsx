@@ -108,6 +108,45 @@ describe("charts with the Tufte charts setting off", () => {
   });
 });
 
+/** The text of every element `selector` matches in `markup`. */
+function texts(markup: string, selector: string): string[] {
+  const holder = document.createElement("div");
+  holder.innerHTML = markup;
+  return [...holder.querySelectorAll(selector)].map((element) => element.textContent ?? "");
+}
+
+describe("charts with the Tufte charts setting on", () => {
+  const spec = (name: string) => CASES.find(([found]) => found === name)![1]();
+
+  // Gridlines are ink that never changes with the data; the frame's length is itself a reading.
+  it("trade gridlines for a range frame from the data's low to its high", async () => {
+    const off = await draw(await spec("Chart"), false);
+    const on = await draw(await spec("Chart"), true);
+    expect(off).toContain('stroke-dasharray="2 3"');
+    expect(on).not.toContain("stroke-dasharray");
+    // iOS starts at 310 and Web ends at 1,340: the frame names both, and round values between.
+    expect(texts(on, 'text[text-anchor="end"]')).toEqual(["310", "500", "1K", "1.34K"]);
+  });
+
+  it("keep zero in the frame of bars, which stand on it, and a faint line there", async () => {
+    // North and South run 30 to 61, but every bar rises from zero: the frame does too.
+    const grouped = texts(await draw(await spec("bar-grouped"), true), 'text[text-anchor="end"]');
+    expect([grouped[0], grouped[grouped.length - 1]]).toEqual(["0", "61"]);
+    // Bars on both sides of zero: the frame spans them, and zero keeps a faint line.
+    const signed = await draw(await spec("bar-single"), true);
+    const frame = texts(signed, 'text[text-anchor="end"]');
+    expect([frame[0], frame[frame.length - 1]]).toEqual(["-3 ms", "22 ms"]);
+    expect(signed).toContain('stroke="var(--border)"');
+  });
+
+  it("name only the ends and a round value of a numeric x axis; categories keep their labels", async () => {
+    const years = texts(await draw(await spec("line-single"), true), 'text[text-anchor="middle"]');
+    expect(years).toEqual(["2019", "2022", "2024"]);
+    const days = texts(await draw(await spec("bar-single"), true), 'text[text-anchor="middle"]');
+    expect(days).toEqual(["Mon", "Tue", "Wed", "Thu", "Fri"]);
+  });
+});
+
 describe("the Tufte charts setting", () => {
   function Probe() {
     return <p>{String(useTufteCharts())}</p>;

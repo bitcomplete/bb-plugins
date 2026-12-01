@@ -3,6 +3,7 @@ import {
   countTicks,
   dialPoint,
   formatShare,
+  frameLabelIndices,
   funnelStages,
   heatLevel,
   intensity,
@@ -12,6 +13,7 @@ import {
   percentages,
   pieSlices,
   radarPoint,
+  rangeTicks,
   scatterPoints,
   stackSeries,
   stepGrid,
@@ -128,6 +130,59 @@ describe("countTicks", () => {
     expect(countTicks(17)).toEqual([0, 5, 10, 15, 20]);
     expect(countTicks(1)).toEqual([0, 1]);
     expect(countTicks(0)).toEqual([0, 1]);
+  });
+});
+
+describe("rangeTicks", () => {
+  // A range frame's ends are the data's own extremes: the axis is as long as the data, no longer.
+  it("labels the data's low and high, with round values between", () => {
+    expect(rangeTicks(310, 1340)).toEqual([310, 500, 1000, 1340]);
+    expect(rangeTicks(0, 37)).toEqual([0, 20, 37]);
+    expect(rangeTicks(-3, 22)).toEqual([-3, 0, 20, 22]);
+  });
+
+  it("keeps at most `inner` values between the ends, and none crowding a neighbour", () => {
+    expect(rangeTicks(0, 100, 0, 1)).toEqual([0, 50, 100]);
+    expect(rangeTicks(0, 100, 0, 2).length).toBeLessThanOrEqual(4);
+    // 1000 is only 40 below 1040: it goes.
+    expect(rangeTicks(310, 1040, 125)).toEqual([310, 500, 750, 1040]);
+    expect(rangeTicks(0.1, 0.35)).toEqual([0.1, 0.2, 0.3, 0.35]);
+  });
+
+  it("never draws two labels on one spot", () => {
+    expect(rangeTicks(5, 5)).toEqual([5]);
+    expect(rangeTicks(310, 320, 125)).toEqual([320]);
+  });
+});
+
+describe("frameLabelIndices", () => {
+  it("leaves categories alone: they keep every label", () => {
+    expect(frameLabelIndices(["W1", "W2", "W3"])).toBeNull();
+    expect(frameLabelIndices(["Mon", "Tue"])).toBeNull();
+    // Numbers that don't rise are ids, not a scale.
+    expect(frameLabelIndices(["3", "1", "2"])).toBeNull();
+    expect(frameLabelIndices(["2024"])).toBeNull();
+  });
+
+  it("names the ends of a numeric axis and a round value between, away from the ends", () => {
+    expect(frameLabelIndices(["2019", "2020", "2021", "2022", "2023", "2024"])).toEqual([0, 3, 5]);
+    expect(frameLabelIndices(Array.from({ length: 12 }, (_, i) => String(i + 1)))).toEqual([0, 4, 11]);
+    // Round values the labels don't hold are not invented.
+    expect(frameLabelIndices(["1.5", "3.7", "9.1"])).toEqual([0, 2]);
+  });
+
+  it("names the ends of dates and times and evenly spaced labels between", () => {
+    const days = Array.from({ length: 7 }, (_, i) => `2024-05-0${i + 1}`);
+    expect(frameLabelIndices(days)).toEqual([0, 2, 4, 6]);
+    expect(frameLabelIndices(["9:00", "10:00", "11:00", "12:00"])).toEqual([0, 1, 2, 3]);
+    expect(frameLabelIndices(["2024-01", "2024-02", "2024-03"])).toEqual([0, 1, 2]);
+  });
+
+  it("drops labels between the ends that would crowd them", () => {
+    const days = Array.from({ length: 7 }, (_, i) => `2024-05-0${i + 1}`);
+    expect(frameLabelIndices(days, 3)).toEqual([0, 3, 6]);
+    expect(frameLabelIndices(days, 4)).toEqual([0, 6]);
+    expect(frameLabelIndices(days, 7)).toEqual([0]);
   });
 });
 

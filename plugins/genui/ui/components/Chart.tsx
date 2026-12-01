@@ -5,7 +5,9 @@
 // draw themselves, areas fade in, bars grow from the baseline and donuts sweep
 // round. The arithmetic (stacking, slices, rounding) lives in chartMath.ts,
 // the shared drawing pieces in chartKit.tsx, and the scatter, radar, funnel,
-// heatmap, histogram and box types in chartTypes.tsx.
+// heatmap, histogram and box types in chartTypes.tsx. With the Tufte charts
+// setting on, line, area and bar charts trade their gridlines for range
+// frames (tufte.tsx); each place that differs asks `tufte`.
 import { useId, useState } from "react";
 import { cn } from "@/lib/utils";
 import { finiteNumber, list, optionalText, text, tone, type Props } from "../values";
@@ -31,9 +33,19 @@ import {
   withUnit,
   type Series,
 } from "./chartKit";
-import { niceStep, percentages, pieSlices, stackSeries, trendLabel, type Segment } from "./chartMath";
+import {
+  frameLabelIndices,
+  niceStep,
+  percentages,
+  pieSlices,
+  rangeTicks,
+  stackSeries,
+  trendLabel,
+  type Segment,
+} from "./chartMath";
 import { BoxChart, FunnelChart, HeatmapChart, HistogramChart, RadarChart, ScatterChart } from "./chartTypes";
 import { CHART_DRAW_MS, FADE, type Entrance } from "./motion";
+import { FRAME_FORMAT, FRAME_LABEL_GAP, FRAME_PAD, useTufteCharts, XRangeFrame, YRangeFrame, ZeroLine } from "./tufte";
 
 const PLOT_HEIGHT = 168;
 const PAD_TOP = 8;
@@ -128,6 +140,7 @@ function XYChart({
   const [frame, width] = useWidth<HTMLDivElement>();
   const gradientId = useId();
   const [hover, setHover] = useState<number | null>(null);
+  const tufte = useTufteCharts();
 
   const count = Math.max(labels.length, ...series.map((entry) => entry.values.length));
   const segments: (Segment | null)[][] | null = stacked ? stackSeries(series.map((entry) => entry.values)) : null;
@@ -152,9 +165,20 @@ function XYChart({
   const ceiling = Math.ceil((keepZero ? Math.max(dataHigh, 0) : dataHigh) / step) * step || step;
   const bottom = Math.floor((keepZero ? Math.min(dataLow, 0) : dataLow) / step) * step;
   const ticks = Array.from({ length: Math.round((ceiling - bottom) / step) + 1 }, (_, i) => bottom + i * step);
-  const tickLabels = ticks.map((tick) => withUnit(COMPACT_FORMAT.format(tick), unit));
+  // Tufte: a range frame over the ink instead of gridlines over the scale. Lines
+  // span their data; bars and areas stand on zero, so theirs reaches it.
+  const frameTicks = tufte
+    ? rangeTicks(
+        type === "line" ? dataLow : Math.min(dataLow, 0),
+        type === "line" ? dataHigh : Math.max(dataHigh, 0),
+        (FRAME_LABEL_GAP * (ceiling - bottom)) / PLOT_HEIGHT,
+      )
+    : null;
+  const tickLabels = (frameTicks ?? ticks).map((tick) =>
+    withUnit((frameTicks === null ? COMPACT_FORMAT : FRAME_FORMAT).format(tick), unit),
+  );
 
-  const padLeft = Math.max(...tickLabels.map((label) => label.length)) * CHAR_WIDTH + 10;
+  const padLeft = Math.max(...tickLabels.map((label) => label.length)) * CHAR_WIDTH + (frameTicks === null ? 10 : FRAME_PAD);
   const plotWidth = Math.max(1, width - padLeft - PAD_RIGHT);
   const height = PAD_TOP + PLOT_HEIGHT + PAD_BOTTOM;
   const y = (value: number) => PAD_TOP + ((ceiling - value) / (ceiling - bottom)) * PLOT_HEIGHT;
@@ -163,6 +187,8 @@ function XYChart({
   const center = (index: number) => padLeft + band * (index + 0.5);
   const labelEvery = Math.max(1, Math.ceil(MIN_LABEL_SPACING / band));
   const labelChars = Math.max(3, Math.floor((band * labelEvery) / CHAR_WIDTH) - 1);
+  // Numbers, dates and times along the bottom get a range frame too; categories keep every label that fits.
+  const xFrame = tufte ? frameLabelIndices(labels, labelEvery) : null;
 
   // Side-by-side bars share a group; stacked bars are one column per label.
   const columns = stacked ? 1 : series.length;
@@ -285,7 +311,7 @@ function XYChart({
                 ))}
               </defs>
             ) : null}
-            {ticks.map((tick, index) => (
+            {frameTicks === null ? ticks.map((tick, index) => (
               <g key={tick}>
                 <line
                   x1={padLeft}
@@ -306,9 +332,18 @@ function XYChart({
                   {tickLabels[index]}
                 </text>
               </g>
-            ))}
+            )) : null}
+            {frameTicks === null ? null : (
+              <>
+                {bottom <= 0 && ceiling >= 0 && !(xFrame !== null && bottom === 0) ? (
+                  <ZeroLine x1={padLeft} x2={width - PAD_RIGHT} y={zero} />
+                ) : null}
+                <YRangeFrame left={padLeft} ticks={frameTicks} labels={tickLabels} y={y} />
+                {xFrame === null ? null : <XRangeFrame bottom={PAD_TOP + PLOT_HEIGHT} xs={xFrame.map(center)} />}
+              </>
+            )}
             {labels.map((label, index) =>
-              index % labelEvery === 0 ? (
+              (xFrame === null ? index % labelEvery === 0 : xFrame.includes(index)) ? (
                 <text
                   key={index}
                   x={center(index)}
