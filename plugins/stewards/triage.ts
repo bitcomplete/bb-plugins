@@ -4,8 +4,8 @@
 // it into one short threaded reply that answers **What failed?**, **Still
 // affecting us?** and **Next step**, each finding linked to scoped evidence.
 // It is pure apart from the three interfaces it is handed: an `EvidenceReader`
-// (the separately scoped, enforced read-only identity; no cluster credential
-// lives in this plugin), an `OccurrenceStore` (the once-only record) and a
+// (the ambient kubectl read path, behind the strict `evidenceKubectlRefusal`
+// allowlist), an `OccurrenceStore` (the once-only record) and a
 // `ThreadReplier` (the one write — the Slack reply). All three are injected, so
 // the whole flow is tested with fakes and the feature is off unless the caller
 // passes `enabled: true`.
@@ -43,7 +43,7 @@ export const triageAlertOf = (alert: AlertmanagerAlert): TriageAlert => ({
   occurrenceKey: alertmanagerOccurrenceKey(alert),
 });
 
-// ---- evidence, through a read-only identity ---------------------------------------------
+// ---- evidence, through the strict evidence gate -----------------------------------------
 
 /** A value from the reader, with a link to it in the pilot namespace. */
 export type EvidenceItem<T> = { value: T; url: string | null };
@@ -55,8 +55,8 @@ export type LogEvidence = { pod: string; container: string; lines: string[]; url
  * What the triage reply reads. Every method reads only the pilot namespace and
  * only `get`/`list`/`pods/log`: no exec, no secrets, no writes. A missing
  * permission throws `EvidenceUnavailableError` and the reply labels the gap
- * rather than guessing. The interface is the seam the owner's separately
- * scoped read-only identity will implement; tests use fakes.
+ * rather than guessing. The real reader (evidence.ts) implements it over the
+ * ambient kubectl behind `evidenceKubectlRefusal`; tests use fakes.
  */
 export interface EvidenceReader {
   /** The exact Job, or null when it cannot be found. */

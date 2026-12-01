@@ -1580,13 +1580,6 @@ export const STEWARDS_SETTINGS = {
     label: "Alertmanager API",
     description: "The Alertmanager v2 API root the ops stewards of alertmanager targets read. Empty falls back to the ALERTMANAGER_URL environment variable; when neither is set, an alertmanager target reports a clear error. The API takes no token.",
   },
-  opsEvidenceKubeconfig: {
-    type: "string",
-    secret: true,
-    label: "Read-only evidence kubeconfig",
-    description:
-      "The Job-failure triage reply reads cluster evidence with this kubeconfig instead of the developer's own. It must be read-only and scoped to one namespace: get/list on jobs, pods and events, and get on pods/log, and nothing else. When it is unset, the reply labels evidence unavailable rather than reading with the ambient identity.",
-  },
 } as const;
 
 /** The declared settings a provide-secret need may name: only `secret: true` fields are accepted. */
