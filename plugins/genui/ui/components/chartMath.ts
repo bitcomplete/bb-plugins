@@ -162,6 +162,49 @@ export function rangeTicks(low: number, high: number, minGap = 0, inner = 2): nu
   }
 }
 
+/**
+ * Where labels that want to sit at `targets` (positions along one axis) go so
+ * that each is at least `gap` from the next and all stay within `min`..`max`:
+ * names at the ends of lines that end close together. Labels keep their
+ * order and move as little as they can: each run of labels pushed together
+ * sits where its members' wishes average out. Null when they cannot all fit.
+ */
+export function spreadLabels(targets: readonly number[], gap: number, min: number, max: number): number[] | null {
+  if ((targets.length - 1) * gap > max - min) return null;
+  const order = targets.map((_, index) => index).sort((a, b) => targets[a]! - targets[b]! || a - b);
+  /** `size` labels from `order[first]`, `gap` apart from `start`; `sum` adds up where each would put `start`. */
+  interface Run {
+    first: number;
+    size: number;
+    sum: number;
+    start: number;
+  }
+  const place = (run: Run) => {
+    run.start = Math.min(Math.max(run.sum / run.size, min), max - (run.size - 1) * gap);
+  };
+  const runs: Run[] = [];
+  order.forEach((index, position) => {
+    const run: Run = { first: position, size: 1, sum: targets[index]!, start: 0 };
+    place(run);
+    runs.push(run);
+    // A run that reaches into the one before joins it, and the joined run settles again.
+    for (let last = runs.length - 1; last > 0; last--) {
+      const before = runs[last - 1]!;
+      const after = runs[last]!;
+      if (before.start + before.size * gap <= after.start) break;
+      before.sum += after.sum - after.size * before.size * gap;
+      before.size += after.size;
+      runs.pop();
+      place(before);
+    }
+  });
+  const positions: number[] = Array.from({ length: targets.length }, () => 0);
+  for (const run of runs) {
+    for (let k = 0; k < run.size; k++) positions[order[run.first + k]!] = run.start + k * gap;
+  }
+  return positions;
+}
+
 /** `9:30` or `09:30:15` as minutes since midnight; else null. */
 function clockMinutes(label: string): number | null {
   const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(label.trim());

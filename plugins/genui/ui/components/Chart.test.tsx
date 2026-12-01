@@ -125,7 +125,7 @@ describe("charts with the Tufte charts setting on", () => {
     expect(off).toContain('stroke-dasharray="2 3"');
     expect(on).not.toContain("stroke-dasharray");
     // iOS starts at 310 and Web ends at 1,340: the frame names both, and round values between.
-    expect(texts(on, 'text[text-anchor="end"]')).toEqual(["310", "500", "1K", "1.34K"]);
+    expect(texts(on, 'text[text-anchor="end"]')).toEqual(["310", "1K", "1.34K"]);
   });
 
   it("keep zero in the frame of bars, which stand on it, and a faint line there", async () => {
@@ -144,6 +144,41 @@ describe("charts with the Tufte charts setting on", () => {
     expect(years).toEqual(["2019", "2022", "2024"]);
     const days = texts(await draw(await spec("bar-single"), true), 'text[text-anchor="middle"]');
     expect(days).toEqual(["Mon", "Tue", "Wed", "Thu", "Fri"]);
+  });
+});
+
+describe("several lines with the Tufte charts setting on", () => {
+  const spec = (name: string) => CASES.find(([found]) => found === name)![1]();
+  /** Names drawn inside the chart, beside the data. */
+  const direct = (markup: string) => texts(markup, "svg text.font-medium");
+  /** Names in a legend above the chart. */
+  const legend = (markup: string) => texts(markup, "div.flex-wrap > span");
+
+  // A legend makes the reader match swatches; a name at the line's end needs no lookup.
+  it("are named at their ends instead of in a legend", async () => {
+    expect(legend(await draw(await spec("Chart"), false))).toEqual(["Web", "iOS"]);
+    const on = await draw(await spec("Chart"), true);
+    expect(legend(on)).toEqual([]);
+    expect(direct(on)).toEqual(["Web", "iOS"]);
+    expect(direct(await draw(await spec("Chart-area"), true))).toEqual(["Images", "Logs"]);
+  });
+
+  it("keep the legend when names would crowd the right edge, and bars keep theirs", async () => {
+    const many = await draw(await spec("line-many"), true);
+    expect(direct(many)).toEqual([]);
+    expect(legend(many)).toEqual(["A", "B", "C", "D", "E", "F", "G"]);
+    expect(legend(await draw(await spec("bar-grouped"), true))).toEqual(["North", "South"]);
+  });
+
+  it("never set two names on top of each other", async () => {
+    // All three end within a pixel of each other.
+    const on = await draw(`Chart("line", ["a", "b", "c"], {Alpha: [10, 12, 14], Beta: [11, 13, 14.2], Gamma: [9, 11, 13.9]})`, true);
+    const holder = document.createElement("div");
+    holder.innerHTML = on;
+    const heights = [...holder.querySelectorAll("svg text.font-medium")].map((name) => Number(name.getAttribute("y")));
+    expect(heights).toHaveLength(3);
+    const sorted = [...heights].sort((a, b) => a - b);
+    sorted.slice(1).forEach((height, index) => expect(height - sorted[index]!).toBeGreaterThanOrEqual(13));
   });
 });
 

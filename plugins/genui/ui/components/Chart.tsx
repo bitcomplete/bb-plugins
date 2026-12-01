@@ -45,7 +45,18 @@ import {
 } from "./chartMath";
 import { BoxChart, FunnelChart, HeatmapChart, HistogramChart, RadarChart, ScatterChart } from "./chartTypes";
 import { CHART_DRAW_MS, FADE, type Entrance } from "./motion";
-import { FRAME_FORMAT, FRAME_LABEL_GAP, FRAME_PAD, useTufteCharts, XRangeFrame, YRangeFrame, ZeroLine } from "./tufte";
+import {
+  DirectLabels,
+  directLabels,
+  FRAME_FORMAT,
+  FRAME_LABEL_GAP,
+  FRAME_PAD,
+  type SeriesEnd,
+  useTufteCharts,
+  XRangeFrame,
+  YRangeFrame,
+  ZeroLine,
+} from "./tufte";
 
 const PLOT_HEIGHT = 168;
 const PAD_TOP = 8;
@@ -179,10 +190,24 @@ function XYChart({
   );
 
   const padLeft = Math.max(...tickLabels.map((label) => label.length)) * CHAR_WIDTH + (frameTicks === null ? 10 : FRAME_PAD);
-  const plotWidth = Math.max(1, width - padLeft - PAD_RIGHT);
   const height = PAD_TOP + PLOT_HEIGHT + PAD_BOTTOM;
   const y = (value: number) => PAD_TOP + ((ceiling - value) / (ceiling - bottom)) * PLOT_HEIGHT;
   const zero = y(Math.min(Math.max(0, bottom), ceiling));
+  /** Where series `seriesIndex` ends: its last value's position, and how high its name sits there. */
+  const end = (seriesIndex: number): SeriesEnd | null => {
+    const index = series[seriesIndex]!.values.reduce<number>((last, value, i) => (value === null ? last : i), -1);
+    const segment = segments?.[seriesIndex]?.[index] ?? null;
+    if (index === -1) return null;
+    // A stacked band is named at its middle; a line at its last point.
+    return { index, y: segment === null ? y(top(seriesIndex, index)!) : (y(segment.from) + y(segment.to)) / 2 };
+  };
+  // Tufte: several lines or areas are named at their ends instead of in a legend, when the names fit.
+  const direct =
+    tufte && type !== "bar"
+      ? directLabels(series.map((_, index) => end(index)), series, width, PAD_TOP, PAD_TOP + PLOT_HEIGHT)
+      : null;
+  const padRight = direct === null ? PAD_RIGHT : Math.max(PAD_RIGHT, direct.padRight(width - padLeft, count));
+  const plotWidth = Math.max(1, width - padLeft - padRight);
   const band = plotWidth / count;
   const center = (index: number) => padLeft + band * (index + 0.5);
   const labelEvery = Math.max(1, Math.ceil(MIN_LABEL_SPACING / band));
@@ -292,7 +317,7 @@ function XYChart({
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
-      <SeriesLegend series={series} swatch={type === "line" ? "line" : "square"} />
+      {direct === null ? <SeriesLegend series={series} swatch={type === "line" ? "line" : "square"} /> : null}
       <div
         ref={frame}
         className="relative w-full min-w-0"
@@ -336,7 +361,7 @@ function XYChart({
             {frameTicks === null ? null : (
               <>
                 {bottom <= 0 && ceiling >= 0 && !(xFrame !== null && bottom === 0) ? (
-                  <ZeroLine x1={padLeft} x2={width - PAD_RIGHT} y={zero} />
+                  <ZeroLine x1={padLeft} x2={width - padRight} y={zero} />
                 ) : null}
                 <YRangeFrame left={padLeft} ticks={frameTicks} labels={tickLabels} y={y} />
                 {xFrame === null ? null : <XRangeFrame bottom={PAD_TOP + PLOT_HEIGHT} xs={xFrame.map(center)} />}
@@ -389,6 +414,8 @@ function XYChart({
                   );
                 })
               : null}
+
+            {direct === null ? null : <DirectLabels places={direct.places} series={series} x={center} />}
 
             {/* Hover targets: one transparent column per label. */}
             {Array.from({ length: count }, (_, index) => (

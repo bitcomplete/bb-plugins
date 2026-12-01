@@ -15,6 +15,7 @@ import {
   radarPoint,
   rangeTicks,
   scatterPoints,
+  spreadLabels,
   stackSeries,
   stepGrid,
   trendLabel,
@@ -183,6 +184,37 @@ describe("frameLabelIndices", () => {
     expect(frameLabelIndices(days, 3)).toEqual([0, 3, 6]);
     expect(frameLabelIndices(days, 4)).toEqual([0, 6]);
     expect(frameLabelIndices(days, 7)).toEqual([0]);
+  });
+});
+
+describe("spreadLabels", () => {
+  it("leaves labels with room where they want to be", () => {
+    expect(spreadLabels([20, 80, 140], 13, 0, 168)).toEqual([20, 80, 140]);
+    expect(spreadLabels([], 13, 0, 168)).toEqual([]);
+  });
+
+  // Two lines ending at the same value must still be told apart by name.
+  it("pushes touching labels apart evenly around where they want to be, keeping their order", () => {
+    expect(spreadLabels([50, 50], 10, 0, 100)).toEqual([45, 55]);
+    expect(spreadLabels([60, 52, 100], 10, 0, 168)).toEqual([61, 51, 100]);
+    const spread = spreadLabels([40, 42, 44, 46], 12, 0, 168)!;
+    expect(spread.map((position, index) => position - (spread[index - 1] ?? position - 12))).toEqual([12, 12, 12, 12]);
+    expect((spread[0]! + spread[3]!) / 2).toBe(43);
+  });
+
+  it("joins a run it pushes into, and the joined run settles again", () => {
+    // 10 and 18 push apart to 9 and 19, which reaches 24: all three settle around 17.
+    expect(spreadLabels([10, 18, 24], 10, 0, 168)!.map(Math.round)).toEqual([7, 17, 27]);
+  });
+
+  it("keeps labels inside the plot, pushing a run off an edge", () => {
+    expect(spreadLabels([2, 3], 10, 0, 100)).toEqual([0, 10]);
+    expect(spreadLabels([99, 100], 10, 0, 100)).toEqual([90, 100]);
+  });
+
+  it("gives up when the labels cannot all fit, so the chart uses a legend", () => {
+    expect(spreadLabels([0, 1, 2], 60, 0, 100)).toBeNull();
+    expect(spreadLabels([0, 1, 2], 50, 0, 100)).toEqual([0, 50, 100]);
   });
 });
 

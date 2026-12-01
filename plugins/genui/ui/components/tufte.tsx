@@ -8,7 +8,8 @@
 // before the setting existed.
 import { useSettings } from "@get-bb/plugin-sdk/app";
 import type { CHART_SETTINGS } from "../../server";
-import { AXIS_TEXT } from "./chartKit";
+import { AXIS_TEXT, CHAR_WIDTH, type Series } from "./chartKit";
+import { spreadLabels } from "./chartMath";
 
 const TUFTE_CHARTS: keyof typeof CHART_SETTINGS = "tufteCharts";
 /**
@@ -55,7 +56,7 @@ export const FRAME_FORMAT = new Intl.NumberFormat("en-US", { notation: "compact"
 /** Room left of the plot for the y frame: its offset from the plot, its ticks and the gap to their labels. */
 export const FRAME_PAD = 14;
 /** Least room between two frame labels, in pixels. */
-export const FRAME_LABEL_GAP = 14;
+export const FRAME_LABEL_GAP = 22;
 /** How far a frame stands off the plot, so it never touches the data. */
 const FRAME_OFFSET = 5;
 const TICK_LENGTH = 3;
@@ -108,4 +109,84 @@ export function XRangeFrame({ bottom, xs }: { bottom: number; xs: readonly numbe
 /** What is left of a gridded scale: a faint line at zero, for marks that stand on it or cross it. */
 export function ZeroLine({ x1, x2, y }: { x1: number; x2: number; y: number }) {
   return <line x1={x1} x2={x2} y1={y} y2={y} stroke="var(--border)" />;
+}
+
+/** Past this many lines a legend tells them apart: their names would crowd the right edge. */
+const MAX_DIRECT_LABELS = 6;
+/** Least distance between two names, about a line of their text. */
+const DIRECT_LABEL_GAP = 13;
+/** From a line's last point to its name, clear of the point's marker. */
+const DIRECT_LABEL_OFFSET = 8;
+
+/** A series' end: the position of its last value, and how high its name sits there. */
+export interface SeriesEnd {
+  readonly index: number;
+  readonly y: number;
+}
+
+export interface DirectLabelLayout {
+  /** Each series' name where it is drawn, or null for a series with nothing drawn. */
+  readonly places: readonly (SeriesEnd | null)[];
+  /** The room the names need right of a plot `room` wide (to the frame's right edge) with `count` positions. */
+  padRight(room: number, count: number): number;
+}
+
+/**
+ * Names for several lines or areas at their ends instead of a legend (Tufte:
+ * label the data, not a key beside it), moved apart where ends are close
+ * (spreadLabels). Null, for the legend, with one series, more than six, names
+ * wider than a third of the chart, or too little height to set them apart.
+ */
+export function directLabels(
+  ends: readonly (SeriesEnd | null)[],
+  series: readonly Series[],
+  width: number,
+  plotTop: number,
+  plotBottom: number,
+): DirectLabelLayout | null {
+  if (series.length < 2 || series.length > MAX_DIRECT_LABELS) return null;
+  const nameWidth = Math.max(...series.map((entry) => entry.name.length)) * CHAR_WIDTH + DIRECT_LABEL_OFFSET;
+  // Unmeasured (0), the names are assumed to fit, so the legend never flashes in and out.
+  if (width > 0 && nameWidth > width / 3) return null;
+  const drawn = ends.flatMap((end) => (end === null ? [] : [end.y]));
+  const spread = spreadLabels(drawn, DIRECT_LABEL_GAP, plotTop, plotBottom);
+  if (spread === null) return null;
+  let next = 0;
+  return {
+    places: ends.map((end) => (end === null ? null : { index: end.index, y: spread[next++]! })),
+    // The last position's centre is half a band in from the plot's edge; the names may use that half band.
+    padRight: (room, count) => (nameWidth + 2 - room / (2 * count)) / (1 - 1 / (2 * count)),
+  };
+}
+
+/** Each series' name at its end, in its color; `x` is a position's centre. */
+export function DirectLabels({
+  places,
+  series,
+  x,
+}: {
+  places: readonly (SeriesEnd | null)[];
+  series: readonly Series[];
+  x: (index: number) => number;
+}) {
+  return (
+    <g>
+      {places.map((place, seriesIndex) => {
+        const entry = series[seriesIndex];
+        if (place === null || entry === undefined) return null;
+        return (
+          <text
+            key={entry.name}
+            x={x(place.index) + DIRECT_LABEL_OFFSET}
+            y={place.y}
+            dominantBaseline="middle"
+            fill={entry.color}
+            className="text-[10.5px] font-medium"
+          >
+            {entry.name}
+          </text>
+        );
+      })}
+    </g>
+  );
 }
