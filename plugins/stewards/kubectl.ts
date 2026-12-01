@@ -19,11 +19,24 @@ export const KUBECTL_VERBS = ["get", "describe", "logs", "auth can-i"] as const;
  */
 const REFUSED_FLAGS = /^--(?:kubeconfig|token|server|as|as-group|as-uid|username|password|client-certificate|client-key|insecure-skip-tls-verify|raw)(?:=|$)/u;
 
+/**
+ * The one internal exception the gate makes (BB-419). `evidenceKubeconfigPath`
+ * is set only by the host entry, from the kubeconfig it wrote to a private temp
+ * file for the evidence reader; it is never supplied by a caller. It makes
+ * exactly `--kubeconfig=<that path>` allowed and every other kubeconfig,
+ * credential or identity flag refused, so the evidence reader's own read-only
+ * identity slots in here without widening the gate.
+ */
+export interface KubectlGate {
+  evidenceKubeconfigPath?: string;
+}
+
 /** Why kubectl may not run these arguments, or null when it may. */
-export function kubectlRefusal(args: readonly string[]): string | null {
+export function kubectlRefusal(args: readonly string[], gate: KubectlGate = {}): string | null {
   const verb = args[0] === "auth" ? `auth ${args[1] ?? ""}`.trim() : (args[0] ?? "");
   if (!(KUBECTL_VERBS as readonly string[]).includes(verb)) return `kubectl ${verb || "(nothing)"} is not allowed: the ops kind runs only ${KUBECTL_VERBS.join(", ")}`;
-  const flag = args.find((a) => REFUSED_FLAGS.test(a));
+  const evidenceFlag = gate.evidenceKubeconfigPath === undefined ? null : `--kubeconfig=${gate.evidenceKubeconfigPath}`;
+  const flag = args.find((a) => REFUSED_FLAGS.test(a) && a !== evidenceFlag);
   if (flag !== undefined) {
     const name = flag.split("=")[0]!;
     return name === "--raw" ? "kubectl --raw is not allowed: the ops kind reads resources by name, not arbitrary API paths" : `kubectl ${name} is not allowed: the ops kind uses the machine's own kubeconfig as it is`;
