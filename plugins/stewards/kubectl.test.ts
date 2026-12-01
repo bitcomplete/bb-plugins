@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { crashingPod } from "./fixtures.js";
 import { runKubectlHere } from "./host.js";
-import { createKubectlReader, kubectlError, kubectlRefusal, type KubectlResult } from "./kubectl.js";
+import { createKubectlReader, evidenceKubectlRefusal, kubectlError, kubectlRefusal, type KubectlResult } from "./kubectl.js";
 
 const target = { kind: "k8s-namespace", name: "tools-production" } as const;
 const now = Date.parse("2026-10-14T15:00:00Z");
@@ -29,17 +29,62 @@ describe("the kubectl gate", () => {
       expect(kubectlRefusal(raw), raw.join(" ")).toMatch(/kubectl --raw is not allowed/u);
     }
   });
+});
 
-  it("allows only the host's own evidence kubeconfig path, never a swapped one", () => {
-    const path = "/tmp/bb-evidence-abc/kubeconfig";
-    expect(kubectlRefusal(["get", "pods", `--kubeconfig=${path}`], { evidenceKubeconfigPath: path })).toBeNull();
-    // Without the internal gate, or with any other path, it is still refused.
-    expect(kubectlRefusal(["get", "pods", `--kubeconfig=${path}`])).toMatch(/uses the machine's own kubeconfig/u);
-    expect(kubectlRefusal(["get", "pods", "--kubeconfig=/tmp/admin"], { evidenceKubeconfigPath: path })).toMatch(/uses the machine's own kubeconfig/u);
-    // A swapped kubeconfig beside the allowed one is refused too.
-    expect(kubectlRefusal(["get", "pods", `--kubeconfig=${path}`, "--kubeconfig=/tmp/admin"], { evidenceKubeconfigPath: path })).toMatch(/uses the machine's own kubeconfig/u);
-    // The exception is only for the allowed verb: a delete with it is refused.
-    expect(kubectlRefusal(["delete", "pods", `--kubeconfig=${path}`], { evidenceKubeconfigPath: path })).toMatch(/runs only get, describe, logs, auth can-i/u);
+describe("the evidence gate", () => {
+  const NS = ["bithub"];
+
+  it("admits only the reads the evidence reader makes", () => {
+    for (const ok of [
+      ["get", "jobs", "-n", "bithub", "-o", "json"],
+      ["get", "pods", "-n", "bithub", "-l", "job-name=sync-1", "-o", "json"],
+      ["get", "events", "-n", "bithub", "-o", "json"],
+      ["logs", "pod-1", "-n", "bithub", "-c", "sync", "--tail=50"],
+    ])
+      expect(evidenceKubectlRefusal(ok, NS), ok.join(" ")).toBeNull();
+  });
+
+  it("refuses secrets and configmaps", () => {
+    for (const resource of ["secrets", "configmaps"]) expect(evidenceKubectlRefusal(["get", resource, "-n", "bithub", "-o", "json"], NS), resource).toMatch(/evidence reads only jobs, pods, events/u);
+  });
+
+  it("refuses every write, exec, proxy and other verb", () => {
+    for (const bad of [
+      ["delete", "pods", "-n", "bithub"],
+      ["apply", "-f", "x.yaml"],
+      ["edit", "deploy/x"],
+      ["patch", "deploy/x"],
+      ["exec", "pod-1", "--", "sh"],
+      ["port-forward", "pod-1", "8080"],
+      ["proxy"],
+      ["create", "job", "x"],
+      ["replace", "-f", "x"],
+      ["scale", "deploy/x", "--replicas=0"],
+      ["rollout", "restart", "deploy/x"],
+      ["auth", "can-i", "get", "pods/log", "-n", "bithub"],
+    ])
+      expect(evidenceKubectlRefusal(bad, NS), bad.join(" ")).not.toBeNull();
+  });
+
+  it("refuses --all-namespaces, a missing namespace and a namespace outside the pilot list", () => {
+    expect(evidenceKubectlRefusal(["get", "pods", "--all-namespaces", "-o", "json"], NS)).toMatch(/one configured namespace/u);
+    expect(evidenceKubectlRefusal(["get", "pods", "-A", "-o", "json"], NS)).toMatch(/one configured namespace/u);
+    expect(evidenceKubectlRefusal(["get", "pods", "-o", "json"], NS)).toMatch(/exactly one namespace/u);
+    expect(evidenceKubectlRefusal(["get", "pods", "-n", "other", "-o", "json"], NS)).toMatch(/not configured for namespace other/u);
+    expect(evidenceKubectlRefusal(["get", "pods", "-n", "bithub", "-o", "json"], [])).toMatch(/not configured for namespace bithub/u);
+  });
+
+  it("refuses an output format other than json", () => {
+    for (const format of ["yaml", "jsonpath={.data}", "go-template={{.data}}", "custom-columns=SECRET:.data"]) expect(evidenceKubectlRefusal(["get", "pods", "-n", "bithub", "-o", format], NS), format).toMatch(/evidence reads -o json only/u);
+  });
+
+  it("still refuses a credential, identity or --raw flag through the ops gate", () => {
+    for (const flag of ["--kubeconfig=/tmp/admin", "--token=abc", "--as=system:admin", "--raw"]) expect(evidenceKubectlRefusal(["get", "pods", "-n", "bithub", "-o", "json", flag], NS), flag).not.toBeNull();
+  });
+
+  it("refuses a logs read with no container or a non-numeric tail", () => {
+    expect(evidenceKubectlRefusal(["logs", "pod-1", "-n", "bithub", "--tail=50"], NS)).toMatch(/exactly one container/u);
+    expect(evidenceKubectlRefusal(["logs", "pod-1", "-n", "bithub", "-c", "sync", "--tail=all"], NS)).toMatch(/bounded numeric tail/u);
   });
 });
 
@@ -94,27 +139,5 @@ describe("the host's kubectl", () => {
     expect(await runKubectlHere(["delete", "pod", "p"], 5000, script)).toMatchObject({ exitCode: 126, stderr: expect.stringMatching(/kubectl delete is not allowed/u) });
     expect(existsSync(marker)).toBe(false);
     expect(await runKubectlHere(["get", "pods"], 5000, join(dir, "nope"))).toMatchObject({ exitCode: 127, missing: true });
-  });
-
-  it("writes the evidence kubeconfig to a private temp file and never puts its value in argv", async () => {
-    const evidence = join(dir, "kubectl-evidence");
-    writeFileSync(evidence, `#!/bin/sh\necho "args: $*"\nfor a in "$@"; do case "$a" in --kubeconfig=*) cat "\${a#--kubeconfig=}";; esac; done\n`);
-    chmodSync(evidence, 0o755);
-    const secret = "apiVersion: v1\n# EVIDENCE_MARKER\nusers:\n- name: ro\n  user:\n    token: top-secret\n";
-    const result = await runKubectlHere(["get", "pods", "-n", "bithub"], 5000, evidence, secret);
-    expect(result.exitCode).toBe(0);
-    // The file the flag names holds the kubeconfig; the value itself is never an argument.
-    expect(result.stdout).toContain("EVIDENCE_MARKER");
-    const argsLine = result.stdout.split("\n").find((l) => l.startsWith("args: "))!;
-    expect(argsLine).toContain("--kubeconfig=");
-    expect(argsLine).not.toContain("EVIDENCE_MARKER");
-    expect(argsLine).not.toContain("top-secret");
-    // The temp file is gone once the call returns.
-    expect(existsSync(argsLine.split("--kubeconfig=")[1]!.trim())).toBe(false);
-  });
-
-  it("refuses a blank evidence kubeconfig rather than falling back to the ambient one", async () => {
-    const result = await runKubectlHere(["get", "pods"], 5000, script, "   ");
-    expect(result).toMatchObject({ exitCode: 126, stderr: expect.stringMatching(/evidence kubeconfig is empty/u) });
   });
 });

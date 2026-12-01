@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { createEvidenceReader, EVIDENCE_RECENT_JOBS, type EvidenceKubectl } from "./evidence.js";
 import { EvidenceUnavailableError } from "./triage.js";
-import type { KubectlResult } from "./kubectl.js";
+import { evidenceKubectlRefusal, type KubectlResult } from "./kubectl.js";
 
 const NAMESPACE = "bithub";
 const JOB = "bithub-deel-sync-28934567";
-const KUBECONFIG = "apiVersion: v1\n# EVIDENCE_MARKER_9f3a\nkind: Config\n";
+const NAMESPACES = [NAMESPACE] as const;
 
 const rawJob = (over: Record<string, unknown> = {}) => ({
   metadata: { name: JOB, namespace: NAMESPACE },
@@ -42,16 +42,14 @@ const rawSuccess = {
 
 const ok = (stdout: string): KubectlResult => ({ exitCode: 0, stdout, stderr: "" });
 
-/** A fake kubectl that records every call and its kubeconfig. */
+/** A fake kubectl that records every call. */
 function fake(answer: (args: string[]) => KubectlResult) {
   const calls: string[][] = [];
-  const kubeconfigs: string[] = [];
-  const run: EvidenceKubectl = async (args, kubeconfig) => {
+  const run: EvidenceKubectl = async (args) => {
     calls.push(args);
-    kubeconfigs.push(kubeconfig);
     return answer(args);
   };
-  return { calls, kubeconfigs, run };
+  return { calls, run };
 }
 
 const happyAnswer = (args: string[]): KubectlResult => {
@@ -64,46 +62,49 @@ const happyAnswer = (args: string[]): KubectlResult => {
 
 const reader = (over: Partial<Parameters<typeof createEvidenceReader>[0]> = {}) => {
   const k = fake(happyAnswer);
-  const r = createEvidenceReader({ namespace: NAMESPACE, kubeconfig: KUBECONFIG, kubectl: k.run, ...over });
+  const r = createEvidenceReader({ namespaces: NAMESPACES, kubectl: k.run, ...over });
   return { reader: r, ...k };
 };
 
 describe("the evidence reader", () => {
   it("reads the Job, its pods, Warning events, one container's logs and recent successful Jobs", async () => {
-    const { reader: r, kubeconfigs } = reader();
+    const { reader: r, calls } = reader();
     expect((await r.job(NAMESPACE, JOB))?.value).toMatchObject({ name: JOB, outcome: "failed", reason: "BackoffLimitExceeded", failed: 3 });
     expect((await r.pods(NAMESPACE, JOB)).map((p) => p.value.name)).toEqual([`${JOB}-abc`]);
     expect((await r.events(NAMESPACE, JOB)).map((e) => e.reason)).toEqual(["BackoffLimitExceeded", "FailedScheduling"]);
     const logs = await r.logs(NAMESPACE, `${JOB}-abc`, "sync");
     expect(logs?.lines).toEqual(["first line", "last line token=[redacted]"]);
     expect((await r.recentSuccessfulJobs(NAMESPACE, "2026-11-27T22:00:00Z")).map((j) => j.value.name)).toEqual([rawSuccess.metadata.name]);
-    expect(kubeconfigs).toEqual(Array(6).fill(KUBECONFIG.trim()));
+    // Every call is one the strict evidence gate admits, and none names a kubeconfig.
+    expect(calls.every((a) => evidenceKubectlRefusal(a, NAMESPACES) === null)).toBe(true);
+    expect(calls.every((a) => !a.some((x) => x.startsWith("--kubeconfig")))).toBe(true);
   });
 
   it("treats a missing Job and missing logs as a missing read, not a refusal", async () => {
     const k = fake((args) => (args[0] === "logs" ? { exitCode: 1, stdout: "", stderr: `Error from server (NotFound): pods "${JOB}-abc" not found` } : ok(JSON.stringify({ items: [] }))));
-    const r = createEvidenceReader({ namespace: NAMESPACE, kubeconfig: KUBECONFIG, kubectl: k.run });
+    const r = createEvidenceReader({ namespaces: NAMESPACES, kubectl: k.run });
     expect(await r.job(NAMESPACE, JOB)).toBeNull();
     expect(await r.logs(NAMESPACE, `${JOB}-abc`, "sync")).toBeNull();
   });
 
-  it("throws EvidenceUnavailableError with no kubeconfig set, and never calls kubectl", async () => {
-    for (const kubeconfig of [null, "", "   "]) {
-      const { reader: r, calls } = reader({ kubeconfig });
-      await expect(r.job(NAMESPACE, JOB)).rejects.toBeInstanceOf(EvidenceUnavailableError);
-      await expect(r.pods(NAMESPACE, JOB)).rejects.toBeInstanceOf(EvidenceUnavailableError);
-      expect(calls).toEqual([]);
-    }
+  it("is off with no pilot namespace, so every read is unavailable and kubectl never runs", async () => {
+    const { reader: r, calls } = reader({ namespaces: [] });
+    await expect(r.job(NAMESPACE, JOB)).rejects.toMatchObject({ name: "EvidenceUnavailableError", what: "evidence" });
+    await expect(r.pods(NAMESPACE, JOB)).rejects.toBeInstanceOf(EvidenceUnavailableError);
+    await expect(r.events(NAMESPACE, JOB)).rejects.toBeInstanceOf(EvidenceUnavailableError);
+    await expect(r.logs(NAMESPACE, `${JOB}-abc`, "sync")).rejects.toBeInstanceOf(EvidenceUnavailableError);
+    await expect(r.recentSuccessfulJobs(NAMESPACE, "2026-11-27T22:00:00Z")).rejects.toBeInstanceOf(EvidenceUnavailableError);
+    expect(calls).toEqual([]);
   });
 
   it("throws EvidenceUnavailableError on a forbidden read and never falls back", async () => {
     const k = fake(() => ({ exitCode: 1, stdout: "", stderr: `Error from server (Forbidden): jobs "${JOB}" is forbidden: User "system:anonymous" cannot get resource "jobs"` }));
-    const r = createEvidenceReader({ namespace: NAMESPACE, kubeconfig: KUBECONFIG, kubectl: k.run });
+    const r = createEvidenceReader({ namespaces: NAMESPACES, kubectl: k.run });
     await expect(r.job(NAMESPACE, JOB)).rejects.toMatchObject({ name: "EvidenceUnavailableError", what: "permission" });
     await expect(r.recentSuccessfulJobs(NAMESPACE, "2026-11-27T22:00:00Z")).rejects.toBeInstanceOf(EvidenceUnavailableError);
   });
 
-  it("refuses a namespace other than the one the identity is scoped to", async () => {
+  it("refuses a namespace outside the configured pilot list, and never calls kubectl", async () => {
     const { reader: r, calls } = reader();
     await expect(r.job("some-other-namespace", JOB)).rejects.toMatchObject({ name: "EvidenceUnavailableError", what: "namespace" });
     expect(calls).toEqual([]);
@@ -115,9 +116,9 @@ describe("the evidence reader", () => {
     expect(calls).toEqual([]);
   });
 
-  it("never puts the kubeconfig value in an error or the output, and redacts a token from kubectl", async () => {
+  it("never puts a token from kubectl in an error, and redacts one in the output", async () => {
     const k = fake(() => ({ exitCode: 1, stdout: "", stderr: "Error from server (Forbidden): token=sk_live_secret\n" }));
-    const r = createEvidenceReader({ namespace: NAMESPACE, kubeconfig: KUBECONFIG, kubectl: k.run });
+    const r = createEvidenceReader({ namespaces: NAMESPACES, kubectl: k.run });
     let caught: unknown;
     try {
       await r.job(NAMESPACE, JOB);
@@ -125,10 +126,9 @@ describe("the evidence reader", () => {
       caught = error;
     }
     expect(caught).toBeInstanceOf(EvidenceUnavailableError);
-    const message = (caught as Error).message;
-    expect(message).not.toContain("EVIDENCE_MARKER_9f3a");
-    expect(message).not.toContain(KUBECONFIG);
-    expect(message).toContain("[redacted]");
+    expect((caught as Error).message).toContain("[redacted]");
+    const logs = createEvidenceReader({ namespaces: NAMESPACES, kubectl: async () => ok("token=sk_live_secret\n") });
+    expect((await logs.logs(NAMESPACE, `${JOB}-abc`, "sync"))?.lines).toEqual(["token=[redacted]"]);
   });
 
   it("caps the recent successful Jobs it returns", async () => {
@@ -137,7 +137,7 @@ describe("the evidence reader", () => {
       status: { conditions: [{ type: "Complete", status: "True", reason: "Completed", lastTransitionTime: `2026-11-27T23:${String(i).padStart(2, "0")}:00Z` }], completionTime: `2026-11-27T23:${String(i).padStart(2, "0")}:00Z`, succeeded: 1, failed: 0, active: 0 },
     }));
     const k = fake(() => ok(JSON.stringify({ items: many })));
-    const r = createEvidenceReader({ namespace: NAMESPACE, kubeconfig: KUBECONFIG, kubectl: k.run });
+    const r = createEvidenceReader({ namespaces: NAMESPACES, kubectl: k.run });
     const jobs = await r.recentSuccessfulJobs(NAMESPACE, "2026-11-27T00:00:00Z");
     expect(jobs).toHaveLength(EVIDENCE_RECENT_JOBS);
     expect(jobs[0]!.value.finishedAt).toBe("2026-11-27T23:24:00Z");
