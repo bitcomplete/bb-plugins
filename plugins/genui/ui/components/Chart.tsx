@@ -11,7 +11,7 @@
 // as sorted bars (tufte.tsx); each place that differs asks `tufte`.
 import { useId, useState } from "react";
 import { cn } from "@/lib/utils";
-import { finiteNumber, list, optionalText, text, tone, type Props } from "../values";
+import { ACCENT, finiteNumber, list, optionalText, text, tone, type Props } from "../values";
 import {
   barPath,
   CHAR_WIDTH,
@@ -52,8 +52,10 @@ import {
   FRAME_FORMAT,
   FRAME_LABEL_GAP,
   FRAME_PAD,
+  inkSingleSeries,
   type SeriesEnd,
   ShareBars,
+  SparkExtremes,
   useTufteCharts,
   XRangeFrame,
   YRangeFrame,
@@ -146,7 +148,7 @@ export function Chart({ props }: { props: Props }) {
 function XYChart({
   type,
   labels,
-  series,
+  series: given,
   unit,
   stacked,
 }: {
@@ -160,6 +162,8 @@ function XYChart({
   const gradientId = useId();
   const [hover, setHover] = useState<number | null>(null);
   const tufte = useTufteCharts();
+  // Tufte: one series needs no color to tell it apart; its latest point keeps the accent.
+  const series = tufte ? inkSingleSeries(given, type) : given;
 
   const count = Math.max(labels.length, ...series.map((entry) => entry.values.length));
   const segments: (Segment | null)[][] | null = stacked ? stackSeries(series.map((entry) => entry.values)) : null;
@@ -220,8 +224,11 @@ function XYChart({
   const center = (index: number) => padLeft + band * (index + 0.5);
   const labelEvery = Math.max(1, Math.ceil(MIN_LABEL_SPACING / band));
   const labelChars = Math.max(3, Math.floor((band * labelEvery) / CHAR_WIDTH) - 1);
-  // Numbers, dates and times along the bottom get a range frame too; categories keep every label that fits.
-  const xFrame = tufte ? frameLabelIndices(labels, labelEvery) : null;
+  // Numbers, dates and times along the bottom get a range frame too, named
+  // only where whole labels fit; categories keep every label that fits.
+  const xFrame = tufte
+    ? frameLabelIndices(labels, Math.max(labelEvery, Math.ceil((Math.max(...labels.map((label) => label.length)) * CHAR_WIDTH + 12) / band)))
+    : null;
 
   // Side-by-side bars share a group; stacked bars are one column per label.
   const columns = stacked ? 1 : series.length;
@@ -384,7 +391,7 @@ function XYChart({
                   textAnchor="middle"
                   className="fill-muted-foreground text-[10.5px] tabular-nums"
                 >
-                  {label.length > labelChars ? `${label.slice(0, labelChars - 1)}…` : label}
+                  {label.length > labelChars && xFrame === null ? `${label.slice(0, labelChars - 1)}…` : label}
                 </text>
               ) : null,
             )}
@@ -415,7 +422,7 @@ function XYChart({
                       cx={center(index)}
                       cy={y(value)}
                       r={3.5}
-                      fill={entry.color}
+                      fill={series === given ? entry.color : ACCENT}
                       stroke="var(--background)"
                       strokeWidth={2}
                     />
@@ -583,12 +590,15 @@ const SPARK_PAD = 2.5;
 
 /** A word-sized trend line: the shape of `values`, the latest one dotted. */
 export function Sparkline({ props }: { props: Props }) {
+  const tufte = useTufteCharts();
   const values = list(props.values).flatMap((value) => {
     const number = finiteNumber(value);
     return number === null ? [] : [number];
   });
   if (values.length < 2) return null;
-  const color = TONE_STROKE[tone(props.tone)];
+  // Tufte: a neutral sparkline is a word in ink; only its latest point takes the accent.
+  const neutral = tufte && tone(props.tone) === "neutral";
+  const color = neutral ? "var(--foreground)" : TONE_STROKE[tone(props.tone)];
   const high = Math.max(...values);
   const low = Math.min(...values);
   const x = (index: number) => SPARK_PAD + (index * (SPARK_WIDTH - SPARK_PAD * 2)) / (values.length - 1);
@@ -615,7 +625,8 @@ export function Sparkline({ props }: { props: Props }) {
         strokeLinejoin="round"
         entrance={DRAW}
       />
-      <Marker cx={lastX} cy={lastY} r={2.25} fill={color} />
+      {tufte ? <SparkExtremes points={points} values={values} color={color} /> : null}
+      <Marker cx={lastX} cy={lastY} r={2.25} fill={neutral ? ACCENT : color} />
     </svg>
   );
 }

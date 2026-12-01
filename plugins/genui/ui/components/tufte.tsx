@@ -8,7 +8,7 @@
 // before the setting existed.
 import { useSettings } from "@get-bb/plugin-sdk/app";
 import type { CHART_SETTINGS } from "../../server";
-import { AXIS_TEXT, CHAR_WIDTH, formatValue, GROW_STAGGER_STEPS, NO_DATA, type Series } from "./chartKit";
+import { AXIS_TEXT, CHAR_WIDTH, formatValue, GROW_STAGGER_STEPS, Marker, NO_DATA, PALETTE, type Series } from "./chartKit";
 import { percentages, pieSlices, spreadLabels } from "./chartMath";
 import { CHART_DRAW_MS, useEntrance, type Entrance } from "./motion";
 
@@ -234,8 +234,10 @@ export function ShareBars({ labels, values, unit }: { labels: string[]; values: 
         a.slice.source - b.slice.source,
     );
   const largest = Math.max(...slices.map((slice) => slice.value));
-  // Room after the longest bar for its share and value, in characters of the row's text.
-  const reserve = `${Math.max(...rows.map((row) => row.share.length + row.value.length)) + 3}ch`;
+  // A value in percent already is its share (unit "%" over 100): said once.
+  const valued = rows.some((row) => row.value !== row.share);
+  // Room after the longest bar for its share and value: their characters and the gaps around them.
+  const reserve = `${Math.max(...rows.map((row) => row.share.length + (valued ? row.value.length : 0))) + 1}ch - 1rem`;
   return (
     <ul className="grid min-w-0 grid-cols-[minmax(0,max-content)_minmax(0,1fr)] items-center gap-x-3 text-xs">
       {rows.map(({ slice, share, value }, index) => (
@@ -249,10 +251,55 @@ export function ShareBars({ labels, values, unit }: { labels: string[]; values: 
               index={index}
             />
             <span className="font-medium tabular-nums text-foreground">{share}</span>
-            <span className="tabular-nums text-muted-foreground">{value}</span>
+            {valued ? <span className="tabular-nums text-muted-foreground">{value}</span> : null}
           </span>
         </li>
       ))}
     </ul>
+  );
+}
+
+/**
+ * One series needs no color to tell it apart (Tufte: color only where it
+ * encodes something), so an untoned single series is drawn in ink: the
+ * foreground for a line or area, a muted ink for bars, which have more of it.
+ * The same array when that does not apply, so the caller can tell.
+ */
+export function inkSingleSeries(series: Series[], type: "bar" | "line" | "area"): Series[] {
+  if (series.length !== 1 || series[0]!.color !== PALETTE[0]) return series;
+  return [{ ...series[0]!, color: type === "bar" ? BAR_INK : "var(--foreground)" }];
+}
+
+/**
+ * A sparkline's lowest and highest points, as small open rings: the range
+ * at a glance, without an axis. Left out where the latest point, which has
+ * its own filled dot, is the extreme, and for a flat line. They fade in with
+ * that dot, once the line has nearly reached them.
+ */
+export function SparkExtremes({
+  points,
+  values,
+  color,
+}: {
+  points: readonly (readonly [number, number])[];
+  values: readonly number[];
+  color: string;
+}) {
+  const last = values.length - 1;
+  const low = Math.min(...values);
+  const high = Math.max(...values);
+  if (low === high) return null;
+  return [values.indexOf(low), values.indexOf(high)].map((index) =>
+    index === last ? null : (
+      <Marker
+        key={index}
+        cx={points[index]![0]}
+        cy={points[index]![1]}
+        r={1.75}
+        fill="var(--background)"
+        stroke={color}
+        strokeWidth={1}
+      />
+    ),
   );
 }

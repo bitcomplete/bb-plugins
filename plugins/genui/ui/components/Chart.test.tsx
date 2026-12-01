@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { collectLoads, compile, dataKey, evaluate, initialState, type LoadedData } from "../../core";
 import type { UiNode } from "../../core/types";
 import { loadGalleryFile, readGallerySpec } from "../../data-source";
+import { ACCENT } from "../values";
 import { Chart, Sparkline } from "./Chart";
 import { useTufteCharts } from "./tufte";
 
@@ -197,6 +198,48 @@ describe("a pie with the Tufte charts setting on", () => {
   it("keeps the donut's slices: past eight, the rest fold into Other, which stays last", async () => {
     const names = texts(await draw(await spec("pie-other"), true), "li > span:first-child");
     expect(names).toEqual(["a", "b", "c", "d", "e", "f", "g", "Other"]);
+  });
+});
+
+describe("color with the Tufte charts setting on", () => {
+  const spec = (name: string) => CASES.find(([found]) => found === name)![1]();
+  /** The colors the chart's lines are stroked with and its marks filled with. */
+  const inks = (markup: string) => {
+    const holder = document.createElement("div");
+    holder.innerHTML = markup;
+    return {
+      strokes: [...holder.querySelectorAll('path[fill="none"]')].map((path) => path.getAttribute("stroke")),
+      fills: [...holder.querySelectorAll("path:not([fill='none']), circle")].map((mark) => mark.getAttribute("fill")),
+    };
+  };
+
+  // Color is for telling things apart; one series has nothing to tell apart, so it spends one accent at most.
+  it("draws one series in ink, keeping the accent for its latest point", async () => {
+    expect(inks(await draw(await spec("line-single"), false)).strokes).toEqual([ACCENT]);
+    const line = inks(await draw(await spec("line-single"), true));
+    expect(line.strokes).toEqual(["var(--foreground)"]);
+    expect(line.fills).toEqual([ACCENT]);
+    const bars = inks(await draw(await spec("bar-single"), true)).fills;
+    expect(new Set(bars).size).toBe(1);
+    expect(bars[0]).toContain("var(--muted-foreground)");
+  });
+
+  it("adds no color: several series and toned series keep theirs", async () => {
+    expect(inks(await draw(await spec("Chart"), true)).strokes).toEqual(inks(await draw(await spec("Chart"), false)).strokes);
+    const toned = `Chart("line", ["a", "b"], {Up: {values: [1, 2], tone: "good"}})`;
+    expect(inks(await draw(toned, true)).strokes).toEqual(["var(--success)"]);
+  });
+
+  it("keeps sparklines word-sized: latest point dotted, lowest and highest ringed", async () => {
+    const neutral = await draw(await spec("sparkline-neutral"), true);
+    expect(neutral).toContain('width="80" height="20"');
+    const { strokes, fills } = inks(neutral);
+    expect(strokes).toEqual(["var(--foreground)"]);
+    // The low (2) and the high (9) are open rings; the latest (6) is the one accent.
+    expect(fills).toEqual(["var(--background)", "var(--background)", ACCENT]);
+    // A toned sparkline keeps its tone; a flat one has no extremes to mark.
+    expect(inks(await draw(await spec("Sparkline"), true)).strokes).toEqual(["var(--warning)", "var(--success)"]);
+    expect(inks(await draw(await spec("sparkline-flat"), true)).fills).toEqual(["var(--destructive)"]);
   });
 });
 
