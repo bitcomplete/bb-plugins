@@ -367,13 +367,51 @@ export type TriageOutcome =
   | { kind: "post-failed"; occurrenceKey: string; text: string; error: string };
 
 /**
- * The whole flow, in order: off unless enabled; a resolved alert never posts; a
+ * The triage flow up to (and including) the composed reply, with no post: the
+ * same early exits as `runTriage`, the atomic occurrence claim taken before the
+ * evidence read, the reader's evidence (or the labelled unavailable path) and
+ * the composed text. This is the path BB-419 wires into the Alertmanager look
+ * while the Slack post is still BB-420; `runTriage` is this plus the post.
+ */
+export type TriagePreparation =
+  | { kind: "disabled" | "resolved" | "no-job" | "no-namespace" | "duplicate"; occurrenceKey: string }
+  | { kind: "composed"; occurrenceKey: string; text: string };
+
+/**
+ * Prepare one occurrence: off unless enabled; a resolved alert never posts; a
  * non-Job or namespace-less alert has nothing to triage; an occurrence already
  * claimed is a duplicate. The claim is a single atomic insert-if-absent taken
  * **before** the evidence read and the post, so two deliveries arriving
- * together cannot both post. After a successful post the Slack ts is stored; a
- * failed post leaves the claim in place, so it is never retried — at most one
- * reply per occurrence.
+ * together cannot both compose (and, through `runTriage`, cannot both post).
+ */
+export async function prepareTriage(input: {
+  enabled: boolean;
+  alert: TriageAlert;
+  resolved: boolean;
+  owner: string;
+  platformTeam?: string | null;
+  reader: EvidenceReader;
+  store: Pick<OccurrenceStore, "claim">;
+  now: number;
+}): Promise<TriagePreparation> {
+  const occurrenceKey = input.alert.occurrenceKey;
+  if (!input.enabled) return { kind: "disabled", occurrenceKey };
+  if (input.resolved) return { kind: "resolved", occurrenceKey };
+  if (input.alert.jobName === null) return { kind: "no-job", occurrenceKey };
+  if (input.alert.namespace.trim() === "") return { kind: "no-namespace", occurrenceKey };
+  // The claim is atomic and taken before the evidence read, so a doorbell and
+  // a sweep (or a doubled doorbell) landing together cannot both post.
+  if (!(await input.store.claim(occurrenceKey, input.now))) return { kind: "duplicate", occurrenceKey };
+
+  const evidence = await gatherTriageEvidence(input.reader, input.alert, input.now);
+  const text = composeTriageReply({ alert: input.alert, evidence, owner: input.owner, platformTeam: input.platformTeam ?? null });
+  return { kind: "composed", occurrenceKey, text };
+}
+
+/**
+ * The whole flow, in order: `prepareTriage`, then the one write. After a
+ * successful post the Slack ts is stored; a failed post leaves the claim in
+ * place, so it is never retried — at most one reply per occurrence.
  */
 export async function runTriage(input: {
   enabled: boolean;
@@ -388,17 +426,10 @@ export async function runTriage(input: {
   replier: ThreadReplier;
   now: number;
 }): Promise<TriageOutcome> {
-  const occurrenceKey = input.alert.occurrenceKey;
-  if (!input.enabled) return { kind: "disabled" };
-  if (input.resolved) return { kind: "resolved", occurrenceKey };
-  if (input.alert.jobName === null) return { kind: "no-job", occurrenceKey };
-  if (input.alert.namespace.trim() === "") return { kind: "no-namespace", occurrenceKey };
-  // The claim is atomic and taken before the evidence read, so a doorbell and
-  // a sweep (or a doubled doorbell) landing together cannot both post.
-  if (!(await input.store.claim(occurrenceKey, input.now))) return { kind: "duplicate", occurrenceKey };
-
-  const evidence = await gatherTriageEvidence(input.reader, input.alert, input.now);
-  const text = composeTriageReply({ alert: input.alert, evidence, owner: input.owner, platformTeam: input.platformTeam ?? null });
+  const prepared = await prepareTriage(input);
+  if (prepared.kind === "disabled") return { kind: "disabled" };
+  if (prepared.kind !== "composed") return prepared;
+  const { occurrenceKey, text } = prepared;
   try {
     const { ts } = await input.replier.reply({ channel: input.channel, threadTs: input.threadTs, text });
     await input.store.record(occurrenceKey, input.now, ts);

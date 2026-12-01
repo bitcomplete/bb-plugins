@@ -88,6 +88,7 @@ import {
   pullWatchProblems,
   roleAlertmanagerTargets,
   roleDepsTargets,
+  roleEvidenceNamespaces,
   roleK8sTargets,
   roleOpsTargets,
   roleOpsTeam,
@@ -123,6 +124,8 @@ import { EntityCache, type EntityRecord } from "./entity-cache.js";
 import { classify, hasFingerprintLine, lookChanges, opsTargetKey, parseOpsTargetKey, redactLine, scrubCredentials, ticketResolved, type AlertmanagerTarget, type BacklogLook, type BacklogTarget, type DependabotTarget, type FingerprintRow, type K8sTarget, type OpsLook, type OpsTarget, type SentryTarget, type Sighting, type TicketState } from "./ops.js";
 import { EVENTS_PER_LOOK, NO_TOKEN, RECENT_PER_LOOK, SENTRY_API_URL, TOKEN_SCOPES, createSentryReader, emptySentryLook, issueInOrg, recentLine, sentryChanges, sentryResolveTargets, sentrySightings, sentrySummary, type SentryFinding, type SentryLook, type SentryReader } from "./sentry.js";
 import { ALERTMANAGER_URL_ENV, alertmanagerChanges, alertmanagerOccurrenceKey, alertmanagerSightings, alertmanagerSummary, createAlertmanagerReader, emptyAlertmanagerLook, resolveAlertmanagerUrl, type AlertmanagerFinding, type AlertmanagerLook, type AlertmanagerReader, type AlertmanagerRung } from "./alertmanager.js";
+import { createEvidenceReader } from "./evidence.js";
+import { prepareTriage, type TriageAlert } from "./triage.js";
 import { advanced, adoptedBySource, answerDiffers, asksForOpenApproval, commentDiffersFromRecommendation, compactDue, deploymentSettled, derivedStalled, diffObserved, endingDeadline, followingThrough, gateKnownUnmet, hasLabel, IDLE_WAKE_TEXT, isCommentNews, isOwnStageChange, lifecycle, mechanicalStatus, mentionsOwnerOrUser, newHumanComments, newestCommentAt, observedStall, openUserFacingItems, ownChecksFinished, ownPullClosed, ownPullMerged, phaseAndStage, productGateOptions, newestEditComment, repinInitiativeSpecText, specDiff, specHash, specText, stuckDue, workerInFlight, workerReportedTerminal, type Change, type MechanicalEvent, type OpenUserItem } from "./reconcile.js";
 import { classifyApproval, latestProjectApprovalMarker, latestReviewMarker, prGate, reviewMarker, type ReviewMarker } from "./gate.js";
 import { approveOwnerReviewedPull, approvePrPageAction, declineOwnerReviewedPull, delegateWaitNames, deliverApproval, deliverReviewRound, fileForwardedApprovePrNeed, isDelegateWait, isProjectSteward, isUserThread, markerKey, normalizeText, specApprovedByProject, syncPullApproval, userApprovedOnEntity, userSaid, type ApprovalsContext } from "./approvals.js";
@@ -7679,6 +7682,55 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
     }
 
     /**
+     * The Job-failure triage reply (BB-419). For each firing `KubeJobFailed`
+     * finding in a pilot namespace, read the Job, its pods, Warning events,
+     * logs and the recent successful Jobs with the ambient kubectl behind
+     * `evidenceKubectlRefusal`, and compose the three-heading reply. The
+     * occurrence is claimed before the read (the write-before-post record), so
+     * a duplicate delivery, a retry or two deliveries landing together compose
+     * at most once. The Slack post is BB-420, so this stops at composing and
+     * records the text; nothing here calls Slack or the hooks service, and the
+     * evidence allowlist is untouched. Off when the role lists no pilot
+     * namespace.
+     */
+    async function triageJobAlerts(b: Binding, config: ProjectConfig, look: AlertmanagerLook): Promise<void> {
+      const pilot = roleEvidenceNamespaces(config.role);
+      if (pilot.length === 0) return;
+      const reader = createEvidenceReader({ namespaces: pilot, kubectl: (args) => runKubectl(config.projectId, args) });
+      const owner = filingLogin(filingTargetFor(config), config) ?? "";
+      for (const finding of look.findings) {
+        if (finding.resolved || finding.alertname !== "KubeJobFailed" || finding.jobName === null || !pilot.includes(finding.namespace)) continue;
+        const alert: TriageAlert = {
+          fingerprint: finding.fingerprint,
+          alertname: finding.alertname,
+          namespace: finding.namespace,
+          jobName: finding.jobName,
+          startsAt: finding.startsAt,
+          summary: finding.summary,
+          generatorURL: finding.generatorURL,
+          occurrenceKey: finding.occurrenceKey === "" ? alertmanagerOccurrenceKey(finding) : finding.occurrenceKey,
+        };
+        try {
+          const prepared = await prepareTriage({
+            enabled: true,
+            alert,
+            resolved: false,
+            owner,
+            reader,
+            store: { claim: (key, at) => Promise.resolve(store.claimTriageOccurrence(config.projectId, b.id, key, at)) },
+            now: now(),
+          });
+          if (prepared.kind === "composed") {
+            store.recordTriageOccurrence(config.projectId, prepared.occurrenceKey, { composedAt: now(), text: prepared.text });
+            bb.log.info(`stewards: composed the Job-failure triage for ${prepared.occurrenceKey}`);
+          }
+        } catch (error) {
+          bb.log.warn(`stewards: the Job-failure triage for ${finding.occurrenceKey || finding.fingerprint} failed: ${scrubCredentials(errorMessage(error))}`);
+        }
+      }
+    }
+
+    /**
      * The same turn for an Alertmanager namespace: look, compare with the last
      * look, and wake on what changed. A read failure is logged, and `bb
      * stewards check` says why; a resolved alert is a comment on its ticket,
@@ -7692,6 +7744,7 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       b = store.patch(b.id, { alertmanagerLook: look, requeueAt });
       if (look.error !== null && before?.error !== look.error) bb.log.warn(`stewards: cannot read ${b.entityKey}: ${look.error}`);
       if (look.error !== null) return;
+      await triageJobAlerts(b, config, look);
 
       const changes = alertmanagerChanges(before, look, playbook.requeueDefaultMs);
       if (requeueCame) changes.push({ text: look.findings.length > 0 ? "Requeue time came, with alerts to act on" : "Requeue time came: a scheduled look", actionable: true });

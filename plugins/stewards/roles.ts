@@ -215,6 +215,7 @@ function mergeRoleOps(defs: readonly RoleOps[]): RoleOps {
   const autoAdopt: RoleOps["autoAdopt"] = [];
   const projects: RoleOps["sentry"]["projects"] = [];
   const alertmanagerNamespaces: string[] = [];
+  const evidenceNamespaces: string[] = [];
   const dependabot: string[] = [];
   const pulls: RoleOps["pulls"] = [];
   let dependabotAll = false;
@@ -227,6 +228,7 @@ function mergeRoleOps(defs: readonly RoleOps[]): RoleOps {
     for (const priority of def.autoAdopt) if (!autoAdopt.includes(priority)) autoAdopt.push(priority);
     for (const project of def.sentry.projects) if (!projects.some((p) => p.org === project.org && p.project === project.project)) projects.push(project);
     for (const namespace of def.alertmanager.namespaces) if (!alertmanagerNamespaces.includes(namespace)) alertmanagerNamespaces.push(namespace);
+    for (const namespace of def.alertmanager.evidence) if (!evidenceNamespaces.includes(namespace)) evidenceNamespaces.push(namespace);
     if (def.context !== undefined && context === undefined) context = def.context;
     if (def.team !== undefined && team === undefined) team = def.team;
     if (def.backlog !== undefined && backlog === undefined) backlog = def.backlog;
@@ -235,7 +237,7 @@ function mergeRoleOps(defs: readonly RoleOps[]): RoleOps {
     else if (Array.isArray(def.dependabot)) for (const repo of def.dependabot) if (!dependabot.includes(repo)) dependabot.push(repo);
     for (const watch of def.pulls) if (!pulls.some((w) => samePullWatch(w, watch))) pulls.push(watch);
   }
-  const ops: RoleOps = { k8sNamespaces, autoAdopt, sentry: { projects, resolveOnDone }, alertmanager: { namespaces: alertmanagerNamespaces }, pulls };
+  const ops: RoleOps = { k8sNamespaces, autoAdopt, sentry: { projects, resolveOnDone }, alertmanager: { namespaces: alertmanagerNamespaces, evidence: evidenceNamespaces }, pulls };
   if (context !== undefined) ops.context = context;
   if (team !== undefined) ops.team = team;
   if (backlog !== undefined) ops.backlog = backlog;
@@ -302,6 +304,13 @@ export const roleSentryTargets = (role: Role | null): SentryTarget[] => (role?.o
 /** The Kubernetes namespaces a role watches for Alertmanager alerts, which are read through the plugin's Alertmanager URL and rung by the hooks service. */
 export const roleAlertmanagerTargets = (role: Role | null): AlertmanagerTarget[] => (role?.ops?.alertmanager?.namespaces ?? []).map((namespace) => ({ kind: "alertmanager", namespace }));
 
+/**
+ * The pilot namespaces whose failed-Job Alertmanager alerts get the read-only
+ * triage reply (BB-419). Empty is the off state, and it is also the exact
+ * allowlist the evidence reader reads within.
+ */
+export const roleEvidenceNamespaces = (role: Role | null): string[] => role?.ops?.alertmanager?.evidence ?? [];
+
 /** The namespace, Sentry and Alertmanager targets a role watches; the Dependabot watch is separate because it defaults to every repo. */
 export const roleOpsTargets = (role: Role | null): OpsTarget[] => [...roleK8sTargets(role), ...roleSentryTargets(role), ...roleAlertmanagerTargets(role)];
 
@@ -366,7 +375,9 @@ export function legacyRole(project: ProjectFile): Role {
       ...(project.ops.context === undefined ? {} : { context: project.ops.context }),
       autoAdopt: [...project.ops.autoAdopt],
       sentry: { projects: sentryTargets(project).map((t) => ({ org: t.org, project: t.project })), resolveOnDone: project.ops.sentry.resolveOnDone },
-      alertmanager: { namespaces: alertmanagerTargets(project).map((t) => t.namespace) },
+      // The legacy `ops.targets` opt-in has no evidence pilot; it is off there,
+      // exactly as it is for a role that does not list one (BB-419).
+      alertmanager: { namespaces: alertmanagerTargets(project).map((t) => t.namespace), evidence: [] },
       dependabot: explicit.length > 0 ? explicit : "all",
       pulls: [],
     },

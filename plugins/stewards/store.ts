@@ -997,7 +997,27 @@ export const COMPOSED_RESOURCE_MIGRATIONS = [
   `ALTER TABLE assessments ADD COLUMN holds TEXT NOT NULL DEFAULT '[]'`,
 ];
 
-export const MIGRATIONS = [...BASE_MIGRATIONS, ...CHAIN_MIGRATIONS, ...LESSON_COUNTER_MIGRATIONS, ...WORKER_CHECK_MIGRATIONS, ...DECLINED_PR_MIGRATIONS, ...DEPLOYMENT_MIGRATIONS, ...FINISHED_AND_DIGEST_MIGRATIONS, ...LESSON_TIER_MIGRATIONS, ...RATIONALE_MIGRATIONS, ...VALIDATION_MIGRATIONS, ...GUIDANCE_MIGRATIONS, ...IDLE_MIGRATIONS, ...APPROVAL_MARKER_MIGRATIONS, ...ACTOR_MIGRATIONS, ...LESSON_PR_MIGRATIONS, ...REVIEWER_MODEL_MIGRATIONS, ...WAKE_SOURCE_MIGRATIONS, ...SERVER_SETTINGS_MIGRATIONS, ...PULL_WATCH_MIGRATIONS, ...STACK_MIGRATIONS, ...ESCALATION_ROUTE_MIGRATIONS, ...DEPS_DECISION_MIGRATIONS, ...WORKER_STOP_REASON_MIGRATIONS, ...ASSUMPTION_MIGRATIONS, ...DATED_WAIT_MIGRATIONS, ...WAKE_RETRY_MIGRATIONS, ...MERGE_BEHIND_MIGRATIONS, ...RETARGET_PULLS_MIGRATIONS, ...STACKED_PULLS_MIGRATIONS, ...ASSESSMENT_MIGRATIONS, ...ENDED_READ_MIGRATIONS, ...HUDDLE_MIGRATIONS, ...STANDUP_MIGRATIONS, ...STANDUP_BINDING_MIGRATIONS, ...STANDUP_DELEGATION_MIGRATIONS, ...STANDUP_COMPLETED_MIGRATIONS, ...ALERTMANAGER_LOOK_MIGRATIONS, ...PULL_REQUESTER_MIGRATIONS, ...REVIEWER_REQUEST_MIGRATIONS, ...WORKER_PARK_MIGRATIONS, ...BACKLOG_LOOK_MIGRATIONS, ...CHECK_FINDING_MIGRATIONS, ...BACKLOG_SNAPSHOT_MIGRATIONS, ...TYPED_WAIT_MIGRATIONS, ...NON_ACTION_MIGRATIONS, ...WAIT_DIVERGENCE_MIGRATIONS, ...PLAYBOOK_REFRESH_MIGRATIONS, ...BACKLOG_WRITE_MIGRATIONS, ...WAIT_BUDGET_MIGRATIONS, ...WAIT_SLACK_MIGRATIONS, ...LEARNED_SLACK_MIGRATIONS, ...LOCAL_TICKET_MIGRATIONS, ...ESCALATION_REWAKE_MIGRATIONS, ...HANDOFF_MIGRATIONS, ...REHOME_MARK_MIGRATIONS, ...REVIEWER_ROUND_WAKE_MIGRATIONS, ...INITIATIVE_IDLE_MIGRATIONS, ...REVIEWER_ROUND_DELIVER_MIGRATIONS, ...COMPOSED_RESOURCE_MIGRATIONS];
+// BB-419: the once-only record of one Job-failure alert occurrence. The
+// occurrence key (Alertmanager fingerprint + exact Job + startsAt) is the
+// primary key within a project; the claim is an atomic insert-if-absent taken
+// before the evidence read and any post, and the composed reply is stored on
+// the same row. A new table, so a store from before this step reads back
+// exactly as before. Appended after every group already shipped, including
+// BB-412's composed-resource columns, so no recorded index moves.
+export const TRIAGE_OCCURRENCE_MIGRATIONS = [
+  `CREATE TABLE IF NOT EXISTS triage_occurrences (
+     project_id TEXT NOT NULL,
+     occurrence_key TEXT NOT NULL,
+     binding_id TEXT NOT NULL,
+     claimed_at INTEGER NOT NULL,
+     composed_at INTEGER,
+     text TEXT,
+     posted_ts TEXT,
+     PRIMARY KEY (project_id, occurrence_key)
+   )`,
+];
+
+export const MIGRATIONS = [...BASE_MIGRATIONS, ...CHAIN_MIGRATIONS, ...LESSON_COUNTER_MIGRATIONS, ...WORKER_CHECK_MIGRATIONS, ...DECLINED_PR_MIGRATIONS, ...DEPLOYMENT_MIGRATIONS, ...FINISHED_AND_DIGEST_MIGRATIONS, ...LESSON_TIER_MIGRATIONS, ...RATIONALE_MIGRATIONS, ...VALIDATION_MIGRATIONS, ...GUIDANCE_MIGRATIONS, ...IDLE_MIGRATIONS, ...APPROVAL_MARKER_MIGRATIONS, ...ACTOR_MIGRATIONS, ...LESSON_PR_MIGRATIONS, ...REVIEWER_MODEL_MIGRATIONS, ...WAKE_SOURCE_MIGRATIONS, ...SERVER_SETTINGS_MIGRATIONS, ...PULL_WATCH_MIGRATIONS, ...STACK_MIGRATIONS, ...ESCALATION_ROUTE_MIGRATIONS, ...DEPS_DECISION_MIGRATIONS, ...WORKER_STOP_REASON_MIGRATIONS, ...ASSUMPTION_MIGRATIONS, ...DATED_WAIT_MIGRATIONS, ...WAKE_RETRY_MIGRATIONS, ...MERGE_BEHIND_MIGRATIONS, ...RETARGET_PULLS_MIGRATIONS, ...STACKED_PULLS_MIGRATIONS, ...ASSESSMENT_MIGRATIONS, ...ENDED_READ_MIGRATIONS, ...HUDDLE_MIGRATIONS, ...STANDUP_MIGRATIONS, ...STANDUP_BINDING_MIGRATIONS, ...STANDUP_DELEGATION_MIGRATIONS, ...STANDUP_COMPLETED_MIGRATIONS, ...ALERTMANAGER_LOOK_MIGRATIONS, ...PULL_REQUESTER_MIGRATIONS, ...REVIEWER_REQUEST_MIGRATIONS, ...WORKER_PARK_MIGRATIONS, ...BACKLOG_LOOK_MIGRATIONS, ...CHECK_FINDING_MIGRATIONS, ...BACKLOG_SNAPSHOT_MIGRATIONS, ...TYPED_WAIT_MIGRATIONS, ...NON_ACTION_MIGRATIONS, ...WAIT_DIVERGENCE_MIGRATIONS, ...PLAYBOOK_REFRESH_MIGRATIONS, ...BACKLOG_WRITE_MIGRATIONS, ...WAIT_BUDGET_MIGRATIONS, ...WAIT_SLACK_MIGRATIONS, ...LEARNED_SLACK_MIGRATIONS, ...LOCAL_TICKET_MIGRATIONS, ...ESCALATION_REWAKE_MIGRATIONS, ...HANDOFF_MIGRATIONS, ...REHOME_MARK_MIGRATIONS, ...REVIEWER_ROUND_WAKE_MIGRATIONS, ...INITIATIVE_IDLE_MIGRATIONS, ...REVIEWER_ROUND_DELIVER_MIGRATIONS, ...COMPOSED_RESOURCE_MIGRATIONS, ...TRIAGE_OCCURRENCE_MIGRATIONS];
 
 // ---- values kept as JSON ------------------------------------------------------------
 
@@ -2009,6 +2029,9 @@ export type SecretRequester = { threadId: string; needId: string; createdAt: num
 /** One problem an ops steward has seen, and the ticket it is tracked under. */
 export type Fingerprint = FingerprintRow & { projectId: string; bindingId: string; summary: string; lastSeenAt: number; seenCount: number; filedAt: number | null; severity: string | null; ecosystem: string | null };
 
+/** One Job-failure triage occurrence (BB-419): the claim, the composed reply, and the Slack ts once posted. */
+export type TriageOccurrence = { projectId: string; occurrenceKey: string; bindingId: string; claimedAt: number; composedAt: number | null; text: string | null; postedTs: string | null };
+
 /** What a steward reports doing about a fingerprint: filing a ticket, commenting on one, or reopening one. */
 export type TicketAction = "filed" | "commented" | "reopened";
 
@@ -2302,6 +2325,15 @@ export function createStore(db: Database.Database, now: () => number, options: S
   // Touches `filed_by_thread`, so it is prepared lazily too: a legacy store
   // opened without the migration must still start (migrations.test.ts).
   const setTicket = lazy<[string, number, number, string | null, string, string], unknown>("UPDATE ops_fingerprints SET ticket_key = ?, filed_at = ?, last_commented_at = ?, filed_by_thread = ? WHERE project_id = ? AND fingerprint = ?");
+  // BB-419: the once-only Job-failure triage occurrence, lazily prepared so a
+  // store from before this group still opens (migrations.test.ts).
+  const claimTriageOccurrenceStmt = lazy<[string, string, string, number], { changes: number }>(
+    "INSERT OR IGNORE INTO triage_occurrences (project_id, occurrence_key, binding_id, claimed_at) VALUES (?, ?, ?, ?)",
+  );
+  const getTriageOccurrenceStmt = lazy<[string, string], Record<string, unknown>>("SELECT * FROM triage_occurrences WHERE project_id = ? AND occurrence_key = ?");
+  const recordTriageOccurrenceStmt = lazy<[number | null, string | null, string | null, string, string], unknown>(
+    "UPDATE triage_occurrences SET composed_at = ?, text = ?, posted_ts = ? WHERE project_id = ? AND occurrence_key = ?",
+  );
 
   // BB-293: the shadow assessment and its divergence log, prepared lazily for
   // the same reason: a store from before this group has no tables yet.
@@ -2695,6 +2727,15 @@ export function createStore(db: Database.Database, now: () => number, options: S
     filedByThread: r.filed_by_thread === null || r.filed_by_thread === undefined ? null : String(r.filed_by_thread),
     severity: r.severity === null || r.severity === undefined ? null : String(r.severity),
     ecosystem: r.ecosystem === null || r.ecosystem === undefined ? null : String(r.ecosystem),
+  });
+  const toTriageOccurrence = (r: Record<string, unknown>): TriageOccurrence => ({
+    projectId: String(r.project_id),
+    occurrenceKey: String(r.occurrence_key),
+    bindingId: String(r.binding_id),
+    claimedAt: Number(r.claimed_at),
+    composedAt: r.composed_at === null || r.composed_at === undefined ? null : Number(r.composed_at),
+    text: r.text === null || r.text === undefined ? null : String(r.text),
+    postedTs: r.posted_ts === null || r.posted_ts === undefined ? null : String(r.posted_ts),
   });
   const toDepsDecision = (r: Record<string, unknown>): DepsDecision => ({
     projectId: String(r.project_id),
@@ -3786,6 +3827,34 @@ export function createStore(db: Database.Database, now: () => number, options: S
     adoptTicket(projectId: string, fingerprint: string, ticketKey: string): boolean {
       const changed = setAdopted.run(normalizeTicketKey(ticketKey), projectId, fingerprint);
       return changed.changes > 0;
+    },
+
+    // BB-419: the once-only Job-failure triage occurrence
+    /**
+     * Atomically insert one occurrence if absent, before the evidence read and
+     * any post; false when it was already claimed. This is the write-before-post
+     * record, so a duplicate delivery, a retry or two deliveries landing
+     * together compose and post at most once.
+     */
+    claimTriageOccurrence(projectId: string, bindingId: string, occurrenceKey: string, at: number): boolean {
+      return claimTriageOccurrenceStmt().run(projectId, occurrenceKey, bindingId, at).changes > 0;
+    },
+    /** The stored occurrence, or null. */
+    triageOccurrence(projectId: string, occurrenceKey: string): TriageOccurrence | null {
+      const r = getTriageOccurrenceStmt().get(projectId, occurrenceKey);
+      return r === undefined ? null : toTriageOccurrence(r);
+    },
+    /** Store the composed reply on a claimed occurrence, and the Slack ts once it is posted. */
+    recordTriageOccurrence(projectId: string, occurrenceKey: string, fields: { composedAt?: number; text?: string | null; postedTs?: string | null }): void {
+      const current = getTriageOccurrenceStmt().get(projectId, occurrenceKey);
+      if (current === undefined) return;
+      recordTriageOccurrenceStmt().run(
+        fields.composedAt ?? (current.composed_at as number | null),
+        fields.text === undefined ? (current.text as string | null) : fields.text,
+        fields.postedTs === undefined ? (current.posted_ts as string | null) : fields.postedTs,
+        projectId,
+        occurrenceKey,
+      );
     },
 
     // adoption decisions on dependency tickets, keyed by ticket
