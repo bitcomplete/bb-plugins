@@ -1085,8 +1085,25 @@ describe("roles.json backlog role (BB-332, BB-395)", () => {
   it("leaves a role without backlog exactly as before", () => {
     const parsed = backlog({ k8sNamespaces: ["prod"] });
     if (!parsed.ok) throw new Error(parsed.error);
-    expect(parsed.value.definitions.backlog).toStrictEqual({ k8sNamespaces: ["prod"], autoAdopt: [], sentry: { projects: [], resolveOnDone: false }, alertmanager: { namespaces: [] }, pulls: [] });
-    expect(parsed.value.roles["trotterdylan"]!.ops).toStrictEqual({ k8sNamespaces: ["prod"], autoAdopt: [], sentry: { projects: [], resolveOnDone: false }, alertmanager: { namespaces: [] }, pulls: [] });
+    expect(parsed.value.definitions.backlog).toStrictEqual({ k8sNamespaces: ["prod"], autoAdopt: [], sentry: { projects: [], resolveOnDone: false }, alertmanager: { namespaces: [], evidence: [] }, pulls: [] });
+    expect(parsed.value.roles["trotterdylan"]!.ops).toStrictEqual({ k8sNamespaces: ["prod"], autoAdopt: [], sentry: { projects: [], resolveOnDone: false }, alertmanager: { namespaces: [], evidence: [] }, pulls: [] });
+  });
+});
+
+describe("the evidence pilot role (BB-419)", () => {
+  const parse = (alertmanager: Record<string, unknown>) => parseRolesFile(JSON.stringify({ version: 2, roles: { ops: { alertmanager } }, holders: { jane: ["ops"] } }));
+
+  it("parses the pilot namespaces on the definition and the effective role", () => {
+    const parsed = parse({ namespaces: ["bithub2-production"], evidence: ["bithub2-production"] });
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.value.roles["jane"]!.ops?.alertmanager).toEqual({ namespaces: ["bithub2-production"], evidence: ["bithub2-production"] });
+  });
+
+  it("is off when the role lists none, and refuses a bad namespace", () => {
+    const off = parse({ namespaces: ["bithub2-production"] });
+    if (!off.ok) throw new Error(off.error);
+    expect(off.value.roles["jane"]!.ops?.alertmanager.evidence).toEqual([]);
+    expect(parse({ evidence: ["Not A Namespace"] })).toMatchObject({ ok: false });
   });
 });
 

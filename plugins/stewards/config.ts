@@ -267,8 +267,18 @@ const alertmanagerTargetSchema = z.object({ kind: z.literal("alertmanager"), nam
  * `roles.json` as `ops.alertmanager.namespaces`, and the strict parser means a
  * server running an older image rejects the key with one problem line until it
  * restarts onto the image that knows it.
+ *
+ * `evidence` (BB-419) is the pilot list: the namespaces whose failed-Job alerts
+ * get the read-only triage reply, and the only namespaces the evidence reader
+ * is allowed to read. Empty is the off state, so a role that watches
+ * Alertmanager for another namespace reads no evidence there. It is a separate
+ * list from `namespaces` on purpose: the pilot is narrower than the watch, and
+ * the allowlist must stay exactly the pilot.
  */
-export const roleAlertmanagerSchema = z.object({ namespaces: z.array(alertmanagerNamespace).max(50).default([]) }).strict().default({ namespaces: [] });
+export const roleAlertmanagerSchema = z
+  .object({ namespaces: z.array(alertmanagerNamespace).max(50).default([]), evidence: z.array(alertmanagerNamespace).max(50).default([]) })
+  .strict()
+  .default({ namespaces: [], evidence: [] });
 
 export const opsTargetSchema = z.discriminatedUnion("kind", [k8sNamespaceTargetSchema, dependabotTargetSchema, sentryProjectTargetSchema, alertmanagerTargetSchema]);
 

@@ -13691,6 +13691,132 @@ describe("Alertmanager stewards (BB-314)", () => {
   });
 });
 
+// BB-419: the read-only Job-failure triage reply. The Alertmanager look now
+// reads evidence with the ambient kubectl behind `evidenceKubectlRefusal` and
+// composes the reply for a firing `KubeJobFailed` alert in a pilot namespace.
+// The Slack post is BB-420, so the flow stops at the occurrence record. The
+// pilot list is the switch: empty, nothing is read or composed, and the
+// Alertmanager watch is unchanged.
+describe("the Job-failure triage reply (BB-419)", () => {
+  const NAMESPACE = "bithub2-production";
+  const JOB = "deelsync-28934567";
+  const FP = "a1b2c3d4e5f6";
+  const KEY = `${FP}#${JOB}@2026-10-14T14:30:00Z`;
+  const AM_URL = "http://alertmanager.test:9093";
+  const TARGET = `alertmanager/${NAMESPACE}`;
+
+  const jobAlert = (over: Record<string, unknown> = {}) => ({
+    fingerprint: FP,
+    status: { state: "active" },
+    labels: { alertname: "KubeJobFailed", namespace: NAMESPACE, job_name: JOB, severity: "warning" },
+    annotations: { summary: "Job failed to complete" },
+    startsAt: "2026-10-14T14:30:00Z",
+    endsAt: "0001-01-01T00:00:00Z",
+    updatedAt: "2026-10-14T14:58:00Z",
+    generatorURL: "http://prometheus.example/graph",
+    ...over,
+  });
+
+  function fakeAlertmanager(alerts: Array<Record<string, unknown>>) {
+    const map = new Map(alerts.map((a) => [String(a.fingerprint), a]));
+    const fetchImpl = (async (url: string | URL) => {
+      const u = new URL(String(url));
+      if (u.pathname === "/api/v2/status") return Response.json({ cluster: { name: "kps" }, versionInfo: { version: "0.27.0" } });
+      if (u.pathname === "/api/v2/alerts") return Response.json([...map.values()]);
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+    return { map, fetchImpl };
+  }
+
+  const jobItem = () => ({
+    metadata: { name: JOB, namespace: NAMESPACE },
+    status: {
+      startTime: "2026-10-14T14:20:00Z",
+      completionTime: "2026-10-14T14:29:00Z",
+      failed: 3,
+      conditions: [{ type: "Failed", status: "True", reason: "BackoffLimitExceeded", message: "Job has reached the specified backoff limit", lastTransitionTime: "2026-10-14T14:29:00Z" }],
+    },
+  });
+  const podItem = () => ({
+    metadata: { name: `${JOB}-abc`, namespace: NAMESPACE, labels: { "job-name": JOB }, ownerReferences: [{ kind: "Job", name: JOB, controller: true }] },
+    status: { phase: "Failed", containerStatuses: [{ name: "sync", ready: false, restartCount: 0, state: {}, lastState: { terminated: { reason: "Error", exitCode: 1, finishedAt: "2026-10-14T14:29:00Z" } } }], conditions: [] },
+  });
+  const eventItem = () => ({ involvedObject: { kind: "Pod", name: `${JOB}-abc` }, type: "Warning", reason: "FailedScheduling", message: "0/3 nodes are available", count: 1, lastTimestamp: "2026-10-14T14:21:00Z" });
+
+  function fakeKubectl(over: { jobs?: unknown[]; pods?: unknown[]; events?: unknown[]; logs?: string; logsError?: string } = {}) {
+    const calls: string[][] = [];
+    const kubectl = async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "get" && args[1] === "jobs") return { exitCode: 0, stdout: JSON.stringify({ items: over.jobs ?? [jobItem()] }), stderr: "", missing: false };
+      if (args[0] === "get" && args[1] === "pods") return { exitCode: 0, stdout: JSON.stringify({ items: over.pods ?? [podItem()] }), stderr: "", missing: false };
+      if (args[0] === "get" && args[1] === "events") return { exitCode: 0, stdout: JSON.stringify({ items: over.events ?? [eventItem()] }), stderr: "", missing: false };
+      if (args[0] === "logs") {
+        if (over.logsError !== undefined) return { exitCode: 1, stdout: "", stderr: over.logsError, missing: false };
+        return { exitCode: 0, stdout: over.logs ?? "error: upstream 503 token=sk_live_secret\n", stderr: "", missing: false };
+      }
+      return { exitCode: 1, stdout: "", stderr: `unexpected ${args.join(" ")}`, missing: false };
+    };
+    return { kubectl, calls };
+  }
+
+  const roles = (evidence: string[]) => JSON.stringify({ version: 2, roles: { ops: { team: "ENG", alertmanager: { namespaces: [NAMESPACE], evidence } } }, holders: { jane: ["ops"] } });
+
+  async function watching(options: { alerts?: Array<Record<string, unknown>>; evidence?: string[]; kubectlOver?: Parameters<typeof fakeKubectl>[0] } = {}) {
+    const am = fakeAlertmanager(options.alerts ?? [jobAlert()]);
+    const k = fakeKubectl(options.kubectlOver);
+    const t = await setup({ fetch: am.fetchImpl, kubectl: k.kubectl, env: { ALERTMANAGER_URL: AM_URL } });
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["ENG"] } });
+    t.files[ROLES_FILE] = roles(options.evidence ?? [NAMESPACE]);
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    await t.hooks.sweep();
+    await t.flush();
+    return { t, am, k };
+  }
+
+  it("composes the three-heading reply from the real reader and records the occurrence once", async () => {
+    const { t, k } = await watching();
+    const binding = t.hooks.store.open().find((b) => b.kind === "ops")!;
+    expect(binding.entityKey).toBe(TARGET);
+    const occ = t.hooks.store.triageOccurrence("p1", KEY)!;
+    expect(occ).toMatchObject({ bindingId: binding.id, postedTs: null });
+    expect(occ.text).toContain("**What failed?**");
+    expect(occ.text).toContain("**Still affecting us?**");
+    expect(occ.text).toContain("**Next step**");
+    expect(occ.text).toContain(`Job \`${JOB}\``);
+    expect(occ.text).toContain("BackoffLimitExceeded");
+    expect(occ.text).toContain("not proof of data catch-up");
+    // The evidence reads went through the strict allowlist: `-o json` only.
+    expect(k.calls.some((a) => a[0] === "get" && a[1] === "jobs" && a.includes("-o") && a.includes("json"))).toBe(true);
+    expect(k.calls.some((a) => a[0] === "logs")).toBe(true);
+  });
+
+  it("composes and claims at most once for a repeated delivery", async () => {
+    const { t, k } = await watching();
+    const before = k.calls.length;
+    // Ring the same firing again: the occurrence is already claimed, so no
+    // evidence is read a second time.
+    t.hooks.alertmanagerDoorbell(FP, NAMESPACE, "firing");
+    await t.flush();
+    expect(k.calls.length).toBe(before);
+    expect(t.hooks.store.open().filter((b) => b.kind === "ops")).toHaveLength(1);
+  });
+
+  it("is off when no pilot namespace is configured, and reads nothing", async () => {
+    const { t, k } = await watching({ evidence: [] });
+    expect(k.calls).toEqual([]);
+    expect(t.hooks.store.triageOccurrence("p1", KEY)).toBeNull();
+    // The Alertmanager watch itself is unchanged: the steward is still woken.
+    expect(t.spawns.some((x) => String(x.title).startsWith("Alertmanager watch"))).toBe(true);
+  });
+
+  it("labels unavailable evidence and still composes", async () => {
+    const { t } = await watching({ kubectlOver: { logsError: 'Error from server (Forbidden): pods "x" is forbidden' } });
+    const occ = t.hooks.store.triageOccurrence("p1", KEY)!;
+    expect(occ.text).toContain("could not be read");
+    expect(occ.text).toContain("What remains to check");
+  });
+});
+
 describe("the backlog watch (BB-334)", () => {
   const backlogIssue = (over: Record<string, unknown> = {}) => ({
     id: "uuid-1",

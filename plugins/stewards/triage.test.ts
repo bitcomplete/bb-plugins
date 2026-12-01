@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { EvidenceUnavailableError, TRIAGE_HEADINGS, TRIAGE_REPLY_MAX_CHARS, composeTriageReply, gatherTriageEvidence, runTriage, scopedEvidenceLink, triageAlertOf, triageAttribution, type EvidenceReader, type LogEvidence, type OccurrenceStore, type ThreadReplier, type TriageAlert, type TriageEvidence } from "./triage.js";
+import { EvidenceUnavailableError, TRIAGE_HEADINGS, TRIAGE_REPLY_MAX_CHARS, composeTriageReply, gatherTriageEvidence, prepareTriage, runTriage, scopedEvidenceLink, triageAlertOf, triageAttribution, type EvidenceReader, type LogEvidence, type OccurrenceStore, type ThreadReplier, type TriageAlert, type TriageEvidence } from "./triage.js";
 import { alertOf, alertmanagerOccurrenceKey } from "./alertmanager.js";
 import type { OpsEvent, OpsJob, OpsPod } from "./ops.js";
 
@@ -303,6 +303,28 @@ describe("the once-only flow", () => {
     expect(outcome.kind).toBe("posted");
     expect(calls[0]!.text).toContain("could not be read (pods/log: forbidden)");
     expect(calls[0]!.text).toContain("What remains to check");
+  });
+});
+
+describe("preparing the triage without a post (BB-419)", () => {
+  it("claims the occurrence, composes, and never touches a replier", async () => {
+    const { store, seen } = memoryStore();
+    const prepared = await prepareTriage({ enabled: true, alert: triageAlert(), resolved: false, owner: "dylan", reader: reader(), store, now });
+    expect(prepared.kind).toBe("composed");
+    if (prepared.kind === "composed") {
+      for (const heading of TRIAGE_HEADINGS) expect(prepared.text).toContain(`**${heading}**`);
+    }
+    expect(seen.has("fp-1#bithub-deel-sync-28934567@2026-11-27T22:00:00Z")).toBe(true);
+    // A second delivery is a duplicate and reads nothing more.
+    const again = await prepareTriage({ enabled: true, alert: triageAlert(), resolved: false, owner: "dylan", reader: reader(), store, now });
+    expect(again.kind).toBe("duplicate");
+  });
+
+  it("skips a resolved alert and a non-Job alert without claiming", async () => {
+    const { store, seen } = memoryStore();
+    expect((await prepareTriage({ enabled: true, alert: triageAlert(), resolved: true, owner: "dylan", reader: reader(), store, now })).kind).toBe("resolved");
+    expect((await prepareTriage({ enabled: true, alert: triageAlert({ jobName: null }), resolved: false, owner: "dylan", reader: reader(), store, now })).kind).toBe("no-job");
+    expect(seen.size).toBe(0);
   });
 });
 

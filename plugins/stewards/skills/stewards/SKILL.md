@@ -995,7 +995,10 @@ when asked to "set up stewards".
 
    `roles` holds today's ops-style definition once per name (`k8sNamespaces`,
    `context?`, `team?`, `autoAdopt?`, `sentry`, `alertmanager`, `dependabot?`,
-   `pulls?`);
+   `pulls?`); `alertmanager` holds the watched `namespaces` and, off by
+   default, the pilot `evidence` namespaces whose failed-Job alerts get the
+   read-only triage reply (BB-419), which are also the only namespaces that
+   reply reads; an empty or absent `evidence` leaves it off;
    `holders` maps a GitHub login to the role names it holds. `pulls` declares
    pull requests the holder's server adopts by shape (`title`, `branch`,
    `author` and `paths`, each an optional `*`/`**` glob, every one given must
