@@ -7,7 +7,8 @@
 // the shared drawing pieces in chartKit.tsx, and the scatter, radar, funnel,
 // heatmap, histogram and box types in chartTypes.tsx. With the Tufte charts
 // setting on, line, area and bar charts trade their gridlines for range
-// frames (tufte.tsx); each place that differs asks `tufte`.
+// frames and their legends for names at the lines' ends, and a pie is drawn
+// as sorted bars (tufte.tsx); each place that differs asks `tufte`.
 import { useId, useState } from "react";
 import { cn } from "@/lib/utils";
 import { finiteNumber, list, optionalText, text, tone, type Props } from "../values";
@@ -52,6 +53,7 @@ import {
   FRAME_LABEL_GAP,
   FRAME_PAD,
   type SeriesEnd,
+  ShareBars,
   useTufteCharts,
   XRangeFrame,
   YRangeFrame,
@@ -110,10 +112,16 @@ export function Chart({ props }: { props: Props }) {
   const labels = list(props.labels).map(text);
   const series = readSeries(props.series);
   const unit = optionalText(props.unit);
+  const tufte = useTufteCharts();
   switch (type) {
     case "pie":
-      // A donut has one ring: the first series; any others are ignored.
-      return <Donut labels={labels} values={series[0]?.values ?? []} unit={unit} />;
+      // A donut has one ring: the first series; any others are ignored. Tufte
+      // charts draw the same slices as bars sorted by size instead.
+      return tufte ? (
+        <ShareBars labels={labels} values={series[0]?.values ?? []} unit={unit} />
+      ) : (
+        <Donut labels={labels} values={series[0]?.values ?? []} unit={unit} />
+      );
     case "funnel":
       // So does a funnel.
       return <FunnelChart labels={labels} values={series[0]?.values ?? []} unit={unit} />;

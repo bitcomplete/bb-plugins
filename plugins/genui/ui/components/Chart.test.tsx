@@ -182,6 +182,24 @@ describe("several lines with the Tufte charts setting on", () => {
   });
 });
 
+describe("a pie with the Tufte charts setting on", () => {
+  const spec = (name: string) => CASES.find(([found]) => found === name)![1]();
+  /** Each bar's row as read: name, share, value. */
+  const rows = (markup: string) => texts(markup, "li");
+
+  // Angles are hard to compare; lengths on one baseline are not.
+  it("is drawn as bars sorted by size, each named with its share", async () => {
+    const on = await draw(await spec("Chart-pie"), true);
+    expect(on).not.toContain("<svg");
+    expect(rows(on)).toEqual(["Coding48%20h", "Meetings29%12h", "Review14%6h", "Email9%4h"]);
+  });
+
+  it("keeps the donut's slices: past eight, the rest fold into Other, which stays last", async () => {
+    const names = texts(await draw(await spec("pie-other"), true), "li > span:first-child");
+    expect(names).toEqual(["a", "b", "c", "d", "e", "f", "g", "Other"]);
+  });
+});
+
 describe("the Tufte charts setting", () => {
   function Probe() {
     return <p>{String(useTufteCharts())}</p>;

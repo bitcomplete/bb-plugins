@@ -8,8 +8,9 @@
 // before the setting existed.
 import { useSettings } from "@get-bb/plugin-sdk/app";
 import type { CHART_SETTINGS } from "../../server";
-import { AXIS_TEXT, CHAR_WIDTH, type Series } from "./chartKit";
-import { spreadLabels } from "./chartMath";
+import { AXIS_TEXT, CHAR_WIDTH, formatValue, GROW_STAGGER_STEPS, NO_DATA, type Series } from "./chartKit";
+import { percentages, pieSlices, spreadLabels } from "./chartMath";
+import { CHART_DRAW_MS, useEntrance, type Entrance } from "./motion";
 
 const TUFTE_CHARTS: keyof typeof CHART_SETTINGS = "tufteCharts";
 /**
@@ -188,5 +189,70 @@ export function DirectLabels({
         );
       })}
     </g>
+  );
+}
+
+/** "Other" reads as the remainder: quieter than the bars it sums up (as in the donut). */
+const OTHER_INK = "color-mix(in oklch, var(--muted-foreground) 28%, var(--background))";
+/** Bars that a name and a number already tell apart need no color of their own. */
+const BAR_INK = "color-mix(in oklch, var(--muted-foreground) 70%, var(--background))";
+
+const GROW_RIGHT: Entrance = {
+  keyframes: [{ transform: "scaleX(0)" }, { transform: "scaleX(1)" }],
+  duration: CHART_DRAW_MS,
+};
+
+function ShareBar({ ratio, reserve, color, index }: { ratio: number; reserve: string; color: string; index: number }) {
+  const ref = useEntrance<HTMLDivElement>({ ...GROW_RIGHT, delay: Math.min(index, GROW_STAGGER_STEPS) * 40 });
+  return (
+    <div
+      ref={ref}
+      aria-hidden
+      className="h-2.5 shrink-0 rounded-[2px] transition-[width] duration-300 ease-out"
+      // At least a sliver, so a share rounded to <1% still shows.
+      style={{ width: `max(2px, calc((100% - ${reserve}) * ${ratio}))`, background: color, transformOrigin: "left" }}
+    />
+  );
+}
+
+/**
+ * A pie as Tufte would have it: one bar per slice, largest first, each named
+ * and given its share and value directly, since lengths along one baseline
+ * compare far better than angles. The slices are the donut's (pieSlices:
+ * past eight, the rest fold into "Other", which stays last).
+ */
+export function ShareBars({ labels, values, unit }: { labels: string[]; values: (number | null)[]; unit: string | null }) {
+  const slices = pieSlices(labels, values);
+  if (slices.length === 0) return NO_DATA;
+  const shares = percentages(slices.map((slice) => slice.value));
+  const rows = slices
+    .map((slice, index) => ({ slice, share: shares[index] === 0 ? "<1%" : `${shares[index]}%`, value: formatValue(slice.value, unit) }))
+    .sort(
+      (a, b) =>
+        Number(a.slice.source === -1) - Number(b.slice.source === -1) ||
+        b.slice.value - a.slice.value ||
+        a.slice.source - b.slice.source,
+    );
+  const largest = Math.max(...slices.map((slice) => slice.value));
+  // Room after the longest bar for its share and value, in characters of the row's text.
+  const reserve = `${Math.max(...rows.map((row) => row.share.length + row.value.length)) + 3}ch`;
+  return (
+    <ul className="grid min-w-0 grid-cols-[minmax(0,max-content)_minmax(0,1fr)] items-center gap-x-3 text-xs">
+      {rows.map(({ slice, share, value }, index) => (
+        <li key={slice.source} className="col-span-2 grid grid-cols-subgrid items-center leading-6">
+          <span className="max-w-[14rem] truncate text-muted-foreground">{slice.label}</span>
+          <span className="flex min-w-0 items-center gap-2 whitespace-nowrap">
+            <ShareBar
+              ratio={slice.value / largest}
+              reserve={reserve}
+              color={slice.source === -1 ? OTHER_INK : BAR_INK}
+              index={index}
+            />
+            <span className="font-medium tabular-nums text-foreground">{share}</span>
+            <span className="tabular-nums text-muted-foreground">{value}</span>
+          </span>
+        </li>
+      ))}
+    </ul>
   );
 }
