@@ -10,7 +10,16 @@ const projectFilePath = z.string().min(1).max(300).regex(/^[A-Za-z0-9._-]+(?:\/[
 
 export const hostContract = defineRpcContract({
   opsKubectl: {
-    input: z.object({ args: z.array(z.string().min(1).max(300)).min(1).max(30), timeoutMs: z.number().int().min(1000).max(120_000) }).strict(),
+    input: z
+      .object({
+        args: z.array(z.string().min(1).max(300)).min(1).max(30),
+        timeoutMs: z.number().int().min(1000).max(120_000),
+        // BB-419: the evidence reader's read-only kubeconfig. The host writes
+        // it to a private temp file and passes only its path; it is never an
+        // argv element. Callers do not set it except the evidence reader.
+        evidenceKubeconfig: z.string().min(1).max(65_536).optional(),
+      })
+      .strict(),
     output: z.object({ exitCode: z.number().int(), stdout: z.string(), stderr: z.string(), missing: z.boolean() }).strict(),
   },
   gitProjectFiles: {
