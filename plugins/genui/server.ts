@@ -16,7 +16,8 @@
 //   Changes, Commits, PullRequest and Threads, and keeps what Changes and
 //   Commits first showed per reply block; and its project's environments
 //   (project/environments.ts) for Environments,
-// - declares the `animations` setting, which only the page reads.
+// - declares the `animations` and `tufteCharts` settings, which only the
+//   page reads.
 import { cliCommand, defineCli, defineRpcContract, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -69,6 +70,17 @@ export const MOTION_SETTINGS = {
     label: "Animations",
     description:
       "Lets inline UI move: text fades in, rows and cards rise into place, charts draw, sections glide open, maps and carousels scroll smoothly, and 3D scenes and shaders play. Off, nothing moves: everything appears at once, transitions are instant, and 3D scenes and shaders hold a still frame. The system's reduced-motion setting is honoured either way. Sandboxed apps keep their own motion.",
+    default: true,
+  },
+} as const;
+
+/** Declared here so BB lists it; the page reads it (ui/components/tufte.tsx). */
+export const CHART_SETTINGS = {
+  tufteCharts: {
+    type: "boolean",
+    label: "Tufte charts",
+    description:
+      "Draws charts with less ink, after Edward Tufte: line, area and bar charts get range frames (an axis only as long as the data, with a few ticks) instead of gridlines, the lines of a chart with several series are named at their ends instead of in a legend, a pie is drawn as bars sorted by size, and a chart with one series is drawn in plain ink with one accent. Off, charts are drawn as before.",
     default: true,
   },
 } as const;
@@ -236,6 +248,7 @@ export const rpcContract = defineRpcContract({
 export default async function plugin(bb: BbPluginApi) {
   const web = createWebLookups(bb);
   bb.settings.define(MOTION_SETTINGS);
+  bb.settings.define(CHART_SETTINGS);
   const instructionSettings = bb.settings.define(INSTRUCTION_SETTINGS);
   let automaticInstructions: boolean = (await instructionSettings.get()).automaticInstructions;
   instructionSettings.onChange((next) => {
