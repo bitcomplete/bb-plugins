@@ -481,6 +481,18 @@ a place without `day` stays on the previous one's day, which sets the
 numbering, the list, each day's route and the tour, whose pace is
 `tourStep` in `mapMath.ts` (six seconds over the stops, 300–1500 ms each).
 
+The `tufteCharts` setting (*Tufte charts*, on by default) is declared beside
+`animations` in `server.ts` and read the same way, with `useSettings` and the
+off state kept in `localStorage` (`ui/components/tufte.tsx`). On, line, area
+and bar charts draw range frames instead of gridlines (`rangeTicks`,
+`frameLabelIndices`), two to six lines are named at their ends instead of in
+a legend (`spreadLabels` keeps the names apart), a pie is drawn as bars sorted
+by size, one series is drawn in ink with the accent on its latest point, and
+sparklines ring their lowest and highest points. `Chart.tsx` asks
+`useTufteCharts()` only where the two styles differ; off, it draws exactly what
+it drew before the setting existed, which `Chart.test.tsx` checks against
+markup saved then.
+
 What the user changes inside a component without a `$state` (weights,
 unchecked steps, filters) is kept per block with `ui/usePersistedState.ts`,
 so it survives BB remounting the row as the user scrolls. `ui_examples`

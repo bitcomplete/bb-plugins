@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Tufte charts**, a setting that is on by default, draws charts with less ink, after Edward Tufte. Line, area and bar charts get range frames instead of gridlines: an axis only as long as the data, labeled at its ends and at a round value or two between. A chart with two to six lines names each line at its end instead of in a legend. A pie is drawn as bars sorted by size, each with its share. A single series is drawn in ink with one accent on its latest point, and sparklines ring their lowest and highest points. Turn it off (`bb plugin config genui set tufteCharts false`) to draw charts exactly as before.
+- Agents are told to show shares as a SegmentedBar or a sorted bar instead of a pie, and many series as a Grid of small Charts.
+
 ### Fixed
 - PullRequest() and the pull request column of Environments() work again on BB 0.49. BB moved pull request status out of its SDK (`environments.pullRequest`) into the built-in GitHub PR Status plugin, so both showed "t.environments.pullRequest is not a function"; they now read it from that plugin's `pullRequests` RPC, and still use the old SDK call on a BB that has it. A workspace that isn't a git repository now shows no pull request instead of that error ([#39](https://github.com/ComicBit/bb-plugin-genui/issues/39)).
 - Environments() reads the pull requests of the rows it shows together, in one call, and a pull request with a field genui can't show says which field instead of breaking the row.
