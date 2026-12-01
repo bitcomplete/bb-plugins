@@ -72,14 +72,10 @@ export function createEvidenceReader(input: { namespace: string; kubeconfig: str
   return {
     async job(namespace, jobName): Promise<EvidenceItem<OpsJob> | null> {
       const name = jobNameOf(jobName);
-      const r = await run(namespace, ["get", "job", name, "-n", namespace, "-o", "json"]);
-      if (r.exitCode !== 0) {
-        // A Job that is gone is a missing read, not a refusal: the reply says
-        // the status is unknown rather than failing.
-        if (/\bnot ?found\b|NotFound/iu.test(r.stderr)) return null;
-        failed("the Job status", r);
-      }
-      const job = jobsOf(JSON.parse(r.stdout) as unknown).find((j) => j.name === name) ?? null;
+      // List-form, like pods and events: `kubectl get job <name> -o json`
+      // answers with a bare Job object, which `jobsOf` does not parse. A Job
+      // that is gone is a missing read, not a refusal.
+      const job = jobsOf(await json(namespace, ["get", "jobs", "-n", namespace, "-o", "json"])).find((j) => j.name === name) ?? null;
       return job === null ? null : { value: job, url: null };
     },
 

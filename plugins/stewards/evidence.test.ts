@@ -55,7 +55,6 @@ function fake(answer: (args: string[]) => KubectlResult) {
 }
 
 const happyAnswer = (args: string[]): KubectlResult => {
-  if (args[0] === "get" && args[1] === "job") return ok(JSON.stringify({ items: [rawJob()] }));
   if (args[0] === "get" && args[1] === "pods") return ok(JSON.stringify({ items: [rawPod] }));
   if (args[0] === "get" && args[1] === "events") return ok(JSON.stringify({ items: [rawWarning, rawJobWarning, rawNormal, rawOtherPod] }));
   if (args[0] === "get" && args[1] === "jobs") return ok(JSON.stringify({ items: [rawJob(), rawSuccess] }));
@@ -82,7 +81,7 @@ describe("the evidence reader", () => {
   });
 
   it("treats a missing Job and missing logs as a missing read, not a refusal", async () => {
-    const k = fake((args) => (args[0] === "logs" ? { exitCode: 1, stdout: "", stderr: `Error from server (NotFound): pods "${JOB}-abc" not found` } : { exitCode: 1, stdout: "", stderr: `Error from server (NotFound): jobs "${JOB}" not found` }));
+    const k = fake((args) => (args[0] === "logs" ? { exitCode: 1, stdout: "", stderr: `Error from server (NotFound): pods "${JOB}-abc" not found` } : ok(JSON.stringify({ items: [] }))));
     const r = createEvidenceReader({ namespace: NAMESPACE, kubeconfig: KUBECONFIG, kubectl: k.run });
     expect(await r.job(NAMESPACE, JOB)).toBeNull();
     expect(await r.logs(NAMESPACE, `${JOB}-abc`, "sync")).toBeNull();
