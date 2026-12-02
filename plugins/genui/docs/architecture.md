@@ -529,6 +529,13 @@ in `fallback.ts`).
   column only and the x labels on panels with none under them. `sort`
   (total, last) puts the largest first. The grid drops columns below 150 px
   a panel. Markdown is a table of each panel's latest value and range.
+- Metric `trend` and `vs`: `trend` draws a Sparkline beside the value
+  (`sparkline.tsx`, its own module so Metric can draw one without importing
+  every chart). `vs` ({value, label?, better?} or the bare value) prints the
+  change from a prior value or target, read with `readNumber` ("18.2k",
+  "420 ms"): a percentage, or points when the value is itself a percentage,
+  in green or red only when `better` says which way is good. A Metric
+  without them draws exactly as before, in either style.
 
 What the user changes inside a component without a `$state` (weights,
 unchecked steps, filters) is kept per block with `ui/usePersistedState.ts`,

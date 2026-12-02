@@ -90,7 +90,7 @@ import {
   type ThreadsView,
 } from "./project";
 import { previewText, threadActivityLabel } from "./thread-activity";
-import { readChartNotes, readSmallMultiples } from "./tufte";
+import { readChartNotes, readComparison, readSmallMultiples, readTrend } from "./tufte";
 import { commonDirectory, displayPath, formatDuration, readTestRun, stripAnsi } from "./test-results";
 import { firstError, foldRepeats, readLogs, LOG_LEVELS } from "./logs";
 import { frameRows, memberPlaces, readTrace, relationLabel, type TraceFrame } from "./stack-trace";
@@ -517,8 +517,15 @@ function blockBody(node: UiNode): string {
     case "Icon":
       return lookup(TONE_DOTS, inline(props.tone));
     case "Metric": {
-      const note = inline(props.note);
-      return `${inline(props.label)} **${inline(props.value)}**${note === "" ? "" : ` (${note})`}`;
+      // Its note, then its change against `vs` and its `trend`, where given.
+      const vs = readComparison(props.value, props.vs);
+      const trend = readTrend(props.trend);
+      const extras = [
+        inline(props.note),
+        vs.ok ? (vs.value === null ? "" : `${vs.value.delta} ${vs.value.against}`) : vs.error,
+        trend.ok ? (trend.value === null ? "" : `trend ${trend.value[0]} → ${trend.value[trend.value.length - 1]}`) : trend.error,
+      ].filter((extra) => extra !== "");
+      return `${inline(props.label)} **${inline(props.value)}**${extras.length === 0 ? "" : ` (${extras.join("; ")})`}`;
     }
     case "Badge":
       return `${TONE_DOTS[inline(props.tone) || "neutral"]} ${inline(props.text)}`;

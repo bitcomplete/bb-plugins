@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { checkSpec } from "../fallback";
 import type { LoadedData } from "./index";
 import { specToMarkdown } from "./index";
-import { readChartNotes, readNumber, readSmallMultiples } from "./tufte";
+import { readChartNotes, readComparison, readNumber, readSmallMultiples, readTrend } from "./tufte";
 
 const noFiles = async (): Promise<LoadedData> => ({ ok: false, error: "unused" });
 
@@ -106,5 +106,47 @@ describe("SmallMultiples", () => {
     const { ok, fix } = await check(`SmallMultiples("line", ["a", "b"], {only: [1, 2]})`);
     expect(ok).toBe(false);
     expect(fix).toContain("error: SmallMultiples needs two or more panels; one series is a Chart");
+  });
+});
+
+describe("Metric vs", () => {
+  const compare = (value: unknown, vs: unknown) => {
+    const read = readComparison(value, vs);
+    return read.ok ? read.value : read.error;
+  };
+
+  // A number alone says little; against last period or a target it says whether to worry.
+  it("says the change from the compared value, and whether it went the better way", () => {
+    expect(compare("18.2k", { value: "14.1k", label: "8 weeks ago", better: "higher" })).toEqual({ delta: "+29%", against: "vs 8 weeks ago", tone: "good" });
+    expect(compare("420 ms", { value: 380, better: "lower" })).toEqual({ delta: "+11%", against: "vs 380", tone: "bad" });
+    expect(compare(14, { value: 14, better: "lower" })).toEqual({ delta: "±0%", against: "vs 14", tone: "neutral" });
+    // Without `better` the change is told, not judged.
+    expect(compare(212, 180)).toEqual({ delta: "+18%", against: "vs 180", tone: "neutral" });
+  });
+
+  it("compares percentages in points, not as a percentage of a percentage", () => {
+    expect(compare("99.82%", { value: "99.9%", label: "target", better: "higher" })).toEqual({ delta: "−0.1 pts", against: "vs target", tone: "bad" });
+  });
+
+  it("is nothing without vs, and says what is wrong otherwise", () => {
+    expect(compare("5", undefined)).toBeNull();
+    expect(compare("about five", 4)).toBe('Metric vs needs the metric\'s value to be a number (got "about five")');
+    expect(compare("5", { value: "n/a" })).toBe('Metric vs needs a number value to compare with (got "n/a")');
+    expect(compare("5", { value: 4, better: "up" })).toBe('Metric vs better is "higher" or "lower" (got "up")');
+    expect(compare("5", { target: 4 })).toBe("Metric vs takes {value, label?, better?: higher|lower}, not target");
+  });
+
+  it("and trend read in markdown after the note", () => {
+    expect(specToMarkdown(`Metric("Orders", "18.2k", note: "all regions", trend: [14100, 18200], vs: {value: "14.1k", label: "May"})`)).toBe(
+      "Orders **18.2k** (all regions; +29% vs May; trend 14100 → 18200)",
+    );
+  });
+
+  it("that can't be read fail check_ui, as does a trend of one number", async () => {
+    const { ok, fix } = await check(`Row([Metric("a", "5", vs: {value: "x"}), Metric("b", "6", trend: [6])])`);
+    expect(ok).toBe(false);
+    expect(fix).toContain('error: Metric vs needs a number value to compare with (got "x")');
+    expect(fix).toContain("error: Metric trend needs a list of two or more numbers");
+    expect(readTrend([1, null, 2])).toEqual({ ok: true, value: [1, 2] });
   });
 });

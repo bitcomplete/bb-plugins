@@ -280,3 +280,26 @@ describe("SmallMultiples", () => {
     expect(await grid(false)).toBe(await grid(true));
   });
 });
+
+describe("Metric trend and vs", () => {
+  it("draw a word-sized sparkline beside the value and the change in the tone it deserves", async () => {
+    const metric = parse(await drawSpec(`Metric("p95", "420 ms", trend: [380, 400, 420], vs: {value: 380, label: "last week", better: "lower"})`, true));
+    const spark = metric.querySelector("svg")!;
+    expect([spark.getAttribute("width"), spark.getAttribute("height")]).toEqual(["80", "20"]);
+    // The sparkline shares a line with the value, not a row of its own.
+    expect(spark.parentElement!.textContent).toBe("420 ms");
+    const delta = [...metric.querySelectorAll("span")].find((span) => span.textContent === "+11%")!;
+    expect(delta.className).toContain("text-destructive");
+    expect(delta.parentElement!.textContent).toBe("+11% vs last week");
+  });
+
+  it("are drawn with the Tufte style off too", async () => {
+    expect(await drawSpec(`Metric("Orders", "18.2k", vs: {value: "14.1k", better: "higher"})`, false)).toContain("+29%");
+  });
+
+  it("that can't be read keep the metric and say why under it", async () => {
+    const markup = await drawSpec(`Metric("Orders", "18.2k", vs: {value: "lots"})`, true);
+    expect(markup).toContain("18.2k");
+    expect(markup).toContain('Metric vs needs a number value to compare with (got "lots")');
+  });
+});

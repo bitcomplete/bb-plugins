@@ -135,6 +135,8 @@ export const COMPONENTS = {
       { name: "note", kind: "string", optional: true },
       tone,
       source,
+      { name: "trend", kind: "list", optional: true, tufte: true },
+      { name: "vs", kind: "any", optional: true, tufte: true },
     ],
     summary: "key number; 2-4 in a Row",
   },
