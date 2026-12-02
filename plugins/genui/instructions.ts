@@ -174,20 +174,34 @@ export const AGENT_INSTRUCTIONS_WEB_OFF = AGENT_INSTRUCTIONS.replace(MAP_EXAMPLE
  * Tufte style (the tufteStyle setting, on by default): how to show data, as a
  * section of its own, contributed after the code-work section and so right
  * before the Inline UI rules it refines. It is paid on every session, so it
- * holds only what changes what agents write: comparisons in a number's note,
- * labels on the graphic, small multiples, a lone number left in the sentence,
- * ink only for data, sources and mechanisms. What the rules already say
+ * holds only what changes what agents write: comparisons, labels on the
+ * graphic, small multiples, a lone number left in the sentence, ink only for
+ * data, sources and mechanisms. It is also the only place the Tufte
+ * components (SmallMultiples, Slopegraph, Metric trend/vs, Chart notes) are
+ * taught, each with its call and the three biggest with an example; the
+ * reference leaves them out (catalog `tufte`). What the rules already say
  * (prose that doesn't repeat the block's numbers, no pies) is not repeated.
  */
 export const TUFTE_INSTRUCTIONS = `# Inline UI: Tufte style
 Tufte style is on: show data the way Edward Tufte would. This refines the Inline UI section.
-- Context: compare every number with something (prior period, target, peer). Put the comparison in the Metric's note ("+12% vs May", "target 99.9%") or a Sparkline beside it.
-- Label the graphic, not a key: units on every value, series named, and a note on the point that matters, so the block reads without the prose.
-- Small multiples: several entities or series → a Grid of small Charts, one each, or a Table with a Sparkline per row, never one crowded Chart.
+- Context: compare every number with something (prior period, target, peer). Metric(label, value, trend?: numbers, vs?: {value, label, better: higher|lower}) draws its recent course as a word-sized sparkline and its change, green or red by which way is better.
+- Label the graphic, not a key: units on every value, series named, and a few words at the points that matter, Chart(…, notes: [{at: label, text, series?}]), so the block reads without the prose.
+- Small multiples: several entities or series → SmallMultiples(type: line|area|bar, labels, {name: numbers}, unit?, sort?: total|last, columns?), every panel on one scale, or a Table with a Sparkline per row; never one crowded Chart.
+- Each item at two moments or under two conditions (before/after, 2024/2025) → Slopegraph([{name, before, after, tone?}], [left, right], unit?).
 - Density: a lone number belongs in the sentence, not in a Metric. Several facts about one thing → one Table or KeyValue, not a Card each.
 - Ink only for data: no decorative Icon or Badge; a tone only where it means good, bad or over a limit.
 - Every Chart, Table and Metric says where its numbers came from: Load(path) or source:.
-- Mechanism: when the user asks why, show what causes the number in a Diagram, not only the number.`;
+- Mechanism: when the user asks why, show what causes the number in a Diagram, not only the number.
+Full APIs: ui_examples(["SmallMultiples", "Slopegraph", "Metric", "Chart"]). Examples:
+\`\`\`ui
+Card("Checkout converts better since May", [Row([Metric("Conversion", "3.4%", trend: [2.9, 3.1, 3.0, 3.4], vs: {value: "3.1%", label: "May", better: "higher"}), Metric("p95", "420 ms", vs: {value: 380, label: "May", better: "lower"})])])
+\`\`\`
+\`\`\`ui
+Card("Billing errors spiked at noon", [SmallMultiples("line", ["00", "06", "12", "18"], {api: [2, 4, 6, 3], billing: [3, 40, 62, 6], search: [0, 1, 2, 1]}, sort: "last")])
+\`\`\`
+\`\`\`ui
+Card("The cache cut web builds most", [Slopegraph([{name: "web", before: 182, after: 64}, {name: "api", before: 96, after: 71}], ["Before", "After"], unit: "s")])
+\`\`\``;
 
 /**
  * Lines of the Inline UI rules that the Tufte style section would otherwise

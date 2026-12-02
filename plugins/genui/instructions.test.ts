@@ -33,8 +33,8 @@ describe("agent instructions", () => {
     expect(AGENT_INSTRUCTIONS_WEB_OFF.length).toBeLessThanOrEqual(4096);
     expect(AGENT_INSTRUCTIONS_TUFTE.length).toBeLessThanOrEqual(4096);
     expect(AGENT_INSTRUCTIONS_TUFTE_WEB_OFF.length).toBeLessThanOrEqual(4096);
-    // Paid on every session: kept to about half a cap.
-    expect(TUFTE_INSTRUCTIONS.length).toBeLessThanOrEqual(2000);
+    // Paid on every session with Tufte style on: kept well under a cap.
+    expect(TUFTE_INSTRUCTIONS.length).toBeLessThanOrEqual(2800);
     expect(CODE_WORK_INSTRUCTIONS.length).toBeLessThanOrEqual(4096);
     expect(UI_REFERENCE.length).toBeLessThanOrEqual(4096);
     expect(UI_REFERENCE_MORE.length).toBeLessThanOrEqual(4096);
@@ -69,13 +69,16 @@ describe("agent instructions", () => {
     for (const name of [...components.filter(([, spec]) => spec.tufte !== true).map(([name]) => name), ...Object.keys(ACTIONS)]) {
       expect(reference, name).toContain(`${name}(`);
     }
+    // They are taught by the Tufte style section, which only sessions with it on get.
     for (const [name] of components.filter(([, spec]) => spec.tufte === true)) {
       expect(`${reference}\n${AGENT_INSTRUCTIONS}`, name).not.toContain(name);
+      expect(TUFTE_INSTRUCTIONS, name).toContain(`${name}(`);
     }
+    for (const param of ["trend", "vs", "notes"]) expect(TUFTE_INSTRUCTIONS, param).toContain(`${param}`);
   });
 
   it("carry examples that compile and render without errors", () => {
-    const examples = [...`${AGENT_INSTRUCTIONS}\n${CODE_WORK_INSTRUCTIONS}`.matchAll(/```ui\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+    const examples = [...`${AGENT_INSTRUCTIONS}\n${CODE_WORK_INSTRUCTIONS}\n${TUFTE_INSTRUCTIONS}`.matchAll(/```ui\n([\s\S]*?)\n```/g)].map((match) => match[1]);
     expect(examples.length).toBeGreaterThan(3);
     for (const example of examples) {
       const compiled = compile(example);
