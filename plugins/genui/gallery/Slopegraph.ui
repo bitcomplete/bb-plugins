@@ -1,0 +1,10 @@
+Card("Median build time by package, before and after the cache", [
+  Slopegraph([
+    {name: "web", before: 182, after: 64},
+    {name: "api", before: 96, after: 71},
+    {name: "worker", before: 74, after: 69},
+    {name: "shared-ui", before: 58, after: 22},
+    {name: "cli", before: 31, after: 29},
+    {name: "docs", before: 18, after: 21}
+  ], ["Before", "After"], unit: "s", source: "CI, last 50 runs each")
+])

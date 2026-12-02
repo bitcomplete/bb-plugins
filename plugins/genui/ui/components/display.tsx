@@ -19,6 +19,8 @@ import {
 } from "../values";
 import { CHART_DRAW_MS, EASE_OUT_EXPO, FADE, RISE, useEntrance, type Entrance } from "./motion";
 import { BulletBar, useTufteStyle, valueInk } from "./tufte";
+import { readComparison, readTrend } from "../../core/tufte";
+import { Sparkline } from "./sparkline";
 
 export function Text({ props }: { props: Props }) {
   const ref = useEntrance<HTMLDivElement>(FADE);
@@ -34,20 +36,42 @@ export function Text({ props }: { props: Props }) {
 
 export function Metric({ props }: { props: Props }) {
   const note = optionalText(props.note);
+  // Tufte additions, drawn only when given: the number's recent course as a
+  // word-sized Sparkline beside it, and its change against a prior value or
+  // a target, in the tone the change deserves (core/tufte.ts).
+  const trend = readTrend(props.trend);
+  const vs = readComparison(props.value, props.vs);
+  const value = (
+    <span
+      className={cn(
+        "break-words text-xl font-semibold leading-7 tracking-[-0.02em] tabular-nums",
+        TONE_TEXT[tone(props.tone)] || "text-foreground",
+      )}
+    >
+      {text(props.value)}
+    </span>
+  );
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <span className="truncate text-xs text-muted-foreground">{text(props.label)}</span>
-      <span
-        className={cn(
-          "break-words text-xl font-semibold leading-7 tracking-[-0.02em] tabular-nums",
-          TONE_TEXT[tone(props.tone)] || "text-foreground",
-        )}
-      >
-        {text(props.value)}
-      </span>
+      {trend.ok && trend.value !== null ? (
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2.5">
+          {value}
+          <Sparkline props={props.tone === undefined ? { values: trend.value } : { values: trend.value, tone: props.tone }} />
+        </span>
+      ) : (
+        value
+      )}
+      {vs.ok && vs.value !== null ? (
+        <span className="text-xs leading-4 text-muted-foreground">
+          <span className={cn("font-medium tabular-nums", TONE_TEXT[vs.value.tone])}>{vs.value.delta}</span> {vs.value.against}
+        </span>
+      ) : null}
       {note === null ? null : (
         <span className="text-xs leading-4 text-muted-foreground">{note}</span>
       )}
+      {trend.ok ? null : <ErrorLine message={trend.error} />}
+      {vs.ok ? null : <ErrorLine message={vs.error} />}
     </div>
   );
 }

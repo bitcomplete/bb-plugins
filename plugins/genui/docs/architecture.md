@@ -500,6 +500,53 @@ the rules come as `AGENT_INSTRUCTIONS_TUFTE`, with the lines that section
 refines swapped (`TUFTE_SWAPS`); the `/ui` skill carries the section behind a
 check of the setting.
 
+The Tufte components (SmallMultiples, Slopegraph, Metric's `trend` and `vs`,
+Chart's `notes`) are flagged `tufte` in the catalog: the reference every
+session gets leaves them out, so with Tufte style off sessions get exactly
+the text they got before them, and agents learn them from the Tufte style
+section and from `ui_examples`, which prints their full signatures. The
+parser, `check_ui` and the renderer take them whatever the setting, and they
+always draw in the Tufte style: an agent that writes one gets the component
+it asked for, and turning the setting off restyles the rest of the reply,
+not these. `core/tufte.ts` reads each for the renderer, the markdown form
+and `check_ui` alike, which reports what they can't draw (`tufteProblems`
+in `fallback.ts`).
+
+- Chart `notes: [{at, text, series?}]` (line, area, bar): `at` is a label, or
+  a position from 0 when no label matches; a note without `series` points
+  at the highest mark there. Each note sits a line above its point, joined to
+  it by a hairline, and moves up past any bar or line its text would sit on.
+  `placeNotes` in `chartMath.ts` keeps notes left of the names at the lines'
+  ends, and stacks notes that would touch side by side with `spreadLabels`;
+  a run that can't fit drops its last notes. The chart grows only by the
+  room its highest note needs above the plot (`layoutNotes`), none when
+  every note fits inside it. Markdown lists them under the chart's table.
+- SmallMultiples(type, labels, series, unit?, sort?, columns?): one panel
+  per series, 2 to 24, each an `XYChart` given a `panel` layout. Every panel
+  is drawn on the lowest and highest value of all of them (`readSmallMultiples`),
+  which is the component's point, and keeps the same margins, so the plots
+  line up and are the same size; the y range frame is drawn on the left
+  column only and the x labels on panels with none under them. `sort`
+  (total, last) puts the largest first. The grid drops columns below 150 px
+  a panel. Markdown is a table of each panel's latest value and range.
+- Metric `trend` and `vs`: `trend` draws a Sparkline beside the value
+  (`sparkline.tsx`, its own module so Metric can draw one without importing
+  every chart). `vs` ({value, label?, better?} or the bare value) prints the
+  change from a prior value or target, read with `readNumber` ("18.2k",
+  "420 ms"): a percentage, or points when the value is itself a percentage,
+  in green or red only when `better` says which way is good. A Metric
+  without them draws exactly as before, in either style.
+- Slopegraph(items, labels, unit?): items [{name, before, after, tone?}],
+  up to 30, as lines between two columns on one scale, left-aligned and
+  never more than 240 px apart (`MAX_SLOPE_WIDTH`), so a wide card doesn't
+  flatten the slopes. Each end is named
+  with its value; `spreadLabels` moves names that would touch apart, each
+  column on its own, with a hairline back to the point when one moved.
+  Narrower than the names need, the right end keeps its values and the
+  names stay on the left. Lines are muted ink; the accent goes on the
+  largest change (`readSlopegraph`), or, when any item has a tone, on the
+  toned items only. Markdown is a table of both values and the change.
+
 What the user changes inside a component without a `$state` (weights,
 unchecked steps, filters) is kept per block with `ui/usePersistedState.ts`,
 so it survives BB remounting the row as the user scrolls. `ui_examples`

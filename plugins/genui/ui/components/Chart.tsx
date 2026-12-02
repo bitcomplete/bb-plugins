@@ -11,7 +11,7 @@
 // as sorted bars (tufte.tsx); each place that differs asks `tufte`.
 import { useId, useState } from "react";
 import { cn } from "@/lib/utils";
-import { ACCENT, finiteNumber, list, optionalText, text, tone, type Props } from "../values";
+import { ACCENT, list, optionalText, text, type Props } from "../values";
 import {
   barPath,
   CHAR_WIDTH,
@@ -28,7 +28,6 @@ import {
   readSeries,
   SeriesLegend,
   sliceColor,
-  TONE_STROKE,
   TOOLTIP,
   useWidth,
   withUnit,
@@ -41,9 +40,11 @@ import {
   pieSlices,
   rangeTicks,
   stackSeries,
-  trendLabel,
   type Segment,
 } from "./chartMath";
+import { readChartNotes, type ChartNote } from "../../core/tufte";
+import { ErrorLine } from "./display";
+import { smoothPath } from "./sparkline";
 import { BoxChart, FunnelChart, HeatmapChart, HistogramChart, RadarChart, ScatterChart } from "./chartTypes";
 import { CHART_DRAW_MS, FADE, type Entrance } from "./motion";
 import {
@@ -55,11 +56,12 @@ import {
   inkSingleSeries,
   type SeriesEnd,
   ShareBars,
-  SparkExtremes,
   useTufteStyle,
   XRangeFrame,
   YRangeFrame,
   ZeroLine,
+  ChartNotes,
+  layoutNotes,
 } from "./tufte";
 
 const PLOT_HEIGHT = 168;
@@ -73,30 +75,6 @@ const AREA: Entrance = { keyframes: FADE.keyframes, duration: CHART_DRAW_MS };
 
 type Point = readonly [number, number];
 
-/**
- * Monotone cubic interpolation (Fritsch–Carlson): a smooth line that never
- * overshoots its data, so a peak drawn is a peak measured.
- */
-function smoothPath(points: readonly Point[]): string {
-  if (points.length < 3) return points.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x},${y}`).join(" ");
-  const slopes = points.slice(1).map(([x, y], i) => (y - points[i]![1]) / (x - points[i]![0]));
-  const tangents = points.map((_, i) => {
-    if (i === 0) return slopes[0]!;
-    if (i === points.length - 1) return slopes[i - 1]!;
-    const before = slopes[i - 1]!;
-    const after = slopes[i]!;
-    return before * after <= 0 ? 0 : (2 * before * after) / (before + after);
-  });
-  let d = `M${points[0]![0]},${points[0]![1]}`;
-  for (let i = 1; i < points.length; i++) {
-    const [x0, y0] = points[i - 1]!;
-    const [x1, y1] = points[i]!;
-    const third = (x1 - x0) / 3;
-    d += ` C${x0 + third},${y0 + tangents[i - 1]! * third} ${x1 - third},${y1 - tangents[i]! * third} ${x1},${y1}`;
-  }
-  return d;
-}
-
 /** Points from the top, clockwise; `from`/`to` in radians. A whole turn is two half arcs. */
 function arcPath(c: number, r: number, from: number, to: number): string {
   const at = (angle: number) => `${c + r * Math.sin(angle)},${c - r * Math.cos(angle)}`;
@@ -109,7 +87,30 @@ function arcPath(c: number, r: number, from: number, to: number): string {
 const CHART_TYPES = ["bar", "line", "area", "pie", "scatter", "radar", "funnel", "heatmap", "histogram", "box"] as const;
 type ChartType = (typeof CHART_TYPES)[number];
 
+/** No notes, as a chart without `notes:` has. */
+const NO_NOTES: readonly ChartNote[] = [];
+
+/**
+ * A chart, with its notes read first: notes that can't be drawn (an unknown
+ * label, a pie) leave the chart as it is and say why under it.
+ */
 export function Chart({ props }: { props: Props }) {
+  if (props.notes === undefined || props.notes === null) return <ChartBody props={props} notes={NO_NOTES} />;
+  const type: ChartType = CHART_TYPES.find((name) => name === props.type) ?? "bar";
+  const labels = list(props.labels).map(text);
+  const series = readSeries(props.series);
+  const count = Math.max(labels.length, ...series.map((entry) => entry.values.length));
+  const notes = readChartNotes(props.notes, type, labels, series.map((entry) => entry.name), count);
+  if (notes.ok) return <ChartBody props={props} notes={notes.value} />;
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <ChartBody props={props} notes={NO_NOTES} />
+      <ErrorLine message={notes.error} />
+    </div>
+  );
+}
+
+function ChartBody({ props, notes }: { props: Props; notes: readonly ChartNote[] }) {
   const type: ChartType = CHART_TYPES.find((name) => name === props.type) ?? "bar";
   const labels = list(props.labels).map(text);
   const series = readSeries(props.series);
@@ -140,28 +141,47 @@ export function Chart({ props }: { props: Props }) {
     default: {
       // Stacking only means something for piles: bars and areas with several series.
       const stacked = props.stacked === true && type !== "line" && series.length > 1;
-      return <XYChart type={type} labels={labels} series={series} unit={unit} stacked={stacked} />;
+      return <XYChart type={type} labels={labels} series={series} unit={unit} stacked={stacked} notes={notes} />;
     }
   }
 }
 
-function XYChart({
+/** One panel of SmallMultiples: where it sits in the grid, and the scale every panel shares. */
+export interface PanelLayout {
+  /** The lowest and highest value of all panels, drawn on one scale. */
+  readonly low: number;
+  readonly high: number;
+  readonly plotHeight: number;
+  /** The y range frame: only on the grid's left column. */
+  readonly yAxis: boolean;
+  /** The x labels: only on panels with none under them. */
+  readonly xAxis: boolean;
+}
+
+export function XYChart({
   type,
   labels,
   series: given,
   unit,
   stacked,
+  notes = NO_NOTES,
+  panel,
 }: {
   type: "bar" | "line" | "area";
   labels: string[];
   series: Series[];
   unit: string | null;
   stacked: boolean;
+  notes?: readonly ChartNote[];
+  /** Drawn as a panel of SmallMultiples, always in the Tufte style. */
+  panel?: PanelLayout;
 }) {
   const [frame, width] = useWidth<HTMLDivElement>();
   const gradientId = useId();
   const [hover, setHover] = useState<number | null>(null);
-  const tufte = useTufteStyle();
+  const tufteSetting = useTufteStyle();
+  const tufte = panel !== undefined || tufteSetting;
+  const plotHeight = panel?.plotHeight ?? PLOT_HEIGHT;
   // Tufte: one series needs no color to tell it apart; its latest point keeps the accent.
   const series = tufte ? inkSingleSeries(given, type) : given;
 
@@ -180,8 +200,9 @@ function XYChart({
   if (count === 0 || values.length === 0) return NO_DATA;
 
   // Bars and areas always stand on zero; a line keeps zero unless its data sits far above it.
-  const dataHigh = Math.max(...values);
-  const dataLow = Math.min(...values);
+  // A panel is drawn on the scale all panels share, not its own.
+  const dataHigh = panel?.high ?? Math.max(...values);
+  const dataLow = panel?.low ?? Math.min(...values);
   const keepZero = type !== "line" || dataLow <= 0 || dataLow < dataHigh * 0.5;
   const span = (keepZero ? Math.max(dataHigh, 0) - Math.min(dataLow, 0) : dataHigh - dataLow) || Math.abs(dataHigh) || 1;
   const step = niceStep(span / 4);
@@ -194,7 +215,7 @@ function XYChart({
     ? rangeTicks(
         type === "line" ? dataLow : Math.min(dataLow, 0),
         type === "line" ? dataHigh : Math.max(dataHigh, 0),
-        (FRAME_LABEL_GAP * (ceiling - bottom)) / PLOT_HEIGHT,
+        (FRAME_LABEL_GAP * (ceiling - bottom)) / plotHeight,
       )
     : null;
   const tickLabels = (frameTicks ?? ticks).map((tick) =>
@@ -202,8 +223,8 @@ function XYChart({
   );
 
   const padLeft = Math.max(...tickLabels.map((label) => label.length)) * CHAR_WIDTH + (frameTicks === null ? 10 : FRAME_PAD);
-  const height = PAD_TOP + PLOT_HEIGHT + PAD_BOTTOM;
-  const y = (value: number) => PAD_TOP + ((ceiling - value) / (ceiling - bottom)) * PLOT_HEIGHT;
+  const height = PAD_TOP + plotHeight + PAD_BOTTOM;
+  const y = (value: number) => PAD_TOP + ((ceiling - value) / (ceiling - bottom)) * plotHeight;
   const zero = y(Math.min(Math.max(0, bottom), ceiling));
   /** Where series `seriesIndex` ends: its last value's position, and how high its name sits there. */
   const end = (seriesIndex: number): SeriesEnd | null => {
@@ -216,7 +237,7 @@ function XYChart({
   // Tufte: several lines or areas are named at their ends instead of in a legend, when the names fit.
   const direct =
     tufte && type !== "bar"
-      ? directLabels(series.map((_, index) => end(index)), series, width, PAD_TOP, PAD_TOP + PLOT_HEIGHT)
+      ? directLabels(series.map((_, index) => end(index)), series, width, PAD_TOP, PAD_TOP + plotHeight)
       : null;
   const padRight = direct === null ? PAD_RIGHT : Math.max(PAD_RIGHT, direct.padRight(width - padLeft, count));
   const plotWidth = Math.max(1, width - padLeft - padRight);
@@ -235,6 +256,70 @@ function XYChart({
   const gap = columns > 1 ? 3 : 0;
   const groupWidth = Math.min(band * 0.72, MAX_BAR_WIDTH * columns + gap * (columns - 1));
   const barWidth = (groupWidth - gap * (columns - 1)) / columns;
+
+  /** Where a note points: its series' mark at its label, or the highest mark there. */
+  const noteAnchor = (note: ChartNote): { x: number; y: number } | null => {
+    const marks = (note.series === null ? series.map((_, seriesIndex) => seriesIndex) : [note.series]).flatMap((seriesIndex) => {
+      const value = top(seriesIndex, note.index);
+      return value === null ? [] : [{ seriesIndex, value }];
+    });
+    if (marks.length === 0) return null;
+    const highest = marks.reduce((best, mark) => (mark.value > best.value ? mark : best));
+    const x =
+      type === "bar" && segments === null
+        ? center(note.index) - groupWidth / 2 + highest.seriesIndex * (barWidth + gap) + barWidth / 2
+        : center(note.index);
+    return { x, y: y(highest.value) };
+  };
+
+  /**
+   * What is drawn between `from` and `to` (pixels across), as vertical
+   * extents: each bar column there from its top to the baseline, and each
+   * line from its lowest to its highest point over the span (straight between
+   * points; the smooth curve never overshoots them).
+   */
+  const dataSpans = (from: number, to: number): [number, number][] => {
+    if (type === "bar") {
+      return Array.from({ length: count }, (_, index) => index)
+        .filter((index) => center(index) + groupWidth / 2 > from && center(index) - groupWidth / 2 < to)
+        .flatMap((index) => {
+          const tops = series.flatMap((_, seriesIndex) => {
+            const value = top(seriesIndex, index);
+            return value === null ? [] : [y(value)];
+          });
+          return tops.length === 0 ? [] : [[Math.min(...tops, zero), Math.max(...tops, zero)] as [number, number]];
+        });
+    }
+    return series.flatMap((_, seriesIndex) => {
+      const at = (x: number): number | null => {
+        const position = Math.min(count - 1, Math.max(0, (x - padLeft) / band - 0.5));
+        const lower = top(seriesIndex, Math.floor(position));
+        const upper = top(seriesIndex, Math.ceil(position));
+        if (lower === null || upper === null) return null;
+        return y(lower + (upper - lower) * (position - Math.floor(position)));
+      };
+      const xs = [from, to, ...Array.from({ length: count }, (_, index) => center(index)).filter((x) => x > from && x < to)];
+      const ys = xs.flatMap((x) => {
+        const value = at(x);
+        return value === null ? [] : [value];
+      });
+      return ys.length === 0 ? [] : [[Math.min(...ys), Math.max(...ys)] as [number, number]];
+    });
+  };
+  // Notes sit above the data they cross; the chart grows by only as much as the highest of them needs.
+  const noteLayout =
+    notes.length === 0
+      ? null
+      : layoutNotes(notes, noteAnchor, dataSpans, {
+          left: padLeft,
+          // Clear of the names at the lines' ends and the markers before them, when there are any.
+          right:
+            direct === null
+              ? width - padRight
+              : Math.min(...direct.places.flatMap((place) => (place === null ? [] : [center(place.index)]))) - 6,
+          bottom: PAD_TOP + plotHeight,
+        });
+  const headroom = noteLayout?.headroom ?? 0;
 
   const tooltipX = hover === null ? 0 : center(hover);
   const hoverTotal =
@@ -336,11 +421,19 @@ function XYChart({
       <div
         ref={frame}
         className="relative w-full min-w-0"
-        style={{ height }}
+        style={{ height: height + headroom }}
         onPointerLeave={mouseLeave(() => setHover(null))}
       >
         {width === 0 ? null : (
-          <svg width={width} height={height} role="img" aria-label={summary} className="block overflow-visible">
+          <svg
+            width={width}
+            height={height + headroom}
+            // Notes above the plot: the drawing moves down by the room they need.
+            viewBox={headroom > 0 ? `0 ${-headroom} ${width} ${height + headroom}` : undefined}
+            role="img"
+            aria-label={summary}
+            className="block overflow-visible"
+          >
             {type === "area" && segments === null ? (
               <defs>
                 {series.map((entry, seriesIndex) => (
@@ -378,12 +471,14 @@ function XYChart({
                 {bottom <= 0 && ceiling >= 0 && !(xFrame !== null && bottom === 0) ? (
                   <ZeroLine x1={padLeft} x2={width - padRight} y={zero} />
                 ) : null}
-                <YRangeFrame left={padLeft} ticks={frameTicks} labels={tickLabels} y={y} />
-                {xFrame === null ? null : <XRangeFrame bottom={PAD_TOP + PLOT_HEIGHT} xs={xFrame.map(center)} />}
+                {panel?.yAxis === false ? null : <YRangeFrame left={padLeft} ticks={frameTicks} labels={tickLabels} y={y} />}
+                {xFrame === null || panel?.xAxis === false ? null : (
+                  <XRangeFrame bottom={PAD_TOP + plotHeight} xs={xFrame.map(center)} />
+                )}
               </>
             )}
             {labels.map((label, index) =>
-              (xFrame === null ? index % labelEvery === 0 : xFrame.includes(index)) ? (
+              panel?.xAxis !== false && (xFrame === null ? index % labelEvery === 0 : xFrame.includes(index)) ? (
                 <text
                   key={index}
                   x={center(index)}
@@ -405,7 +500,7 @@ function XYChart({
                 x1={tooltipX}
                 x2={tooltipX}
                 y1={PAD_TOP}
-                y2={PAD_TOP + PLOT_HEIGHT}
+                y2={PAD_TOP + plotHeight}
                 stroke="var(--muted-foreground)"
                 strokeOpacity={0.35}
               />
@@ -431,6 +526,7 @@ function XYChart({
               : null}
 
             {direct === null ? null : <DirectLabels places={direct.places} series={series} x={center} />}
+            {noteLayout === null ? null : <ChartNotes placed={noteLayout.placed} />}
 
             {/* Hover targets: one transparent column per label. */}
             {Array.from({ length: count }, (_, index) => (
@@ -439,7 +535,7 @@ function XYChart({
                 x={padLeft + band * index}
                 y={PAD_TOP}
                 width={band}
-                height={PLOT_HEIGHT}
+                height={plotHeight}
                 fill="transparent"
                 onPointerEnter={() => setHover(index)}
               />
@@ -583,50 +679,6 @@ function Donut({ labels, values, unit }: { labels: string[]; values: (number | n
   );
 }
 
-const SPARK_WIDTH = 80;
-const SPARK_HEIGHT = 20;
-/** Room for the stroke and the end dot inside the box. */
-const SPARK_PAD = 2.5;
-
-/** A word-sized trend line: the shape of `values`, the latest one dotted. */
-export function Sparkline({ props }: { props: Props }) {
-  const tufte = useTufteStyle();
-  const values = list(props.values).flatMap((value) => {
-    const number = finiteNumber(value);
-    return number === null ? [] : [number];
-  });
-  if (values.length < 2) return null;
-  // Tufte: a neutral sparkline is a word in ink; only its latest point takes the accent.
-  const neutral = tufte && tone(props.tone) === "neutral";
-  const color = neutral ? "var(--foreground)" : TONE_STROKE[tone(props.tone)];
-  const high = Math.max(...values);
-  const low = Math.min(...values);
-  const x = (index: number) => SPARK_PAD + (index * (SPARK_WIDTH - SPARK_PAD * 2)) / (values.length - 1);
-  const y = (value: number) =>
-    high === low ? SPARK_HEIGHT / 2 : SPARK_PAD + ((high - value) / (high - low)) * (SPARK_HEIGHT - SPARK_PAD * 2);
-  const points = values.map((value, index): Point => [x(index), y(value)]);
-  const [lastX, lastY] = points[points.length - 1]!;
-  return (
-    <svg
-      width={SPARK_WIDTH}
-      height={SPARK_HEIGHT}
-      viewBox={`0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}`}
-      role="img"
-      aria-label={trendLabel(values)}
-      className="inline-block shrink-0 overflow-visible align-middle"
-    >
-      <ChartPath
-        d={smoothPath(points)}
-        pathLength={1}
-        fill="none"
-        stroke={color}
-        strokeWidth={1.5}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        entrance={DRAW}
-      />
-      {tufte ? <SparkExtremes points={points} values={values} color={color} /> : null}
-      <Marker cx={lastX} cy={lastY} r={2.25} fill={neutral ? ACCENT : color} />
-    </svg>
-  );
-}
+// Sparkline lives in sparkline.tsx, where Metric can draw one without importing
+// every chart; it is exported from here too, where it always was.
+export { Sparkline } from "./sparkline";

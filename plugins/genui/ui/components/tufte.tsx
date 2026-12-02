@@ -13,7 +13,8 @@ import { useSettings } from "@get-bb/plugin-sdk/app";
 import { ACCENT, type Tone } from "../values";
 import type { STYLE_SETTINGS } from "../../server";
 import { AXIS_TEXT, CHAR_WIDTH, formatValue, GROW_STAGGER_STEPS, Marker, NO_DATA, PALETTE, TONE_STROKE, type Series } from "./chartKit";
-import { percentages, pieSlices, spreadLabels } from "./chartMath";
+import { percentages, pieSlices, placeNotes, spreadLabels } from "./chartMath";
+import type { ChartNote } from "../../core/tufte";
 import { CHART_DRAW_MS, useEntrance, type Entrance } from "./motion";
 
 const TUFTE_STYLE: keyof typeof STYLE_SETTINGS = "tufteStyle";
@@ -310,15 +311,8 @@ export function SparkExtremes({
 
 // ── Beyond charts ────────────────────────────────────────────────────────
 
-/**
- * A cell that reads as a number: `1,204`, `18.2k`, `−31%`, `$5`, `210 ms`.
- * Tufte style right-aligns such columns in tabular figures, so their digits
- * line up, as it already does for cells that are numbers.
- */
-export function numberLike(cell: unknown): boolean {
-  if (typeof cell === "number") return Number.isFinite(cell);
-  return typeof cell === "string" && /^[+\-−~≈]?[$€£¥]?\d[\d,]*(\.\d+)?\s?(%|[a-zA-Z]{1,3})?$/.test(cell.trim());
-}
+/** Shared with core: the Tufte components read numbers written as text the same way. */
+export { numberLike } from "../../core/tufte";
 
 const BULLET_GROW: Entrance = {
   keyframes: [{ transform: "scaleX(0)" }, { transform: "scaleX(1)" }],
@@ -385,4 +379,95 @@ export function BulletBar({
 export function oneHueShade(position: number, count: number): string {
   const step = count > 1 ? Math.min(22, 70 / (count - 1)) : 0;
   return `color-mix(in oklab, ${ACCENT} ${Math.round(100 - position * step)}%, var(--background))`;
+}
+
+// ── Notes on a chart ─────────────────────────────────────────────────────
+
+/** How far above its point (or above the data it crosses) a note's text sits, and the least room between two notes. */
+const NOTE_LIFT = 18;
+const NOTE_GAP = 14;
+/** Half a note's line of text. */
+const NOTE_HALF = 7;
+
+/** A note where it is drawn: its point, and its text's centre. */
+export interface PlacedNote {
+  readonly note: ChartNote;
+  readonly point: { readonly x: number; readonly y: number };
+  readonly place: { readonly x: number; readonly y: number };
+}
+
+/**
+ * Where a chart's notes go, and how much room they need over the plot.
+ * Each sits a line above its point, moved up past any data its text would
+ * sit on (`dataSpans`: each mark's vertical extent between two x
+ * positions), and placeNotes keeps notes inside left..right and apart. `headroom` is how far
+ * the highest note reaches above the drawing's top: zero when every note
+ * fits inside the plot, otherwise just the rows the stacked notes use.
+ * `anchor` finds each note's point, or null where its series has no value.
+ */
+export function layoutNotes(
+  notes: readonly ChartNote[],
+  anchor: (note: ChartNote) => { x: number; y: number } | null,
+  dataSpans: (from: number, to: number) => readonly (readonly [number, number])[],
+  { left, right, bottom }: { left: number; right: number; bottom: number },
+): { placed: PlacedNote[]; headroom: number } {
+  const anchored = notes.flatMap((note) => {
+    const point = anchor(note);
+    return point === null ? [] : [{ note, point }];
+  });
+  const places = placeNotes(
+    anchored.map(({ note, point }) => ({ x: point.x, y: point.y, width: note.text.length * CHAR_WIDTH + 4 })),
+    // No top: a note goes above the data, and the chart makes the room.
+    { left, right, top: Number.NEGATIVE_INFINITY, bottom: bottom - NOTE_HALF, lift: NOTE_LIFT, gap: NOTE_GAP, dataSpans },
+  );
+  const placed = anchored.flatMap(({ note, point }, index) => {
+    const place = places[index];
+    return place === null || place === undefined ? [] : [{ note, point, place }];
+  });
+  const highest = Math.min(...placed.map(({ place }) => place.y - NOTE_HALF));
+  return { placed, headroom: placed.length === 0 ? 0 : Math.max(0, Math.ceil(1 - highest)) };
+}
+
+/**
+ * Chart's notes, as layoutNotes placed them: each a few words near the point
+ * it explains, joined to it by a hairline, with a dot on the point (Tufte:
+ * annotate the data, not a caption beside it).
+ */
+export function ChartNotes({ placed }: { placed: readonly PlacedNote[] }) {
+  return (
+    <g>
+      {placed.map(({ note, point, place }, index) => {
+        const above = place.y < point.y;
+        return (
+          <g key={index}>
+            <circle cx={point.x} cy={point.y} r={2} fill="var(--foreground)" />
+            {Math.abs(place.y - point.y) > 9 ? (
+              <line
+                x1={point.x}
+                y1={point.y + (above ? -3 : 3)}
+                x2={place.x}
+                y2={place.y + (above ? 6 : -6)}
+                stroke="var(--muted-foreground)"
+                strokeWidth={0.75}
+              />
+            ) : null}
+            {/* A halo in the page's colour keeps a note legible where it crosses a bar or a line. */}
+            <text
+              x={place.x}
+              y={place.y}
+              textAnchor="middle"
+              dominantBaseline="middle"
+              stroke="var(--background)"
+              strokeWidth={3}
+              strokeLinejoin="round"
+              paintOrder="stroke"
+              className="fill-foreground text-[10.5px]"
+            >
+              {note.text}
+            </text>
+          </g>
+        );
+      })}
+    </g>
+  );
 }

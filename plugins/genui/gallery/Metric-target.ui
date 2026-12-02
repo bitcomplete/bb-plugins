@@ -1,0 +1,8 @@
+Card("Service levels this month", [
+  Row([
+    Metric("Uptime", "99.82%", vs: {value: "99.9%", label: "target", better: "higher"}, note: "two incidents, 79 min"),
+    Metric("Error budget left", "12%", vs: {value: 40, label: "last month", better: "higher"}),
+    Metric("On-call pages", "14", vs: {value: 14, label: "last month", better: "lower"}),
+    Metric("Deploys", "212", vs: 180)
+  ])
+])

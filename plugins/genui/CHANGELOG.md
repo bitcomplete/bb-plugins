@@ -12,6 +12,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Gauges and progress bars become thin bullet bars. Tables right-align numbers written as text and set rows closer. Badges, callouts, lists, cards, segmented bars and treemaps drop washes, tiles, icons and hues that only decorated, and keep colour where it means something.
   - Agents get a short Tufte style section: numbers in context, labels on the graphic, small multiples, a lone number in the sentence, ink only for data, a source for every figure.
   - Turn it off (`bb plugin config genui set tufteStyle false`) to draw everything exactly as before and send no style guidance.
+- **Tufte components**, which agents learn only with Tufte style on (sessions with it off get the same instructions as before), and which always draw in the Tufte style:
+  - Chart `notes`: a few words by the point they explain, joined to it by a hairline, never overlapping each other or the names at the lines' ends.
+  - Metric `trend` (a word-sized Sparkline beside the value) and `vs` (the change from a prior value or a target, green or red by which way is `better`).
+  - **Slopegraph**: items at two moments as lines between two columns, each end named with its value, names never overlapping; the accent on the largest change or on the items given a tone.
+  - **SmallMultiples**: one small line, area or bar chart per series, all the same size and on one scale, with axes only on the grid's left column and bottom row; `sort` by total or latest value and `columns`.
 - Agents are told to show shares as a SegmentedBar or a sorted bar instead of a pie, and many series as a Grid of small Charts.
 
 ### Fixed

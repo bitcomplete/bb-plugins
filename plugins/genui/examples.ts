@@ -96,6 +96,10 @@ const SOURCES: Partial<Record<ComponentName, string>> = {
  * ui.scene and ui.shader these match.
  */
 const NOTES: Partial<Record<ComponentName, string>> = {
+  Slopegraph: `Items at two moments or under two conditions, as lines from a left column to a right one on one scale; each end is named with its value, and names that would touch are moved apart. items: [{name, before, after, tone?}] (up to 30; numbers or numbers written as text); labels: the two columns, e.g. ["2024", "2025"]. Lines are ink; the accent goes on the largest change, or, when any item has a tone, on the toned ones only. Use it for rank and change between two points; for a series over time, a Chart or SmallMultiples.`,
+  Metric: `trend: numbers, drawn as a word-sized Sparkline beside the value (its recent course). vs: what the value is compared with, {value, label?, better?: higher|lower} or the bare value: a prior period or a target. It prints the change ("+12% vs last week"; in points when the value is a percentage), green when it went the better way, red when not, plain without better. Values may be numbers or numbers written as text ("18.2k", "420 ms", "99.9%").`,
+  SmallMultiples: `One small chart per series, 2 to 24 panels, every one the same size and on one scale, so levels and shapes compare across the grid. series: {name: numbers | {values, tone}} (a tone marks a panel whose level means something); labels as Chart's. sort: total | last puts the largest first (as given without it). columns: how many across where they fit (3, or 2 for four panels). The y range frame is on the left column and the x labels on the bottom row. More than 24, or series that need scales of their own: a Table with a Sparkline per row.`,
+  Chart: `notes: [{at, text, series?}] on line, area and bar charts: a few words (up to 48 characters) by the point they explain, joined to it by a hairline; at is a label, or a position from 0 when no label matches; series names one of several, else the note points at the highest mark there. Up to 8; neighbouring notes stack instead of overlapping.`,
   Scene: `Real 3D, y up, drawn on the GPU with depth, soft shadows from a key light, and bloom; the camera frames your geometry and the reader drags to orbit (wheel or pinch zooms).
 Scene(objects, height?: px = 320 (120–720), camera?: {yaw = 0.6, pitch = 0.45, zoom = 1}, orbit?: true, spin?: turntable radians per second = 0, animate?: true when objects is a function).
 objects: a list of {shape, ...} records, or a function t => [...] (t in seconds) called every frame for motion; nested lists flatten and null/false drop out, so planets.map(...) and cond ? {...} : null work inside it. Unknown fields are errors.
@@ -165,7 +169,7 @@ export async function examplesReport(components: readonly string[]): Promise<{ o
     const source = SOURCES[component];
     sections.push(
       [
-        `## ${componentSignature(component)}`,
+        `## ${componentSignature(component, true)}`,
         ...(source === undefined ? [] : [`Save the data with: ${source}`]),
         ...(NOTES[component] === undefined ? [] : [NOTES[component]]),
         ...(described.length > 0 ? described : ["No example yet."]),

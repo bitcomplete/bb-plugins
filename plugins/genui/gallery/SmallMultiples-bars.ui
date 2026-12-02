@@ -1,0 +1,8 @@
+Card("Deploys per weekday, by team", [
+  SmallMultiples("bar", ["Mon", "Tue", "Wed", "Thu", "Fri"], {
+    Payments: [4, 6, 5, 7, 2],
+    Search: [9, 11, 8, 12, 3],
+    Mobile: [1, 2, 6, 2, 0],
+    Platform: [3, 3, 4, 3, 1]
+  }, sort: "total", columns: 2)
+])

@@ -12,6 +12,7 @@ import {
   numericValue,
   percentages,
   pieSlices,
+  placeNotes,
   radarPoint,
   rangeTicks,
   scatterPoints,
@@ -215,6 +216,55 @@ describe("spreadLabels", () => {
   it("gives up when the labels cannot all fit, so the chart uses a legend", () => {
     expect(spreadLabels([0, 1, 2], 60, 0, 100)).toBeNull();
     expect(spreadLabels([0, 1, 2], 50, 0, 100)).toEqual([0, 50, 100]);
+  });
+});
+
+describe("placeNotes", () => {
+  const bounds = { left: 40, right: 400, top: 10, bottom: 170, lift: 16, gap: 13 };
+  /** Whether two placed notes' texts (12 px tall) touch. */
+  const touch = (a: { x: number; y: number }, wa: number, b: { x: number; y: number }, wb: number) =>
+    Math.abs(a.x - b.x) < (wa + wb) / 2 + 4 && Math.abs(a.y - b.y) < 13;
+
+  it("puts a note above its point, or below it when the top is too near", () => {
+    expect(placeNotes([{ x: 100, y: 120, width: 60 }], bounds)).toEqual([{ x: 100, y: 104 }]);
+    expect(placeNotes([{ x: 100, y: 15, width: 60 }], bounds)).toEqual([{ x: 100, y: 31 }]);
+  });
+
+  // A note at the last point would run into the names there; it slides left instead.
+  it("keeps notes inside left..right", () => {
+    expect(placeNotes([{ x: 395, y: 100, width: 80 }], bounds)[0]!.x).toBe(360);
+    expect(placeNotes([{ x: 42, y: 100, width: 80 }], bounds)[0]!.x).toBe(80);
+  });
+
+  it("stacks notes that would touch side by side, and leaves apart ones alone", () => {
+    const anchors = [
+      { x: 100, y: 100, width: 70 },
+      { x: 120, y: 102, width: 70 },
+      { x: 300, y: 100, width: 70 },
+    ];
+    const placed = placeNotes(anchors, bounds);
+    expect(placed.every((place) => place !== null)).toBe(true);
+    expect(touch(placed[0]!, 70, placed[1]!, 70)).toBe(false);
+    expect(placed[2]).toEqual({ x: 300, y: 84 });
+  });
+
+  // A note must never sit on the data it explains or on the marks beside it.
+  it("moves a note up past the data its text would sit on, and only that far", () => {
+    // A line passes 100..112 under where the note would go, and a bar 30..170 lies to the right of it.
+    const dataSpans = (from: number, to: number) => [...(from < 130 && to > 70 ? [[100, 112] as const] : []), ...(to > 280 ? [[30, 170] as const] : [])];
+    expect(placeNotes([{ x: 100, y: 120, width: 60 }], { ...bounds, dataSpans })).toEqual([{ x: 100, y: 84 }]);
+    // Clear above its point: stays a line over it.
+    expect(placeNotes([{ x: 100, y: 160, width: 60 }], { ...bounds, dataSpans })).toEqual([{ x: 100, y: 144 }]);
+  });
+
+  it("drops the notes given last when a run can't fit, so none overlap", () => {
+    const anchors = Array.from({ length: 20 }, (_, i) => ({ x: 200 + i, y: 90, width: 90 }));
+    const placed = placeNotes(anchors, bounds);
+    const shown = placed.flatMap((place) => (place === null ? [] : [place]));
+    expect(shown.length).toBe(13);
+    expect(placed[0]).not.toBeNull();
+    expect(placed[19]).toBeNull();
+    shown.forEach((a, i) => shown.slice(i + 1).forEach((b) => expect(touch(a, 90, b, 90)).toBe(false)));
   });
 });
 

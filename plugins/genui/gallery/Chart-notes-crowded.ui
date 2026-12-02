@@ -1,0 +1,4 @@
+Card("Deploys per day", [
+  Chart("bar", ["Mon", "Tue", "Wed", "Thu", "Fri"], [12, 14, 13, 4, 15], notes: [{at: "Tue", text: "release train"}, {at: "Wed", text: "hotfixes for the train"}, {at: "Thu", text: "freeze for the audit"}, {at: 4, text: "freeze lifted"}]),
+  Text("Notes on neighbouring bars stack instead of overlapping; `at` takes a label or a position from 0.", tone: "neutral")
+])

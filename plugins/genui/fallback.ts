@@ -25,6 +25,7 @@ import { projectRequests, toMarkdownWithProject } from "./core/markdown";
 import { projectRequestKey, type ProjectRequest, type ProjectResult } from "./core/project";
 import { readScene, sceneAssets } from "./core/scene";
 import { shaderInputNames, shaderPasses } from "./core/shader-args";
+import { readChartNotes, readComparison, readSlopegraph, readSmallMultiples, readTrend } from "./core/tufte";
 import type { UiNode, Value } from "./core/types";
 
 /** Fetches one file a spec reads: parsed for Load, raw text for Snippet. */
@@ -173,6 +174,60 @@ async function gpuProblems(roots: readonly UiNode[], load: Loader): Promise<stri
   return [...problems];
 }
 
+/** Every node in `roots`, children included. */
+function allNodes(value: Value | readonly UiNode[], out: UiNode[] = []): UiNode[] {
+  if (Array.isArray(value)) {
+    for (const item of value) allNodes(item, out);
+  } else if (typeof value === "object" && value !== null && "kind" in value && value.kind === "node") {
+    const node = value as UiNode;
+    out.push(node);
+    for (const prop of Object.values(node.props)) allNodes(prop, out);
+  }
+  return out;
+}
+
+/** The series names and longest length of a Chart's `series`, as the renderer reads them. */
+function seriesShape(series: Value | undefined): { names: string[]; count: number } {
+  if (Array.isArray(series)) return { names: [""], count: series.length };
+  if (typeof series !== "object" || series === null) return { names: [], count: 0 };
+  const entries = Object.entries(series);
+  const length = (entry: Value) =>
+    Array.isArray(entry) ? entry.length : typeof entry === "object" && entry !== null && "values" in entry && Array.isArray(entry.values) ? entry.values.length : 0;
+  return { names: entries.map(([name]) => name), count: Math.max(0, ...entries.map(([, entry]) => length(entry))) };
+}
+
+/**
+ * What the Tufte components and params can't draw, which the renderer would
+ * show as an error line: a note at no label, a SmallMultiples with one panel,
+ * a Metric vs without a number. As diagnostics read: `line:column error: …`.
+ */
+function tufteProblems(roots: readonly UiNode[]): string[] {
+  const problems: string[] = [];
+  for (const node of allNodes(roots)) {
+    const at = /^\d+:\d+/.exec(node.key)?.[0] ?? "1:1";
+    const errors: string[] = [];
+    if (node.type === "Chart" && node.props.notes !== undefined && node.props.notes !== null) {
+      const labels = Array.isArray(node.props.labels) ? node.props.labels.map(String) : [];
+      const { names, count } = seriesShape(node.props.series);
+      const read = readChartNotes(node.props.notes, String(node.props.type ?? "bar"), labels, names, Math.max(labels.length, count));
+      if (!read.ok) errors.push(read.error);
+    }
+    if (node.type === "Metric") {
+      for (const read of [readTrend(node.props.trend), readComparison(node.props.value, node.props.vs)]) if (!read.ok) errors.push(read.error);
+    }
+    if (node.type === "Slopegraph") {
+      const read = readSlopegraph(node.props.items, node.props.labels);
+      if (!read.ok) errors.push(read.error);
+    }
+    if (node.type === "SmallMultiples") {
+      const read = readSmallMultiples(node.props.series, node.props.sort);
+      if (!read.ok) errors.push(read.error);
+    }
+    for (const error of errors) problems.push(`${at} error: ${error}`);
+  }
+  return problems;
+}
+
 /** Uses the renderer's image loader so preflight observes the same roots, types and byte limit. */
 async function imageProblems(
   roots: readonly UiNode[],
@@ -239,6 +294,7 @@ export async function checkSpec(
     ...(diagnostics.length > 0 ? [formatDiagnostics(diagnostics)] : []),
     ...(await gpuProblems(roots, load)),
     ...(await imageProblems(roots, image)),
+    ...tufteProblems(roots),
     ...probed.failures.map(({ probe, diagnostics }) => `After ${probe.describe}:\n${formatDiagnostics(diagnostics)}`),
   ];
   const tried = probed.tried === 0 ? "" : ` Tried ${probed.tried} interaction${probed.tried === 1 ? "" : "s"}.`;

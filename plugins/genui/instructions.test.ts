@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { ACTIONS, COMPONENTS } from "./core/catalog";
+import { ACTIONS, COMPONENTS, type ComponentSpec } from "./core/catalog";
 import { collectLoads, compile, dataKey, evaluate, formatDiagnostics, initialState, type LoadedData } from "./core";
 import {
   AGENT_INSTRUCTIONS,
@@ -33,8 +33,8 @@ describe("agent instructions", () => {
     expect(AGENT_INSTRUCTIONS_WEB_OFF.length).toBeLessThanOrEqual(4096);
     expect(AGENT_INSTRUCTIONS_TUFTE.length).toBeLessThanOrEqual(4096);
     expect(AGENT_INSTRUCTIONS_TUFTE_WEB_OFF.length).toBeLessThanOrEqual(4096);
-    // Paid on every session: kept to about half a cap.
-    expect(TUFTE_INSTRUCTIONS.length).toBeLessThanOrEqual(2000);
+    // Paid on every session with Tufte style on: kept well under a cap.
+    expect(TUFTE_INSTRUCTIONS.length).toBeLessThanOrEqual(2800);
     expect(CODE_WORK_INSTRUCTIONS.length).toBeLessThanOrEqual(4096);
     expect(UI_REFERENCE.length).toBeLessThanOrEqual(4096);
     expect(UI_REFERENCE_MORE.length).toBeLessThanOrEqual(4096);
@@ -62,15 +62,23 @@ describe("agent instructions", () => {
   });
 
   // The Evidence group's signatures ride on the code-work section, which every session that gets the references also gets.
-  it("list every component and action the parser accepts", () => {
+  // Tufte components are the exception: sessions with Tufte style off must not pay for them.
+  it("list every component and action the parser accepts, except the Tufte components", () => {
     const reference = `${UI_REFERENCE}\n${UI_REFERENCE_MORE}\n${CODE_WORK_INSTRUCTIONS}`;
-    for (const name of [...Object.keys(COMPONENTS), ...Object.keys(ACTIONS)]) {
+    const components = Object.entries(COMPONENTS) as [string, ComponentSpec][];
+    for (const name of [...components.filter(([, spec]) => spec.tufte !== true).map(([name]) => name), ...Object.keys(ACTIONS)]) {
       expect(reference, name).toContain(`${name}(`);
     }
+    // They are taught by the Tufte style section, which only sessions with it on get.
+    for (const [name] of components.filter(([, spec]) => spec.tufte === true)) {
+      expect(`${reference}\n${AGENT_INSTRUCTIONS}`, name).not.toContain(name);
+      expect(TUFTE_INSTRUCTIONS, name).toContain(`${name}(`);
+    }
+    for (const param of ["trend", "vs", "notes"]) expect(TUFTE_INSTRUCTIONS, param).toContain(`${param}`);
   });
 
   it("carry examples that compile and render without errors", () => {
-    const examples = [...`${AGENT_INSTRUCTIONS}\n${CODE_WORK_INSTRUCTIONS}`.matchAll(/```ui\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+    const examples = [...`${AGENT_INSTRUCTIONS}\n${CODE_WORK_INSTRUCTIONS}\n${TUFTE_INSTRUCTIONS}`.matchAll(/```ui\n([\s\S]*?)\n```/g)].map((match) => match[1]);
     expect(examples.length).toBeGreaterThan(3);
     for (const example of examples) {
       const compiled = compile(example);
