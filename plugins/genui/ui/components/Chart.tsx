@@ -5,10 +5,13 @@
 // draw themselves, areas fade in, bars grow from the baseline and donuts sweep
 // round. The arithmetic (stacking, slices, rounding) lives in chartMath.ts,
 // the shared drawing pieces in chartKit.tsx, and the scatter, radar, funnel,
-// heatmap, histogram and box types in chartTypes.tsx.
+// heatmap, histogram and box types in chartTypes.tsx. With the Tufte style
+// setting on, line, area and bar charts trade their gridlines for range
+// frames and their legends for names at the lines' ends, and a pie is drawn
+// as sorted bars (tufte.tsx); each place that differs asks `tufte`.
 import { useId, useState } from "react";
 import { cn } from "@/lib/utils";
-import { finiteNumber, list, optionalText, text, tone, type Props } from "../values";
+import { ACCENT, finiteNumber, list, optionalText, text, tone, type Props } from "../values";
 import {
   barPath,
   CHAR_WIDTH,
@@ -31,9 +34,33 @@ import {
   withUnit,
   type Series,
 } from "./chartKit";
-import { niceStep, percentages, pieSlices, stackSeries, trendLabel, type Segment } from "./chartMath";
+import {
+  frameLabelIndices,
+  niceStep,
+  percentages,
+  pieSlices,
+  rangeTicks,
+  stackSeries,
+  trendLabel,
+  type Segment,
+} from "./chartMath";
 import { BoxChart, FunnelChart, HeatmapChart, HistogramChart, RadarChart, ScatterChart } from "./chartTypes";
 import { CHART_DRAW_MS, FADE, type Entrance } from "./motion";
+import {
+  DirectLabels,
+  directLabels,
+  FRAME_FORMAT,
+  FRAME_LABEL_GAP,
+  FRAME_PAD,
+  inkSingleSeries,
+  type SeriesEnd,
+  ShareBars,
+  SparkExtremes,
+  useTufteStyle,
+  XRangeFrame,
+  YRangeFrame,
+  ZeroLine,
+} from "./tufte";
 
 const PLOT_HEIGHT = 168;
 const PAD_TOP = 8;
@@ -87,10 +114,16 @@ export function Chart({ props }: { props: Props }) {
   const labels = list(props.labels).map(text);
   const series = readSeries(props.series);
   const unit = optionalText(props.unit);
+  const tufte = useTufteStyle();
   switch (type) {
     case "pie":
-      // A donut has one ring: the first series; any others are ignored.
-      return <Donut labels={labels} values={series[0]?.values ?? []} unit={unit} />;
+      // A donut has one ring: the first series; any others are ignored. Tufte
+      // charts draw the same slices as bars sorted by size instead.
+      return tufte ? (
+        <ShareBars labels={labels} values={series[0]?.values ?? []} unit={unit} />
+      ) : (
+        <Donut labels={labels} values={series[0]?.values ?? []} unit={unit} />
+      );
     case "funnel":
       // So does a funnel.
       return <FunnelChart labels={labels} values={series[0]?.values ?? []} unit={unit} />;
@@ -115,7 +148,7 @@ export function Chart({ props }: { props: Props }) {
 function XYChart({
   type,
   labels,
-  series,
+  series: given,
   unit,
   stacked,
 }: {
@@ -128,6 +161,9 @@ function XYChart({
   const [frame, width] = useWidth<HTMLDivElement>();
   const gradientId = useId();
   const [hover, setHover] = useState<number | null>(null);
+  const tufte = useTufteStyle();
+  // Tufte: one series needs no color to tell it apart; its latest point keeps the accent.
+  const series = tufte ? inkSingleSeries(given, type) : given;
 
   const count = Math.max(labels.length, ...series.map((entry) => entry.values.length));
   const segments: (Segment | null)[][] | null = stacked ? stackSeries(series.map((entry) => entry.values)) : null;
@@ -152,17 +188,47 @@ function XYChart({
   const ceiling = Math.ceil((keepZero ? Math.max(dataHigh, 0) : dataHigh) / step) * step || step;
   const bottom = Math.floor((keepZero ? Math.min(dataLow, 0) : dataLow) / step) * step;
   const ticks = Array.from({ length: Math.round((ceiling - bottom) / step) + 1 }, (_, i) => bottom + i * step);
-  const tickLabels = ticks.map((tick) => withUnit(COMPACT_FORMAT.format(tick), unit));
+  // Tufte: a range frame over the ink instead of gridlines over the scale. Lines
+  // span their data; bars and areas stand on zero, so theirs reaches it.
+  const frameTicks = tufte
+    ? rangeTicks(
+        type === "line" ? dataLow : Math.min(dataLow, 0),
+        type === "line" ? dataHigh : Math.max(dataHigh, 0),
+        (FRAME_LABEL_GAP * (ceiling - bottom)) / PLOT_HEIGHT,
+      )
+    : null;
+  const tickLabels = (frameTicks ?? ticks).map((tick) =>
+    withUnit((frameTicks === null ? COMPACT_FORMAT : FRAME_FORMAT).format(tick), unit),
+  );
 
-  const padLeft = Math.max(...tickLabels.map((label) => label.length)) * CHAR_WIDTH + 10;
-  const plotWidth = Math.max(1, width - padLeft - PAD_RIGHT);
+  const padLeft = Math.max(...tickLabels.map((label) => label.length)) * CHAR_WIDTH + (frameTicks === null ? 10 : FRAME_PAD);
   const height = PAD_TOP + PLOT_HEIGHT + PAD_BOTTOM;
   const y = (value: number) => PAD_TOP + ((ceiling - value) / (ceiling - bottom)) * PLOT_HEIGHT;
   const zero = y(Math.min(Math.max(0, bottom), ceiling));
+  /** Where series `seriesIndex` ends: its last value's position, and how high its name sits there. */
+  const end = (seriesIndex: number): SeriesEnd | null => {
+    const index = series[seriesIndex]!.values.reduce<number>((last, value, i) => (value === null ? last : i), -1);
+    const segment = segments?.[seriesIndex]?.[index] ?? null;
+    if (index === -1) return null;
+    // A stacked band is named at its middle; a line at its last point.
+    return { index, y: segment === null ? y(top(seriesIndex, index)!) : (y(segment.from) + y(segment.to)) / 2 };
+  };
+  // Tufte: several lines or areas are named at their ends instead of in a legend, when the names fit.
+  const direct =
+    tufte && type !== "bar"
+      ? directLabels(series.map((_, index) => end(index)), series, width, PAD_TOP, PAD_TOP + PLOT_HEIGHT)
+      : null;
+  const padRight = direct === null ? PAD_RIGHT : Math.max(PAD_RIGHT, direct.padRight(width - padLeft, count));
+  const plotWidth = Math.max(1, width - padLeft - padRight);
   const band = plotWidth / count;
   const center = (index: number) => padLeft + band * (index + 0.5);
   const labelEvery = Math.max(1, Math.ceil(MIN_LABEL_SPACING / band));
   const labelChars = Math.max(3, Math.floor((band * labelEvery) / CHAR_WIDTH) - 1);
+  // Numbers, dates and times along the bottom get a range frame too, named
+  // only where whole labels fit; categories keep every label that fits.
+  const xFrame = tufte
+    ? frameLabelIndices(labels, Math.max(labelEvery, Math.ceil((Math.max(...labels.map((label) => label.length)) * CHAR_WIDTH + 12) / band)))
+    : null;
 
   // Side-by-side bars share a group; stacked bars are one column per label.
   const columns = stacked ? 1 : series.length;
@@ -266,7 +332,7 @@ function XYChart({
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
-      <SeriesLegend series={series} swatch={type === "line" ? "line" : "square"} />
+      {direct === null ? <SeriesLegend series={series} swatch={type === "line" ? "line" : "square"} /> : null}
       <div
         ref={frame}
         className="relative w-full min-w-0"
@@ -285,7 +351,7 @@ function XYChart({
                 ))}
               </defs>
             ) : null}
-            {ticks.map((tick, index) => (
+            {frameTicks === null ? ticks.map((tick, index) => (
               <g key={tick}>
                 <line
                   x1={padLeft}
@@ -306,9 +372,18 @@ function XYChart({
                   {tickLabels[index]}
                 </text>
               </g>
-            ))}
+            )) : null}
+            {frameTicks === null ? null : (
+              <>
+                {bottom <= 0 && ceiling >= 0 && !(xFrame !== null && bottom === 0) ? (
+                  <ZeroLine x1={padLeft} x2={width - padRight} y={zero} />
+                ) : null}
+                <YRangeFrame left={padLeft} ticks={frameTicks} labels={tickLabels} y={y} />
+                {xFrame === null ? null : <XRangeFrame bottom={PAD_TOP + PLOT_HEIGHT} xs={xFrame.map(center)} />}
+              </>
+            )}
             {labels.map((label, index) =>
-              index % labelEvery === 0 ? (
+              (xFrame === null ? index % labelEvery === 0 : xFrame.includes(index)) ? (
                 <text
                   key={index}
                   x={center(index)}
@@ -316,7 +391,7 @@ function XYChart({
                   textAnchor="middle"
                   className="fill-muted-foreground text-[10.5px] tabular-nums"
                 >
-                  {label.length > labelChars ? `${label.slice(0, labelChars - 1)}…` : label}
+                  {label.length > labelChars && xFrame === null ? `${label.slice(0, labelChars - 1)}…` : label}
                 </text>
               ) : null,
             )}
@@ -347,13 +422,15 @@ function XYChart({
                       cx={center(index)}
                       cy={y(value)}
                       r={3.5}
-                      fill={entry.color}
+                      fill={series === given ? entry.color : ACCENT}
                       stroke="var(--background)"
                       strokeWidth={2}
                     />
                   );
                 })
               : null}
+
+            {direct === null ? null : <DirectLabels places={direct.places} series={series} x={center} />}
 
             {/* Hover targets: one transparent column per label. */}
             {Array.from({ length: count }, (_, index) => (
@@ -513,12 +590,15 @@ const SPARK_PAD = 2.5;
 
 /** A word-sized trend line: the shape of `values`, the latest one dotted. */
 export function Sparkline({ props }: { props: Props }) {
+  const tufte = useTufteStyle();
   const values = list(props.values).flatMap((value) => {
     const number = finiteNumber(value);
     return number === null ? [] : [number];
   });
   if (values.length < 2) return null;
-  const color = TONE_STROKE[tone(props.tone)];
+  // Tufte: a neutral sparkline is a word in ink; only its latest point takes the accent.
+  const neutral = tufte && tone(props.tone) === "neutral";
+  const color = neutral ? "var(--foreground)" : TONE_STROKE[tone(props.tone)];
   const high = Math.max(...values);
   const low = Math.min(...values);
   const x = (index: number) => SPARK_PAD + (index * (SPARK_WIDTH - SPARK_PAD * 2)) / (values.length - 1);
@@ -545,7 +625,8 @@ export function Sparkline({ props }: { props: Props }) {
         strokeLinejoin="round"
         entrance={DRAW}
       />
-      <Marker cx={lastX} cy={lastY} r={2.25} fill={color} />
+      {tufte ? <SparkExtremes points={points} values={values} color={color} /> : null}
+      <Marker cx={lastX} cy={lastY} r={2.25} fill={neutral ? ACCENT : color} />
     </svg>
   );
 }

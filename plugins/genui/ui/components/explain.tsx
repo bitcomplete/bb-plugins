@@ -38,6 +38,7 @@ import {
   type WalkthroughStep,
 } from "./explain-logic";
 import { ActionHint, CAPTION, FOCUS_RING, InMessageLine } from "./inputs";
+import { useTufteStyle } from "./tufte";
 import { FADE, RISE, SMOOTH_HEIGHT_CLASS, useEntrance, useSmoothHeight } from "./motion";
 
 /** Outline buttons sit on the page color, as inputs.tsx's quiet buttons do. */
@@ -290,7 +291,8 @@ function ListItem({ row, leading, choice }: { row: ListRow; leading: Leading; ch
   const { run } = useUiRuntime();
   const rise = useEntrance<HTMLLIElement>(RISE);
   const [running, setRunning] = useState(false);
-  const icon = rowIcon(row);
+  const tufte = useTufteStyle();
+  const icon = leading === "icon" ? rowIcon(row) : null;
   const toneName = row.tone ?? "neutral";
   const sends = sentTexts(row.actions);
   const others = row.actions.filter((action) => action.type !== "send");
@@ -307,7 +309,8 @@ function ListItem({ row, leading, choice }: { row: ListRow; leading: Leading; ch
       {leading === null ? null : (
         <span aria-hidden className={cn("flex shrink-0 items-center justify-center", leading === "icon" ? "size-8" : "w-2")}>
           {icon !== null ? (
-            <span className="flex size-8 items-center justify-center rounded-lg bg-surface-recessed">
+            // Tufte: the icon alone, without a tile behind it.
+            <span className={tufte ? "flex size-8 items-center justify-center" : "flex size-8 items-center justify-center rounded-lg bg-surface-recessed"}>
               <HostIcon name={icon} aria-hidden className={cn("size-4", TONE_TEXT[toneName] || "text-muted-foreground")} />
             </span>
           ) : row.tone !== null ? (
@@ -384,12 +387,16 @@ export function List({ props }: { props: Props }) {
   const { superseded } = useUiRuntime();
   const { staged, sent, stage } = useAnswers();
   const question = useContext(NodeKeyContext);
+  const tufte = useTufteStyle();
   const rows = parseListRows(props.items);
   if (rows.length === 0) {
     return list(props.items).length === 0 ? null : <ErrorLine message="List items need a title" />;
   }
+  // Tufte: one icon on every row tells no row apart; it is left out.
+  const icons = new Set(rows.map(rowIcon));
+  const decorative = tufte && rows.length > 1 && icons.size === 1;
   // One leading column for every row, so titles align.
-  const leading: Leading = rows.some((row) => rowIcon(row) !== null)
+  const leading: Leading = !decorative && rows.some((row) => rowIcon(row) !== null)
     ? "icon"
     : rows.some((row) => row.tone !== null)
       ? "dot"

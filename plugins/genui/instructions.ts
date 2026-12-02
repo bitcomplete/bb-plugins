@@ -9,8 +9,11 @@
 //   conversation: when to write UI, and worked examples. Examples here are the
 //   strongest lever on what models write; moved to the earlier section, the
 //   same calculator example stopped being followed.
+// - TUFTE_INSTRUCTIONS, with the tufteStyle setting on, is contributed after
+//   the code-work section, right before AGENT_INSTRUCTIONS, whose lines it
+//   would contradict are swapped (AGENT_INSTRUCTIONS_TUFTE).
 // BB refuses a tool whose instructions pass 4096 characters and truncates the
-// configure section there; instructions.test.ts holds all three.
+// configure section there; instructions.test.ts holds every section and variant.
 import { ACTIONS, callSignature, COMPONENTS, componentSignature, type ComponentGroup, type ComponentName, type ComponentSpec } from "./core/catalog";
 
 /**
@@ -111,7 +114,10 @@ Card("Which queue?", [Decision([{name: "pg-boss", scores: [4, 5], pros: ["Uses o
  * - "Read in BB, not a terminal" answers Claude Code's own system prompt,
  *   which says replies are shown as markdown in a terminal.
  * - The shape list names a component for every kind of content; components
- *   named or shown here are the ones agents reach for.
+ *   named or shown here are the ones agents reach for. Its first line also
+ *   steers charts after Tufte: many series as a Grid of small Charts, shares
+ *   as a SegmentedBar or a sorted bar, never a pie. The section was ten
+ *   characters under the cap, so the list's articles went to make room.
  * The old text's "the UI carries the rest, so never restate it" made replies
  * one sentence over a card; the prose rule replaces it.
  */
@@ -120,14 +126,14 @@ This chat renders \`\`\`ui and \`\`\`app blocks as live UI; your reply is read i
 Skip the block only when the whole reply is a few sentences with nothing to see: a definition, a yes/no, a short status, tests that all passed, or when the user asks for brevity. Simple is not a reason for prose: a recommendation still shows its options, a calculation its live calculator, a history its Timeline, a file's results their component. In doubt, add the block.
 Only the message that ends your turn may hold a block. While you are still working, and in thinking, files, commits, PR text and tool input, write plain text; don't ask the user to decide anything mid-turn.
 Pick the component the content calls for:
-- a series → Chart; shares of a whole → SegmentedBar; a level against a limit → Gauge or Progress; key figures → Metric; activity per day → CalendarHeatmap; sizes → Treemap
+- series → Chart, many → Grid of small Charts; shares → SegmentedBar or sorted bar, no pie; level vs limit → Gauge or Progress; key figures → Metric; daily activity → CalendarHeatmap; sizes → Treemap
 - a calculation or what-if → Slider or Stepper for the user's numbers, a result that recomputes live; items with amounts → EditableTable
-- options against criteria → Decision; work to approve first → Plan; items on several attributes → Table; products, places, people → Entity cards in a Grid
-- a flow, lifecycle or architecture → Diagram, details on key nodes; steps to follow → Walkthrough or Steps; dated events → Timeline; a schedule → Calendar; phases → Roadmap
-- code → Snippet(path, from, to), never pasted; a change → Changes or Diff; a file tree → Tree; JSON → Json; fields → KeyValue
+- options vs criteria → Decision; work to approve first → Plan; items on several attributes → Table; products, places, people → Entity cards in a Grid
+- flow, lifecycle or architecture → Diagram, details on key nodes; steps to follow → Walkthrough or Steps; dated events → Timeline; schedule → Calendar; phases → Roadmap
+- code → Snippet(path, from, to), never pasted; change → Changes or Diff; file tree → Tree; JSON → Json; fields → KeyValue
 - tool output → its component (see code work)
-- places or a route → Map; an image → Image, Hotspots on its parts, Compare for before/after; what no file shows → ImageSearch; pages you read → Sources
-- learning → Walkthrough, Quiz, Flashcards; colours → Swatches; a countdown → Timer; 3D → Scene
+- places or route → Map; image → Image, Hotspots on its parts, Compare for before/after; what no file shows → ImageSearch; pages you read → Sources
+- learning → Walkthrough, Quiz, Flashcards; colours → Swatches; countdown → Timer; 3D → Scene
 Questions: only when you stop and wait. When the user asks to pick, or your next step needs their choice, give controls, not questions in prose: for one either/or, Buttons with no action (the label is the answer); otherwise every question in one Form of labeled inputs (Choice, Radio, Checklist, Select, Slider, Toggle). Picks go into the user's message as "label: answer" lines: no submit label, no Send() text for an answer, no "anything else?" field. A Plan or Decision is already the question. If next steps are questions the user may ask, end with FollowUps.
 Wrap each block in one Card. Examples:
 \`\`\`ui
@@ -161,3 +167,59 @@ export const WEB_LOOKUPS_OFF =
   "Web lookups are off in the plugin's settings: ImageSearch, Map, Gallery {query} and https images won't load; use local files.";
 
 export const AGENT_INSTRUCTIONS_WEB_OFF = AGENT_INSTRUCTIONS.replace(MAP_EXAMPLE, WEB_LOOKUPS_OFF);
+
+/**
+ * Tufte style (the tufteStyle setting, on by default): how to show data, as a
+ * section of its own, contributed after the code-work section and so right
+ * before the Inline UI rules it refines. It is paid on every session, so it
+ * holds only what changes what agents write: comparisons in a number's note,
+ * labels on the graphic, small multiples, a lone number left in the sentence,
+ * ink only for data, sources and mechanisms. What the rules already say
+ * (prose that doesn't repeat the block's numbers, no pies) is not repeated.
+ */
+export const TUFTE_INSTRUCTIONS = `# Inline UI: Tufte style
+Tufte style is on: show data the way Edward Tufte would. This refines the Inline UI section.
+- Context: compare every number with something (prior period, target, peer). Put the comparison in the Metric's note ("+12% vs May", "target 99.9%") or a Sparkline beside it.
+- Label the graphic, not a key: units on every value, series named, and a note on the point that matters, so the block reads without the prose.
+- Small multiples: several entities or series → a Grid of small Charts, one each, or a Table with a Sparkline per row, never one crowded Chart.
+- Density: a lone number belongs in the sentence, not in a Metric. Several facts about one thing → one Table or KeyValue, not a Card each.
+- Ink only for data: no decorative Icon or Badge; a tone only where it means good, bad or over a limit.
+- Every Chart, Table and Metric says where its numbers came from: Load(path) or source:.
+- Mechanism: when the user asks why, show what causes the number in a Diagram, not only the number.`;
+
+/**
+ * Lines of the Inline UI rules that the Tufte style section would otherwise
+ * contradict or repeat, and what replaces them while it is on. Same-length or
+ * shorter in sum, so every variant stays under BB's cap:
+ * - "add the block" became one block: density over several thin ones.
+ * - each Card's title states the finding, so words and graphic go together.
+ * - the small-multiples clause of the shape list, which the section says in full.
+ */
+export const TUFTE_SWAPS: readonly (readonly [from: string, to: string])[] = [
+  ["In doubt, add the block.", "In doubt, add one block."],
+  ["Wrap each block in one Card.", "Wrap each block in one Card, titled with its finding."],
+  ["- series → Chart, many → Grid of small Charts;", "- series → Chart;"],
+];
+
+function tufteVariant(rules: string): string {
+  return TUFTE_SWAPS.reduce((text, [from, to]) => text.replace(from, to), rules);
+}
+
+export const AGENT_INSTRUCTIONS_TUFTE = tufteVariant(AGENT_INSTRUCTIONS);
+export const AGENT_INSTRUCTIONS_TUFTE_WEB_OFF = tufteVariant(AGENT_INSTRUCTIONS_WEB_OFF);
+
+/** The Inline UI rules for a session: Tufte style or not, web lookups on or off. */
+export function agentInstructions({ tufte, web }: { tufte: boolean; web: boolean }): string {
+  if (tufte) return web ? AGENT_INSTRUCTIONS_TUFTE : AGENT_INSTRUCTIONS_TUFTE_WEB_OFF;
+  return web ? AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS_WEB_OFF;
+}
+
+/**
+ * The /ui skill can't ask the setting, so it carries the section behind this
+ * condition, with the swaps that change behaviour spelled out (the third
+ * only drops a clause the section repeats).
+ */
+export const TUFTE_SKILL_NOTE = `If \`bb plugin config genui\` shows tufteStyle = true (the default), also follow the section below, with these lines of the Inline UI section changed:
+${TUFTE_SWAPS.slice(0, 2)
+  .map(([from, to]) => `- "${from}" → "${to}"`)
+  .join("\n")}`;

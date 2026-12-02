@@ -19,6 +19,7 @@ import {
 } from "./content-model";
 import { ErrorLine } from "./display";
 import { FADE, RISE, SMOOTH_HEIGHT_CLASS, useEntrance, useSmoothHeight } from "./motion";
+import { useTufteStyle } from "./tufte";
 
 /** A faint wash of the tone behind the note, and the icon that names it. */
 const CALLOUT: Record<Tone, { surface: string; icon: string }> = {
@@ -32,12 +33,37 @@ const CALLOUT: Record<Tone, { surface: string; icon: string }> = {
   bad: { surface: "bg-destructive/8", icon: "CircleX" },
 };
 
+/** Tufte style: the tone, where it means something, as a rule beside the note. */
+const CALLOUT_RULE: Record<Tone, string> = {
+  neutral: "border-border",
+  info: "border-[var(--color-timeline-accent,var(--primary))]",
+  good: "border-success",
+  warn: "border-warning",
+  bad: "border-destructive",
+};
+
 export function Callout({ props }: { props: Props }) {
   const ref = useEntrance<HTMLDivElement>(FADE);
+  const tufte = useTufteStyle();
   const toneName = tone(props.tone);
   const title = optionalText(props.title);
   const body = text(props.text);
   if (body === "" && !title) return null;
+  // Tufte: no wash and no icon, which only repeated the tone; a rule in the tone's color carries it.
+  if (tufte) {
+    return (
+      <div
+        ref={ref}
+        role="note"
+        className={cn("flex min-w-0 flex-col gap-0.5 border-l-2 pl-3 text-sm leading-5 text-foreground", CALLOUT_RULE[toneName])}
+      >
+        {title ? <p className="m-0 font-medium text-foreground">{title}</p> : null}
+        {body === "" ? null : (
+          <Markdown content={body} className="min-w-0 text-sm [&>:first-child]:mt-0 [&>:last-child]:mb-0" />
+        )}
+      </div>
+    );
+  }
   return (
     <div
       ref={ref}

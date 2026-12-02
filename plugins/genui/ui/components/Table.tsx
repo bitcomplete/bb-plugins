@@ -6,6 +6,7 @@ import { RenderNode } from "../render";
 import { InTableContext } from "../runtime";
 import { isNode, list, type Props } from "../values";
 import { RISE, useEntrance } from "./motion";
+import { numberLike, useTufteStyle } from "./tufte";
 
 /** Models write `**bold**`, `code` and links in cells as they would in a markdown table. */
 const INLINE_MARKDOWN = /\*\*|__|`|\[[^\]]*\]\(/;
@@ -36,13 +37,15 @@ function BodyRow({ children }: { children: ReactNode }) {
 }
 
 export function Table({ props }: { props: Props }) {
+  const tufte = useTufteStyle();
   const columns = list(props.columns);
   const rows = list(props.rows).map((row) => (Array.isArray(row) ? row : [row]));
   const width = Math.max(columns.length, ...rows.map((row) => row.length));
-  // A column whose filled cells are all numbers is right-aligned.
+  // A column whose filled cells are all numbers is right-aligned; in the
+  // Tufte style, so is one of numbers written as text ("18.2k", "210 ms").
   const numeric = Array.from({ length: width }, (_, column) => {
     const filled = rows.map((row) => row[column] ?? null).filter((cell) => cell !== null);
-    return filled.length > 0 && filled.every((cell) => typeof cell === "number");
+    return filled.length > 0 && filled.every((cell) => (tufte ? numberLike(cell) : typeof cell === "number"));
   });
   return (
     // No box of its own: the table sits on its Card's surface and is ruled
@@ -75,7 +78,8 @@ export function Table({ props }: { props: Props }) {
                   <td
                     key={column}
                     className={cn(
-                      "border-b border-border/60 py-2.5 pr-4 align-top text-foreground last:pr-0",
+                      // Tufte: denser rows, so more of the table is data than air.
+                      `border-b border-border/60 ${tufte ? "py-1.5" : "py-2.5"} pr-4 align-top text-foreground last:pr-0`,
                       column === 0 && width > 1 && "min-w-[7rem] font-medium",
                       numeric[column] && "whitespace-nowrap text-right tabular-nums",
                     )}

@@ -138,6 +138,116 @@ export function countTicks(max: number): number[] {
   return Array.from({ length: top / step + 1 }, (_, i) => i * step);
 }
 
+/**
+ * The ticks of a range frame (Tufte): an axis drawn only from the data's
+ * `low` to its `high`, so its length is itself a reading. Both ends are
+ * ticks, at the data's own values, with at most `inner` round values between
+ * them, none nearer than `minGap` (data units) to another tick. A range
+ * shorter than `minGap` keeps only its high end, so two labels never sit on
+ * top of each other; a flat one is one tick.
+ */
+export function rangeTicks(low: number, high: number, minGap = 0, inner = 2): number[] {
+  if (!(high > low)) return [low];
+  if (high - low < minGap) return [high];
+  let step = niceStep((high - low) / (inner + 1));
+  for (;;) {
+    const between: number[] = [];
+    for (let k = Math.ceil(low / step); k * step < high; k++) {
+      const tick = Number((k * step).toPrecision(12));
+      if (tick > low && tick < high && tick - low >= minGap && high - tick >= minGap) between.push(tick);
+    }
+    if (between.length <= inner) return [low, ...between, high];
+    // Too many round values at this step: the next readable step up.
+    step = niceStep(step * 1.01);
+  }
+}
+
+/**
+ * Where labels that want to sit at `targets` (positions along one axis) go so
+ * that each is at least `gap` from the next and all stay within `min`..`max`:
+ * names at the ends of lines that end close together. Labels keep their
+ * order and move as little as they can: each run of labels pushed together
+ * sits where its members' wishes average out. Null when they cannot all fit.
+ */
+export function spreadLabels(targets: readonly number[], gap: number, min: number, max: number): number[] | null {
+  if ((targets.length - 1) * gap > max - min) return null;
+  const order = targets.map((_, index) => index).sort((a, b) => targets[a]! - targets[b]! || a - b);
+  /** `size` labels from `order[first]`, `gap` apart from `start`; `sum` adds up where each would put `start`. */
+  interface Run {
+    first: number;
+    size: number;
+    sum: number;
+    start: number;
+  }
+  const place = (run: Run) => {
+    run.start = Math.min(Math.max(run.sum / run.size, min), max - (run.size - 1) * gap);
+  };
+  const runs: Run[] = [];
+  order.forEach((index, position) => {
+    const run: Run = { first: position, size: 1, sum: targets[index]!, start: 0 };
+    place(run);
+    runs.push(run);
+    // A run that reaches into the one before joins it, and the joined run settles again.
+    for (let last = runs.length - 1; last > 0; last--) {
+      const before = runs[last - 1]!;
+      const after = runs[last]!;
+      if (before.start + before.size * gap <= after.start) break;
+      before.sum += after.sum - after.size * before.size * gap;
+      before.size += after.size;
+      runs.pop();
+      place(before);
+    }
+  });
+  const positions: number[] = Array.from({ length: targets.length }, () => 0);
+  for (const run of runs) {
+    for (let k = 0; k < run.size; k++) positions[order[run.first + k]!] = run.start + k * gap;
+  }
+  return positions;
+}
+
+/** `9:30` or `09:30:15` as minutes since midnight; else null. */
+function clockMinutes(label: string): number | null {
+  const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(label.trim());
+  return match === null ? null : Number(match[1]) * 60 + Number(match[2]) + Number(match[3] ?? 0) / 60;
+}
+
+/** `2024`, `2024-05`, `2024-05-17` or an ISO date-time as a timestamp; else null. */
+function dateValue(label: string): number | null {
+  if (!/^\d{4}-\d{2}(-\d{2}([T ]\d{2}:\d{2}.*)?)?$/.test(label.trim())) return null;
+  const time = Date.parse(label.trim());
+  return Number.isFinite(time) ? time : null;
+}
+
+/**
+ * Which x labels a range frame names, or null when the labels are categories
+ * (they keep every label that fits). Labels are ordered values when every one
+ * is a number, a date or a clock time and they rise from first to last; then
+ * the first and the last are named, and at most `inner` between them: the
+ * labels that are round numbers, or for dates and times evenly spaced ones,
+ * fewer when that many would come nearer than `minSpacing` positions to a
+ * neighbour. Ends nearer than that keep only the first.
+ */
+export function frameLabelIndices(labels: readonly string[], minSpacing = 1, inner = 2): number[] | null {
+  if (labels.length < 2) return null;
+  const parse = [numericValue, dateValue, clockMinutes].find((read) => labels.every((label) => read(label) !== null));
+  if (parse === undefined) return null;
+  const values = labels.map((label) => parse(label)!);
+  if (values.some((value, index) => index > 0 && value <= values[index - 1]!)) return null;
+  const last = labels.length - 1;
+  if (last < minSpacing) return [0];
+  const between = (count: number): number[] => {
+    if (parse !== numericValue) return Array.from({ length: count }, (_, k) => Math.round((last * (k + 1)) / (count + 1)));
+    // Round values only, and not hard against an end: 2019 … 2024 names 2022, not 2020.
+    const round = rangeTicks(values[0]!, values[last]!, (values[last]! - values[0]!) / (count + 2), count).slice(1, -1);
+    return round.map((tick) => values.indexOf(tick)).filter((index) => index > 0);
+  };
+  for (let count = inner; count > 0; count--) {
+    const named = [0, ...between(count), last];
+    if (named.every((index, k) => k === 0 || index - named[k - 1]! >= minSpacing)) return named;
+  }
+  return [0, last];
+}
+
 /** A number, or a string that is exactly one (`"2.5"`, `" 10 "`); else null. Scatter x values. */
 export function numericValue(value: unknown): number | null {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;

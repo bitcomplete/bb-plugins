@@ -8,17 +8,20 @@ import { CardDepthContext } from "../runtime";
 import { finiteNumber, list, nodes, optionalText, text, type Props } from "../values";
 import { RISE, SMOOTH_HEIGHT_CLASS, useEntrance, useSmoothHeight, type Entrance } from "./motion";
 import { SourceLine } from "./source";
+import { useTufteStyle } from "./tufte";
 
 /** The frame enters at once; only its rows and items are staggered. */
 const FRAME: Entrance = { ...RISE, stagger: false };
 
 function CardTitle({ title, nested }: { title: string | null; nested: boolean }) {
+  const tufte = useTufteStyle();
   if (title === null || title === "") return null;
   return (
     <h3
       className={cn(
         "m-0 text-balance text-foreground",
-        nested ? "text-sm font-medium leading-5" : "text-[15px] font-semibold leading-6 tracking-[-0.01em]",
+        // Tufte: a title in plain type; the data under it is the strongest ink.
+        nested || tufte ? "text-sm font-medium leading-5" : "text-[15px] font-semibold leading-6 tracking-[-0.01em]",
       )}
     >
       {title}
@@ -32,6 +35,7 @@ function CardTitle({ title, nested }: { title: string | null; nested: boolean })
  */
 export function Card({ props }: { props: Props }) {
   const depth = useContext(CardDepthContext);
+  const tufte = useTufteStyle();
   const rise = useEntrance<HTMLElement>(FRAME);
   const { outer, inner } = useSmoothHeight<HTMLElement, HTMLDivElement>();
   const title = optionalText(props.title);
@@ -39,7 +43,14 @@ export function Card({ props }: { props: Props }) {
   if (depth > 0) {
     return (
       <CardDepthContext value={depth + 1}>
-        <section className="flex min-w-0 flex-1 flex-col gap-2.5 rounded-lg bg-surface-recessed px-3.5 py-3 text-sm text-foreground [&>[data-button-group]:last-child]:mt-auto">
+        <section
+          className={
+            // Tufte: a hairline over the tile instead of a filled box; spacing does the rest.
+            tufte
+              ? "flex min-w-0 flex-1 flex-col gap-2.5 border-t border-border pt-3 text-sm text-foreground [&>[data-button-group]:last-child]:mt-auto"
+              : "flex min-w-0 flex-1 flex-col gap-2.5 rounded-lg bg-surface-recessed px-3.5 py-3 text-sm text-foreground [&>[data-button-group]:last-child]:mt-auto"
+          }
+        >
           <CardTitle title={title} nested />
           {children}
         </section>

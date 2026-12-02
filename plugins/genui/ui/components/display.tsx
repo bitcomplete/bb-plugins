@@ -18,6 +18,7 @@ import {
   type Props,
 } from "../values";
 import { CHART_DRAW_MS, EASE_OUT_EXPO, FADE, RISE, useEntrance, type Entrance } from "./motion";
+import { BulletBar, useTufteStyle, valueInk } from "./tufte";
 
 export function Text({ props }: { props: Props }) {
   const ref = useEntrance<HTMLDivElement>(FADE);
@@ -57,8 +58,21 @@ export function Metric({ props }: { props: Props }) {
  */
 export function Badge({ props }: { props: Props }) {
   const inTable = useContext(InTableContext);
+  const tufte = useTufteStyle();
   const toneName = tone(props.tone);
   const label = text(props.text);
+  // Tufte: no pill. A dot only where the tone means something, then the word.
+  if (tufte) {
+    return (
+      // The word at the size of the text around it, as in a table cell.
+      <span className="flex w-fit min-w-0 max-w-full items-start gap-2 self-start leading-5 text-foreground">
+        {toneName === "neutral" ? null : (
+          <span aria-hidden className={cn("mt-[7px] size-1.5 shrink-0 rounded-full", TONE_DOT[toneName])} />
+        )}
+        <span className={cn("min-w-0", label.length <= 16 && "whitespace-nowrap")}>{label}</span>
+      </span>
+    );
+  }
   if (inTable) {
     return (
       <span className="flex min-w-0 items-start gap-2 leading-5 text-foreground">
@@ -123,6 +137,7 @@ const FILL: Entrance = {
 
 export function Progress({ props }: { props: Props }) {
   const fill = useEntrance<HTMLDivElement>(FILL);
+  const tufte = useTufteStyle();
   const value = finiteNumber(props.value) ?? 0;
   const explicitMax = finiteNumber(props.max);
   const max = explicitMax ?? 100;
@@ -131,6 +146,18 @@ export function Progress({ props }: { props: Props }) {
   const toneName = tone(props.tone);
   const readout =
     explicitMax === null ? `${Math.round(ratio * 100)}%` : `${formatNumber(value)}/${formatNumber(explicitMax)}`;
+  if (tufte) {
+    return (
+      <BulletBar
+        ratio={ratio}
+        color={valueInk(toneName)}
+        label={label}
+        readout={readout}
+        ends={null}
+        meter={{ role: "progressbar", "aria-label": label ?? undefined, "aria-valuemin": 0, "aria-valuemax": max, "aria-valuenow": value }}
+      />
+    );
+  }
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       <div className="flex items-baseline justify-between gap-3 text-xs leading-4">

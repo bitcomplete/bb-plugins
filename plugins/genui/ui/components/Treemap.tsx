@@ -13,6 +13,7 @@ import { ErrorLine } from "./display";
 import { FOCUS_RING } from "./inputs";
 import { RISE, useEntrance } from "./motion";
 import { Frame, Heading, Quiet, Segmented, TEXT_BUTTON } from "./perfKit";
+import { useTufteStyle } from "./tufte";
 
 /** List rows shown before "Show N more". */
 const LIST_PAGE = 50;
@@ -207,6 +208,8 @@ function TileView({
   picked: boolean;
 }) {
   const { node, level, group, folded } = tile;
+  // Tufte: every group in one hue; the name strips and gaps already tell groups apart.
+  const hue = useTufteStyle() ? 0 : group;
   const holder = level === 1 && node.children.length > 0 && folded === 0 && tile.w >= 64 && tile.h >= 48;
   const zoomable = node.children.length > 0 && folded === 0;
   const showName = tile.w >= 40 && tile.h >= 16;
@@ -230,7 +233,7 @@ function TileView({
         top: tile.y + 1,
         width: Math.max(0, tile.w - 2),
         height: Math.max(0, tile.h - 2),
-        background: holder ? tint(group, 14) : folded > 0 ? tint(group, level === 1 ? 10 : 18) : tint(group, level === 1 ? 34 : 30),
+        background: holder ? tint(hue, 14) : folded > 0 ? tint(hue, level === 1 ? 10 : 18) : tint(hue, level === 1 ? 34 : 30),
       }}
     >
       {showName ? (
@@ -248,6 +251,7 @@ function TileView({
 
 function ListView({ node, unit, onZoom }: { node: TreeNode; unit: string | null; onZoom: (path: string) => void }) {
   const [shown, setShown] = useState(LIST_PAGE);
+  const tufte = useTufteStyle();
   const largest = node.children[0]?.value ?? 0;
   const rest = node.children.length - shown;
   return (
@@ -265,7 +269,7 @@ function ListView({ node, unit, onZoom }: { node: TreeNode; unit: string | null;
           return (
             <li key={child.path} className="flex min-w-0 flex-col gap-0.5 border-b border-border/50 py-1.5 last:border-b-0">
               <div className="flex min-w-0 items-center gap-2">
-                <span aria-hidden className="size-2 shrink-0 rounded-[2px]" style={{ background: tint(index, 70) }} />
+                <span aria-hidden className="size-2 shrink-0 rounded-[2px]" style={{ background: tint(tufte ? 0 : index, 70) }} />
                 {child.children.length > 0 ? (
                   <button
                     type="button"
@@ -285,7 +289,7 @@ function ListView({ node, unit, onZoom }: { node: TreeNode; unit: string | null;
                 <span className="w-11 shrink-0 text-right text-xs tabular-nums text-muted-foreground">{share}</span>
               </div>
               <div aria-hidden className="ml-4 h-1 overflow-hidden rounded-full bg-muted">
-                <div className="h-full rounded-full" style={{ width: `${largest > 0 ? (child.value / largest) * 100 : 0}%`, background: tint(index, 70) }} />
+                <div className="h-full rounded-full" style={{ width: `${largest > 0 ? (child.value / largest) * 100 : 0}%`, background: tint(tufte ? 0 : index, 70) }} />
               </div>
             </li>
           );
