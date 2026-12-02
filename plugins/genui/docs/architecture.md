@@ -536,6 +536,16 @@ in `fallback.ts`).
   "420 ms"): a percentage, or points when the value is itself a percentage,
   in green or red only when `better` says which way is good. A Metric
   without them draws exactly as before, in either style.
+- Slopegraph(items, labels, unit?): items [{name, before, after, tone?}],
+  up to 30, as lines between two columns on one scale, left-aligned and
+  never more than 240 px apart (`MAX_SLOPE_WIDTH`), so a wide card doesn't
+  flatten the slopes. Each end is named
+  with its value; `spreadLabels` moves names that would touch apart, each
+  column on its own, with a hairline back to the point when one moved.
+  Narrower than the names need, the right end keeps its values and the
+  names stay on the left. Lines are muted ink; the accent goes on the
+  largest change (`readSlopegraph`), or, when any item has a tone, on the
+  toned items only. Markdown is a table of both values and the change.
 
 What the user changes inside a component without a `$state` (weights,
 unchecked steps, filters) is kept per block with `ui/usePersistedState.ts`,

@@ -203,6 +203,17 @@ export const COMPONENTS = {
     ],
     summary: "one small Chart per series, every one on the same scale: series = {name: numbers | {values, tone}}",
   },
+  Slopegraph: {
+    group: "Data",
+    tufte: true,
+    params: [
+      { name: "items", kind: "list" },
+      { name: "labels", kind: "list" },
+      { name: "unit", kind: "string", optional: true },
+      source,
+    ],
+    summary: "[{name, before, after, tone?}]; labels: the two columns",
+  },
   Sparkline: {
     group: "Data",
     params: [{ name: "values", kind: "list" }, tone],

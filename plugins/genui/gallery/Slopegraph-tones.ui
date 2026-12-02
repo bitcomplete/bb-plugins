@@ -1,0 +1,11 @@
+Card("Share of incidents by cause, 2024 to 2025", [
+  Slopegraph([
+    {name: "Config change", before: 31, after: 38, tone: "bad"},
+    {name: "Bad deploy", before: 27, after: 14, tone: "good"},
+    {name: "Dependency outage", before: 15, after: 16},
+    {name: "Capacity", before: 14, after: 15},
+    {name: "Expired certificate", before: 8, after: 9},
+    {name: "Other", before: 5, after: 8}
+  ], ["2024", "2025"], unit: "%"),
+  Text("Tones mark the changes that matter; the rest stay ink. Close values in a column are moved apart so no two names touch.", tone: "neutral")
+])

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { checkSpec } from "../fallback";
 import type { LoadedData } from "./index";
 import { specToMarkdown } from "./index";
-import { readChartNotes, readComparison, readNumber, readSmallMultiples, readTrend } from "./tufte";
+import { readChartNotes, readComparison, readNumber, readSlopegraph, readSmallMultiples, readTrend } from "./tufte";
 
 const noFiles = async (): Promise<LoadedData> => ({ ok: false, error: "unused" });
 
@@ -148,5 +148,43 @@ describe("Metric vs", () => {
     expect(fix).toContain('error: Metric vs needs a number value to compare with (got "x")');
     expect(fix).toContain("error: Metric trend needs a list of two or more numbers");
     expect(readTrend([1, null, 2])).toEqual({ ok: true, value: [1, 2] });
+  });
+});
+
+describe("Slopegraph", () => {
+  const items = [
+    { name: "web", before: 182, after: 64 },
+    { name: "api", before: "96 s", after: "71 s" },
+    { name: "docs", before: 18, after: 21 },
+  ];
+
+  // With nothing flagged, the eye should land on the biggest move.
+  it("puts the accent on the largest change unless items carry tones", () => {
+    expect(readSlopegraph(items, ["Before", "After"])).toMatchObject({ ok: true, value: { largest: 0, labels: ["Before", "After"] } });
+    expect(readSlopegraph([...items, { name: "cli", before: 1, after: 2, tone: "good" }], ["a", "b"])).toMatchObject({ ok: true, value: { largest: null } });
+  });
+
+  it("say what is wrong in words an agent can act on", () => {
+    const error = (given: unknown, labels: unknown = ["a", "b"]) => {
+      const read = readSlopegraph(given, labels);
+      return read.ok ? null : read.error;
+    };
+    expect(error(items, ["2024"])).toBe('Slopegraph needs two column labels, e.g. ["2023", "2024"]');
+    expect(error([])).toBe("Slopegraph needs items [{name, before, after}]");
+    expect(error([{ name: "x", before: 1 }])).toBe('Slopegraph item "x" needs number before and after values');
+    expect(error([{ name: "x", before: 1, after: 2, delta: 1 }])).toBe("a Slopegraph item takes {name, before, after, tone?}, not delta");
+    expect(error([{ before: 1, after: 2 }])).toBe("each Slopegraph item needs a name");
+  });
+
+  it("reads in markdown as each item's two values and its change", () => {
+    expect(specToMarkdown(`Slopegraph([{name: "web", before: 182, after: 64}, {name: "docs", before: 18, after: 21}], ["Before", "After"], unit: "s")`)).toBe(
+      ["|  | Before (s) | After (s) | Change |", "| --- | --- | --- | --- |", "| web | 182 | 64 | −118 |", "| docs | 18 | 21 | +3 |"].join("\n"),
+    );
+  });
+
+  it("that can't be drawn fails check_ui", async () => {
+    const { ok, fix } = await check(`Slopegraph([{name: "web", before: 1, after: 2}], ["only one"])`);
+    expect(ok).toBe(false);
+    expect(fix).toContain('error: Slopegraph needs two column labels, e.g. ["2023", "2024"]');
   });
 });

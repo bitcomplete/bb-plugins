@@ -13,6 +13,8 @@ import { loadGalleryFile, readGallerySpec } from "../../data-source";
 import { useBlockAnswerTarget, type AnswerTarget } from "../LiveUi";
 import { RenderNodes } from "../render";
 import { AnswersContext, UiRuntimeContext, type UiRuntime } from "../runtime";
+import { ACCENT } from "../values";
+import { MAX_SLOPE_WIDTH } from "./Slopegraph";
 import { numberLike } from "./tufte";
 
 const settings = vi.hoisted(() => ({ values: undefined as Record<string, unknown> | undefined }));
@@ -301,5 +303,68 @@ describe("Metric trend and vs", () => {
     const markup = await drawSpec(`Metric("Orders", "18.2k", vs: {value: "lots"})`, true);
     expect(markup).toContain("18.2k");
     expect(markup).toContain('Metric vs needs a number value to compare with (got "lots")');
+  });
+});
+
+describe("Slopegraph", () => {
+  /** Each end label's column (start-anchored on the right), height and text, and each line's stroke. */
+  const read = (markup: string) => {
+    const svg = parse(markup).querySelector("svg")!;
+    const ends = [...svg.querySelectorAll("text[dominant-baseline=middle]")].map((text) => ({
+      side: text.getAttribute("text-anchor") === "end" ? "left" : "right",
+      y: Number(text.getAttribute("y")),
+      text: text.textContent,
+    }));
+    const lines = [...svg.querySelectorAll("path")].map((path) => ({ stroke: path.getAttribute("stroke"), width: path.getAttribute("stroke-width") }));
+    return { ends, lines };
+  };
+
+  // Close values must never put two names on top of each other, at either end.
+  it("keeps the names at each end apart", async () => {
+    const { ends } = read(await drawExample("Slopegraph-tones", true));
+    for (const side of ["left", "right"]) {
+      const heights = ends.filter((end) => end.side === side).map((end) => end.y).sort((a, b) => a - b);
+      expect(heights).toHaveLength(6);
+      heights.slice(1).forEach((height, index) => expect(height - heights[index]!).toBeGreaterThanOrEqual(15));
+    }
+  });
+
+  it("names both ends with their values", async () => {
+    const { ends } = read(await drawExample("Slopegraph", true));
+    expect(ends.find((end) => end.side === "left" && end.text?.startsWith("web"))?.text).toBe("web 182s");
+    expect(ends.find((end) => end.side === "right" && end.text?.startsWith("64"))?.text).toBe("64s web");
+  });
+
+  it("draws lines in ink with one accent: the largest change, or the toned items", async () => {
+    const plain = read(await drawExample("Slopegraph", true)).lines;
+    // Drawn ink first, accent last: web's 182 → 64.
+    expect(plain.slice(0, -1).every((line) => line.stroke === "var(--muted-foreground)")).toBe(true);
+    expect(plain[plain.length - 1]).toEqual({ stroke: ACCENT, width: "2" });
+    const toned = read(await drawExample("Slopegraph-tones", true)).lines.map((line) => line.stroke);
+    expect(toned.slice(-2).sort()).toEqual(["var(--destructive)", "var(--success)"]);
+    expect(toned).not.toContain(ACCENT);
+  });
+
+  it("keeps values at the right end and names once when it is narrow", async () => {
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 220 });
+    const { ends } = read(await drawExample("Slopegraph", true));
+    expect(ends.filter((end) => end.side === "right").map((end) => end.text)).toContain("64s");
+  });
+});
+
+describe("Slopegraph width", () => {
+  /** Where the two columns of points are. */
+  const columns = (markup: string) => {
+    const xs = [...parse(markup).querySelectorAll("svg circle")].map((circle) => Number(circle.getAttribute("cx")));
+    return { left: Math.min(...xs), right: Math.max(...xs) };
+  };
+
+  // On a wide card the slopes would flatten until the changes no longer read.
+  it("keeps its columns at most MAX_SLOPE_WIDTH apart however wide the card", async () => {
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 1400 });
+    const { left, right } = columns(await drawExample("Slopegraph", true));
+    expect(right - left).toBe(MAX_SLOPE_WIDTH);
+    // Left-aligned with its labels, not stretched or floated to the far edge.
+    expect(left).toBeLessThan(200);
   });
 });

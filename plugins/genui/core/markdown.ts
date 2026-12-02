@@ -90,7 +90,7 @@ import {
   type ThreadsView,
 } from "./project";
 import { previewText, threadActivityLabel } from "./thread-activity";
-import { readChartNotes, readComparison, readSmallMultiples, readTrend } from "./tufte";
+import { readChartNotes, readComparison, readSlopegraph, readSmallMultiples, readTrend } from "./tufte";
 import { commonDirectory, displayPath, formatDuration, readTestRun, stripAnsi } from "./test-results";
 import { firstError, foldRepeats, readLogs, LOG_LEVELS } from "./logs";
 import { frameRows, memberPlaces, readTrace, relationLabel, type TraceFrame } from "./stack-trace";
@@ -450,7 +450,7 @@ function calendarMarkdown(label: string, days: Value | undefined): string {
 /** A node's markdown; a Table, Chart or Metric says where its numbers come from. */
 function block(node: UiNode): string {
   if (node.type === "Metric") return metricRun([node]);
-  if (node.type !== "Table" && node.type !== "Chart" && node.type !== "SmallMultiples") return blockBody(node);
+  if (node.type !== "Table" && node.type !== "Chart" && node.type !== "SmallMultiples" && node.type !== "Slopegraph") return blockBody(node);
   const caption = sourceCaption(node.props);
   return paragraphs([blockBody(node), node.type === "Chart" ? chartNotes(node.props) : "", caption === null ? "" : sourceText(caption)]);
 }
@@ -467,6 +467,21 @@ function smallMultiplesMarkdown(series: Value | undefined, sort: Value | undefin
     return [panel.name, last ?? null, values.length === 0 ? "" : `${Math.min(...values)}–${Math.max(...values)}`];
   });
   return paragraphs([table(["", withUnit("Last"), withUnit("Range")], rows), `_All panels on one scale: ${low}–${high}${unit === "" ? "" : ` ${unit}`}._`]);
+}
+
+/** A Slopegraph as a table: each item's two values and the change between them. */
+function slopegraphMarkdown(items: Value | undefined, labels: Value | undefined, unit: string): string {
+  const read = readSlopegraph(items, labels);
+  if (!read.ok) return `_(${read.error})_`;
+  const withUnit = (name: string) => (unit === "" ? name : `${name} (${unit})`);
+  const change = (before: number, after: number) => {
+    const delta = Number((after - before).toPrecision(12));
+    return `${delta > 0 ? "+" : delta < 0 ? "−" : "±"}${Math.abs(delta)}`;
+  };
+  return table(
+    ["", withUnit(read.value.labels[0]), withUnit(read.value.labels[1]), "Change"],
+    read.value.items.map((item) => [item.name, item.before, item.after, change(item.before, item.after)]),
+  );
 }
 
 /** A Chart's notes under its table, `Notes: W4 · Web: launch; W6: price cut`; nothing without any. */
@@ -630,6 +645,8 @@ function blockBody(node: UiNode): string {
         }),
       );
     }
+    case "Slopegraph":
+      return slopegraphMarkdown(props.items, props.labels, inline(props.unit).trim());
     case "SmallMultiples":
       return smallMultiplesMarkdown(props.series, props.sort, inline(props.unit).trim());
     case "Sparkline": {
