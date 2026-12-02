@@ -521,6 +521,14 @@ in `fallback.ts`).
   a run that can't fit drops its last notes. The chart grows only by the
   room its highest note needs above the plot (`layoutNotes`), none when
   every note fits inside it. Markdown lists them under the chart's table.
+- SmallMultiples(type, labels, series, unit?, sort?, columns?): one panel
+  per series, 2 to 24, each an `XYChart` given a `panel` layout. Every panel
+  is drawn on the lowest and highest value of all of them (`readSmallMultiples`),
+  which is the component's point, and keeps the same margins, so the plots
+  line up and are the same size; the y range frame is drawn on the left
+  column only and the x labels on panels with none under them. `sort`
+  (total, last) puts the largest first. The grid drops columns below 150 px
+  a panel. Markdown is a table of each panel's latest value and range.
 
 What the user changes inside a component without a `$state` (weights,
 unchecked steps, filters) is kept per block with `ui/usePersistedState.ts`,

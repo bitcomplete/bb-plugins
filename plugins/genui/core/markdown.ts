@@ -90,7 +90,7 @@ import {
   type ThreadsView,
 } from "./project";
 import { previewText, threadActivityLabel } from "./thread-activity";
-import { readChartNotes } from "./tufte";
+import { readChartNotes, readSmallMultiples } from "./tufte";
 import { commonDirectory, displayPath, formatDuration, readTestRun, stripAnsi } from "./test-results";
 import { firstError, foldRepeats, readLogs, LOG_LEVELS } from "./logs";
 import { frameRows, memberPlaces, readTrace, relationLabel, type TraceFrame } from "./stack-trace";
@@ -450,9 +450,23 @@ function calendarMarkdown(label: string, days: Value | undefined): string {
 /** A node's markdown; a Table, Chart or Metric says where its numbers come from. */
 function block(node: UiNode): string {
   if (node.type === "Metric") return metricRun([node]);
-  if (node.type !== "Table" && node.type !== "Chart") return blockBody(node);
+  if (node.type !== "Table" && node.type !== "Chart" && node.type !== "SmallMultiples") return blockBody(node);
   const caption = sourceCaption(node.props);
   return paragraphs([blockBody(node), node.type === "Chart" ? chartNotes(node.props) : "", caption === null ? "" : sourceText(caption)]);
+}
+
+/** SmallMultiples as a table of its panels, in order: each one's latest value and its range, on the scale they share. */
+function smallMultiplesMarkdown(series: Value | undefined, sort: Value | undefined, unit: string): string {
+  const read = readSmallMultiples(series, sort);
+  if (!read.ok) return `_(${read.error})_`;
+  const { panels, low, high } = read.value;
+  const withUnit = (name: string) => (unit === "" ? name : `${name} (${unit})`);
+  const rows = panels.map((panel) => {
+    const values = panel.values.filter((value): value is number => value !== null);
+    const last = values[values.length - 1];
+    return [panel.name, last ?? null, values.length === 0 ? "" : `${Math.min(...values)}–${Math.max(...values)}`];
+  });
+  return paragraphs([table(["", withUnit("Last"), withUnit("Range")], rows), `_All panels on one scale: ${low}–${high}${unit === "" ? "" : ` ${unit}`}._`]);
 }
 
 /** A Chart's notes under its table, `Notes: W4 · Web: launch; W6: price cut`; nothing without any. */
@@ -609,6 +623,8 @@ function blockBody(node: UiNode): string {
         }),
       );
     }
+    case "SmallMultiples":
+      return smallMultiplesMarkdown(props.series, props.sort, inline(props.unit).trim());
     case "Sparkline": {
       const values = list(props.values).filter(finite);
       if (values.length < 2) return values.map(String).join("");

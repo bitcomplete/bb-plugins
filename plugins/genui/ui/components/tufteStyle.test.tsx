@@ -244,3 +244,39 @@ describe("components with the Tufte style setting on", () => {
     expect(await drawExample("Treemap", true)).not.toContain("var(--success)");
   });
 });
+
+describe("SmallMultiples", () => {
+  /** Per panel: its name, its svg's height, the latest point's marker height, and what its axes say. */
+  const panels = (markup: string) =>
+    [...parse(markup).querySelectorAll(":scope > div > div > div.grid > div, :scope div.grid > div.flex")].map((panel) => ({
+      name: panel.querySelector("span")?.textContent,
+      height: panel.querySelector("svg")?.getAttribute("height"),
+      last: Number([...panel.querySelectorAll("circle")].pop()?.getAttribute("cy")),
+      yLabels: [...panel.querySelectorAll('text[text-anchor="end"]')].map((label) => label.textContent),
+      xLabels: [...panel.querySelectorAll('text[text-anchor="middle"]')].map((label) => label.textContent),
+    }));
+
+  // The component's reason to exist: a 10 in one panel sits as low as a 10 in any other.
+  it("draws every panel on one scale, so equal values sit at equal heights", async () => {
+    const drawn = panels(await drawSpec(`SmallMultiples("line", ["a", "b", "c"], {small: [0, 5, 10], large: [0, 50, 100]})`, true));
+    expect(drawn.map((panel) => panel.name)).toEqual(["small", "large"]);
+    // 0..100 over a 72 px plot that starts 8 px down: 100 at 8, 10 at 72.8. Its own scale would put small's 10 at 8 too.
+    expect(drawn[1]!.last).toBeCloseTo(8);
+    expect(drawn[0]!.last).toBeCloseTo(72.8);
+  });
+
+  it("draws panels the same size, the y frame on the left column and x labels on the bottom row", async () => {
+    const drawn = panels(await drawExample("SmallMultiples-bars", true));
+    // sort: "total": Search 43, Payments 24, Platform 14, Mobile 11; two columns.
+    expect(drawn.map((panel) => panel.name)).toEqual(["Search", "Payments", "Platform", "Mobile"]);
+    expect(new Set(drawn.map((panel) => panel.height)).size).toBe(1);
+    expect(drawn.map((panel) => panel.yLabels.length > 0)).toEqual([true, false, true, false]);
+    expect(drawn.map((panel) => panel.xLabels.length > 0)).toEqual([false, false, true, true]);
+  });
+
+  it("is drawn in the Tufte style whatever the setting", async () => {
+    // The Card around it follows the setting; the panels don't.
+    const grid = async (tufteStyle: boolean) => parse(await drawExample("SmallMultiples", tufteStyle)).querySelector("div.grid")!.outerHTML;
+    expect(await grid(false)).toBe(await grid(true));
+  });
+});

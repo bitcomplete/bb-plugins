@@ -187,6 +187,20 @@ export const COMPONENTS = {
     ],
     summary: "series: numbers or {name: numbers | {values, tone}}; labels: scatter x values, histogram bin edges or []; heatmap: series = rows",
   },
+  SmallMultiples: {
+    group: "Data",
+    tufte: true,
+    params: [
+      { name: "type", kind: "enum", values: ["line", "area", "bar"] },
+      { name: "labels", kind: "list" },
+      { name: "series", kind: "series" },
+      { name: "unit", kind: "string", optional: true },
+      { name: "sort", kind: "enum", optional: true, values: ["total", "last"] },
+      { name: "columns", kind: "number", optional: true },
+      source,
+    ],
+    summary: "one small Chart per series, every one on the same scale: series = {name: numbers | {values, tone}}",
+  },
   Sparkline: {
     group: "Data",
     params: [{ name: "values", kind: "list" }, tone],

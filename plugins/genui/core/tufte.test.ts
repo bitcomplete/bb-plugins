@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { checkSpec } from "../fallback";
 import type { LoadedData } from "./index";
 import { specToMarkdown } from "./index";
-import { readChartNotes, readNumber } from "./tufte";
+import { readChartNotes, readNumber, readSmallMultiples } from "./tufte";
 
 const noFiles = async (): Promise<LoadedData> => ({ ok: false, error: "unused" });
 
@@ -64,5 +64,47 @@ describe("Chart notes", () => {
     expect(ok).toBe(false);
     expect(fix).toContain('error: Chart note at "W3": not one of the labels');
     expect((await check(`Chart("line", ["W1", "W2"], [1, 2], notes: [{at: "W2", text: "launch"}])`)).ok).toBe(true);
+  });
+});
+
+describe("SmallMultiples", () => {
+  // Comparison between panels is the point: one scale for all of them, never one each.
+  it("puts every panel on the one scale of all their values", () => {
+    const read = readSmallMultiples({ a: [0, 10], b: [50, 100], c: [null, -5] }, undefined);
+    expect(read).toMatchObject({ ok: true, value: { low: -5, high: 100 } });
+  });
+
+  it("sorts panels largest first by total or by latest value, ties as given", () => {
+    const names = (sort: string | undefined) => {
+      const read = readSmallMultiples({ a: [5, 1], b: [1, 9], c: [3, null], d: [0, 6] }, sort);
+      return read.ok ? read.value.panels.map((panel) => panel.name) : read.error;
+    };
+    expect(names(undefined)).toEqual(["a", "b", "c", "d"]);
+    expect(names("total")).toEqual(["b", "a", "d", "c"]);
+    // c's latest value is the 3 before its gap.
+    expect(names("last")).toEqual(["b", "d", "c", "a"]);
+  });
+
+  it("say what is wrong in words an agent can act on", () => {
+    const error = (series: unknown) => {
+      const read = readSmallMultiples(series, undefined);
+      return read.ok ? null : read.error;
+    };
+    expect(error([1, 2, 3])).toMatch(/^SmallMultiples needs series as an object of panel name → numbers/);
+    expect(error({ only: [1, 2] })).toBe("SmallMultiples needs two or more panels; one series is a Chart");
+    expect(error({ a: [1], b: "x" })).toBe('SmallMultiples panel "b" needs a list of numbers');
+    expect(error(Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`p${i}`, [i]])))).toMatch(/up to 24 panels \(got 25\)/);
+  });
+
+  it("read in markdown as each panel's latest value and range, on the shared scale", () => {
+    expect(specToMarkdown(`SmallMultiples("line", ["Q1", "Q2"], {North: [4, 7], South: [9, 3]}, unit: "k", sort: "last")`)).toBe(
+      ["|  | Last (k) | Range (k) |", "| --- | --- | --- |", "| North | 7 | 4–7 |", "| South | 3 | 3–9 |", "", "_All panels on one scale: 3–9 k._"].join("\n"),
+    );
+  });
+
+  it("with one panel fails check_ui", async () => {
+    const { ok, fix } = await check(`SmallMultiples("line", ["a", "b"], {only: [1, 2]})`);
+    expect(ok).toBe(false);
+    expect(fix).toContain("error: SmallMultiples needs two or more panels; one series is a Chart");
   });
 });

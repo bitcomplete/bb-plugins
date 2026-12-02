@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { ACTIONS, COMPONENTS } from "./core/catalog";
+import { ACTIONS, COMPONENTS, type ComponentSpec } from "./core/catalog";
 import { collectLoads, compile, dataKey, evaluate, formatDiagnostics, initialState, type LoadedData } from "./core";
 import {
   AGENT_INSTRUCTIONS,
@@ -62,10 +62,15 @@ describe("agent instructions", () => {
   });
 
   // The Evidence group's signatures ride on the code-work section, which every session that gets the references also gets.
-  it("list every component and action the parser accepts", () => {
+  // Tufte components are the exception: sessions with Tufte style off must not pay for them.
+  it("list every component and action the parser accepts, except the Tufte components", () => {
     const reference = `${UI_REFERENCE}\n${UI_REFERENCE_MORE}\n${CODE_WORK_INSTRUCTIONS}`;
-    for (const name of [...Object.keys(COMPONENTS), ...Object.keys(ACTIONS)]) {
+    const components = Object.entries(COMPONENTS) as [string, ComponentSpec][];
+    for (const name of [...components.filter(([, spec]) => spec.tufte !== true).map(([name]) => name), ...Object.keys(ACTIONS)]) {
       expect(reference, name).toContain(`${name}(`);
+    }
+    for (const [name] of components.filter(([, spec]) => spec.tufte === true)) {
+      expect(`${reference}\n${AGENT_INSTRUCTIONS}`, name).not.toContain(name);
     }
   });
 

@@ -9,6 +9,7 @@ import { Acceptance } from "./components/Acceptance";
 import { CalendarHeatmap } from "./components/CalendarHeatmap";
 import { Benchmark } from "./components/Benchmark";
 import { Chart, Sparkline } from "./components/Chart";
+import { SmallMultiples } from "./components/SmallMultiples";
 import { Changes } from "./components/changes";
 import { Code, Diagram, Diff, Snippet } from "./components/code";
 import { Commits } from "./components/commits";
@@ -66,7 +67,7 @@ const KEYED: Partial<Record<ComponentName, true>> = {
 };
 
 /** Components with a `source:` caption (also the files their data was Loaded from). */
-const SOURCED: Partial<Record<ComponentName, true>> = { Table: true, Chart: true, Metric: true };
+const SOURCED: Partial<Record<ComponentName, true>> = { Table: true, Chart: true, Metric: true, SmallMultiples: true };
 
 /** One renderer per catalog component; a catalog entry without one fails to typecheck. */
 const RENDERERS = {
@@ -87,6 +88,7 @@ const RENDERERS = {
   File,
   Table,
   Chart,
+  SmallMultiples,
   Sparkline,
   Progress,
   Steps,

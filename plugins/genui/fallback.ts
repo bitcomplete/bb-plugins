@@ -25,7 +25,7 @@ import { projectRequests, toMarkdownWithProject } from "./core/markdown";
 import { projectRequestKey, type ProjectRequest, type ProjectResult } from "./core/project";
 import { readScene, sceneAssets } from "./core/scene";
 import { shaderInputNames, shaderPasses } from "./core/shader-args";
-import { readChartNotes } from "./core/tufte";
+import { readChartNotes, readSmallMultiples } from "./core/tufte";
 import type { UiNode, Value } from "./core/types";
 
 /** Fetches one file a spec reads: parsed for Load, raw text for Snippet. */
@@ -210,6 +210,10 @@ function tufteProblems(roots: readonly UiNode[]): string[] {
       const labels = Array.isArray(node.props.labels) ? node.props.labels.map(String) : [];
       const { names, count } = seriesShape(node.props.series);
       const read = readChartNotes(node.props.notes, String(node.props.type ?? "bar"), labels, names, Math.max(labels.length, count));
+      if (!read.ok) errors.push(read.error);
+    }
+    if (node.type === "SmallMultiples") {
+      const read = readSmallMultiples(node.props.series, node.props.sort);
       if (!read.ok) errors.push(read.error);
     }
     for (const error of errors) problems.push(`${at} error: ${error}`);
