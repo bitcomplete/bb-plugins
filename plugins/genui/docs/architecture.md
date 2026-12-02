@@ -482,16 +482,23 @@ numbering, the list, each day's route and the tour, whose pace is
 `tourStep` in `mapMath.ts` (six seconds over the stops, 300–1500 ms each).
 
 The `tufteStyle` setting (*Tufte style*, on by default) is declared beside
-`animations` in `server.ts` and read the same way, with `useSettings` and the
-off state kept in `localStorage` (`ui/components/tufte.tsx`). On, line, area
-and bar charts draw range frames instead of gridlines (`rangeTicks`,
-`frameLabelIndices`), two to six lines are named at their ends instead of in
-a legend (`spreadLabels` keeps the names apart), a pie is drawn as bars sorted
-by size, one series is drawn in ink with the accent on its latest point, and
-sparklines ring their lowest and highest points. `Chart.tsx` asks
-`useTufteStyle()` only where the two styles differ; off, it draws exactly what
-it drew before the setting existed, which `Chart.test.tsx` checks against
-markup saved then.
+`animations` in `server.ts`. The page reads it the same way, with
+`useSettings` and the off state kept in `localStorage`
+(`ui/components/tufte.tsx`). On, line, area and bar charts draw range frames
+instead of gridlines (`rangeTicks`, `frameLabelIndices`), two to six lines
+are named at their ends instead of in a legend (`spreadLabels` keeps the
+names apart), a pie is drawn as bars sorted by size, one series is drawn in
+ink with the accent on its latest point, and sparklines ring their lowest and
+highest points. Gauge and Progress draw a bullet bar (`BulletBar`); Table,
+Badge, Callout, Card, List, SegmentedBar and Treemap drop fills, tiles, icons
+and hues that carry no data. Each component asks `useTufteStyle()` only where
+the two styles differ; off, it draws exactly what it drew before the setting
+existed, which `Chart.test.tsx` and `tufteStyle.test.tsx` check against markup
+saved then. The server reads the setting too: on, sessions that get the
+instructions also get `TUFTE_INSTRUCTIONS` after the code-work section, and
+the rules come as `AGENT_INSTRUCTIONS_TUFTE`, with the lines that section
+refines swapped (`TUFTE_SWAPS`); the `/ui` skill carries the section behind a
+check of the setting.
 
 What the user changes inside a component without a `$state` (weights,
 unchecked steps, filters) is kept per block with `ui/usePersistedState.ts`,
