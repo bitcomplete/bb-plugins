@@ -16,8 +16,9 @@
 //   Changes, Commits, PullRequest and Threads, and keeps what Changes and
 //   Commits first showed per reply block; and its project's environments
 //   (project/environments.ts) for Environments,
-// - declares the `animations` and `tufteStyle` settings, which only the
-//   page reads.
+// - declares the `animations` setting, which only the page reads, and the
+//   `tufteStyle` setting, which the page reads and which adds the Tufte style
+//   section to the instructions above (and swaps the rules' lines it refines).
 import { cliCommand, defineCli, defineRpcContract, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -50,7 +51,7 @@ import {
   type EnvironmentsResult,
 } from "./core/project";
 import { examplesReport } from "./examples";
-import { AGENT_INSTRUCTIONS, AGENT_INSTRUCTIONS_WEB_OFF, CODE_WORK_INSTRUCTIONS, UI_REFERENCE, UI_REFERENCE_MORE } from "./instructions";
+import { agentInstructions, CODE_WORK_INSTRUCTIONS, TUFTE_INSTRUCTIONS, UI_REFERENCE, UI_REFERENCE_MORE } from "./instructions";
 import { foundImageSchema, wikiPhotoSchema } from "./web/commons";
 import { locatedSchema } from "./web/geocode";
 import { createWebLookups, MAX_TILE_ZOOM } from "./web/lookups";
@@ -74,13 +75,13 @@ export const MOTION_SETTINGS = {
   },
 } as const;
 
-/** Declared here so BB lists it; the page reads it (ui/components/tufte.tsx). */
+/** The page reads it (ui/components/tufte.tsx); configure below reads it for the instructions. */
 export const STYLE_SETTINGS = {
   tufteStyle: {
     type: "boolean",
     label: "Tufte style",
     description:
-      "Shows data with less ink, after Edward Tufte. Charts get range frames (an axis only as long as the data) instead of gridlines, lines are named at their ends instead of in a legend, a pie becomes bars sorted by size, and one series is drawn in plain ink. Tables, metrics, cards and meters drop fills, boxes and decorative icons, and keep colour only where it means something. Agents are also asked to put every number in context, label graphics directly and prefer small multiples to one crowded chart. Off, everything looks as before and agents get no style guidance.",
+      "Shows data with less ink, after Edward Tufte. Charts get range frames (an axis only as long as the data) instead of gridlines, lines are named at their ends instead of in a legend, a pie becomes bars sorted by size, and one series is drawn in plain ink. Tables, metrics, cards and meters drop fills, boxes and decorative icons, and keep colour only where it means something. Agents are also asked to put every number in context, label graphics directly and prefer small multiples to one crowded chart. Off, everything looks as before and agents get no style guidance. Guidance changes take effect on new sessions.",
     default: true,
   },
 } as const;
@@ -248,7 +249,11 @@ export const rpcContract = defineRpcContract({
 export default async function plugin(bb: BbPluginApi) {
   const web = createWebLookups(bb);
   bb.settings.define(MOTION_SETTINGS);
-  bb.settings.define(STYLE_SETTINGS);
+  const styleSettings = bb.settings.define(STYLE_SETTINGS);
+  let tufteStyle: boolean = (await styleSettings.get()).tufteStyle;
+  styleSettings.onChange((next) => {
+    tufteStyle = next.tufteStyle;
+  });
   const instructionSettings = bb.settings.define(INSTRUCTION_SETTINGS);
   let automaticInstructions: boolean = (await instructionSettings.get()).automaticInstructions;
   instructionSettings.onChange((next) => {
@@ -314,6 +319,8 @@ export default async function plugin(bb: BbPluginApi) {
   // rules section. Bounded; oldest forgotten first.
   const personThreads = new Set<string>();
   const contributedReference = `${UI_REFERENCE}\n\n${UI_REFERENCE_MORE}\n\n${CODE_WORK_INSTRUCTIONS}`;
+  // With Tufte style on, its section comes last of these, right before the rules it refines.
+  const tufteReference = `${contributedReference}\n\n${TUFTE_INSTRUCTIONS}`;
   bb.agents.configure((context) => {
     // Only sessions whose replies a person reads in chat: not threads another
     // agent spawned (their reply goes back to that agent) and not threads a
@@ -330,10 +337,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
     personThreads.add(context.thread.id);
     if (personThreads.size > MAX_PERSON_THREADS) personThreads.delete(personThreads.values().next().value!);
-    const instructions = web.isOn() ? AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS_WEB_OFF;
+    const instructions = agentInstructions({ tufte: tufteStyle, web: web.isOn() });
     return { tools: ["check_ui", "ui_examples"], skills: [], instructions };
   });
-  bb.agents.contributeInstructions(({ threadId }) => (personThreads.has(threadId) ? contributedReference : null));
+  bb.agents.contributeInstructions(({ threadId }) =>
+    personThreads.has(threadId) ? (tufteStyle ? tufteReference : contributedReference) : null,
+  );
 
   bb.rpc.register(rpcContract, {
     async get_ui({ id }) {

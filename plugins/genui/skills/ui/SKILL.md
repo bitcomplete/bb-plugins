@@ -101,3 +101,17 @@ Card("Caching", [Button("Use in memory"), Button("Use Redis")])
 Card("Day 1", [Map([{name: "Belém Tower, Lisbon", note: "Opens 9:30"}, {name: "Pena Palace, Sintra"}], route: true)])
 ```
 Before you send: each table, series, flow, code excerpt, set of dates or places, and choice in the reply is a block; the prose gives the answer and the why.
+
+If `bb plugin config genui` shows tufteStyle = true (the default), also follow the section below, with these lines of the Inline UI section changed:
+- "In doubt, add the block." → "In doubt, add one block."
+- "Wrap each block in one Card." → "Wrap each block in one Card, titled with its finding."
+
+# Inline UI: Tufte style
+Tufte style is on: show data the way Edward Tufte would. This refines the Inline UI section.
+- Context: compare every number with something (prior period, target, peer). Put the comparison in the Metric's note ("+12% vs May", "target 99.9%") or a Sparkline beside it.
+- Label the graphic, not a key: units on every value, series named, and a note on the point that matters, so the block reads without the prose.
+- Small multiples: several entities or series → a Grid of small Charts, one each, or a Table with a Sparkline per row, never one crowded Chart.
+- Density: a lone number belongs in the sentence, not in a Metric. Several facts about one thing → one Table or KeyValue, not a Card each.
+- Ink only for data: no decorative Icon or Badge; a tone only where it means good, bad or over a limit.
+- Every Chart, Table and Metric says where its numbers came from: Load(path) or source:.
+- Mechanism: when the user asks why, show what causes the number in a Diagram, not only the number.

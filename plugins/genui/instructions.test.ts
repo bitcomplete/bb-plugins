@@ -4,8 +4,13 @@ import { ACTIONS, COMPONENTS } from "./core/catalog";
 import { collectLoads, compile, dataKey, evaluate, formatDiagnostics, initialState, type LoadedData } from "./core";
 import {
   AGENT_INSTRUCTIONS,
+  AGENT_INSTRUCTIONS_TUFTE,
+  AGENT_INSTRUCTIONS_TUFTE_WEB_OFF,
   AGENT_INSTRUCTIONS_WEB_OFF,
   CODE_WORK_INSTRUCTIONS,
+  TUFTE_INSTRUCTIONS,
+  TUFTE_SKILL_NOTE,
+  TUFTE_SWAPS,
   UI_REFERENCE,
   UI_REFERENCE_MORE,
   WEB_LOOKUPS_OFF,
@@ -16,6 +21,8 @@ describe("agent instructions", () => {
     const skill = readFileSync(new URL("./skills/ui/SKILL.md", import.meta.url), "utf8");
     expect(skill).toMatch(/^---\nname: ui\ndescription: Use only when/);
     expect(skill).toContain(`${UI_REFERENCE}\n\n${UI_REFERENCE_MORE}\n\n${CODE_WORK_INSTRUCTIONS}\n\n${AGENT_INSTRUCTIONS}\n`);
+    // The skill can't read the Tufte style setting: it carries the section behind the condition.
+    expect(skill).toContain(`${AGENT_INSTRUCTIONS}\n\n${TUFTE_SKILL_NOTE}\n\n${TUFTE_INSTRUCTIONS}\n`);
     expect(skill).toContain("bb plugin config genui");
   });
 
@@ -24,16 +31,34 @@ describe("agent instructions", () => {
   it("fit BB's instruction caps", () => {
     expect(AGENT_INSTRUCTIONS.length).toBeLessThanOrEqual(4096);
     expect(AGENT_INSTRUCTIONS_WEB_OFF.length).toBeLessThanOrEqual(4096);
+    expect(AGENT_INSTRUCTIONS_TUFTE.length).toBeLessThanOrEqual(4096);
+    expect(AGENT_INSTRUCTIONS_TUFTE_WEB_OFF.length).toBeLessThanOrEqual(4096);
+    // Paid on every session: kept to about half a cap.
+    expect(TUFTE_INSTRUCTIONS.length).toBeLessThanOrEqual(2000);
     expect(CODE_WORK_INSTRUCTIONS.length).toBeLessThanOrEqual(4096);
     expect(UI_REFERENCE.length).toBeLessThanOrEqual(4096);
     expect(UI_REFERENCE_MORE.length).toBeLessThanOrEqual(4096);
-    expect(`${UI_REFERENCE}\n\n${UI_REFERENCE_MORE}\n\n${CODE_WORK_INSTRUCTIONS}`.length).toBeLessThanOrEqual(32768);
+    expect(`${UI_REFERENCE}\n\n${UI_REFERENCE_MORE}\n\n${CODE_WORK_INSTRUCTIONS}\n\n${TUFTE_INSTRUCTIONS}`.length).toBeLessThanOrEqual(32768);
   });
 
   // A replace that silently matches nothing would keep teaching Map while lookups are off.
   it("swap the Map example for the off note while web lookups are off", () => {
     expect(AGENT_INSTRUCTIONS_WEB_OFF).toContain(WEB_LOOKUPS_OFF);
     expect(AGENT_INSTRUCTIONS_WEB_OFF).not.toContain("Map(");
+  });
+
+  // A swap that silently matches nothing would leave a rule the Tufte section contradicts.
+  it("swap each line the Tufte style section refines, in both web variants", () => {
+    for (const [from, to] of TUFTE_SWAPS) {
+      for (const [rules, tufte] of [
+        [AGENT_INSTRUCTIONS, AGENT_INSTRUCTIONS_TUFTE],
+        [AGENT_INSTRUCTIONS_WEB_OFF, AGENT_INSTRUCTIONS_TUFTE_WEB_OFF],
+      ]) {
+        expect(rules.split(from), from).toHaveLength(2);
+        expect(tufte, from).not.toContain(from);
+        expect(tufte, from).toContain(to);
+      }
+    }
   });
 
   // The Evidence group's signatures ride on the code-work section, which every session that gets the references also gets.
