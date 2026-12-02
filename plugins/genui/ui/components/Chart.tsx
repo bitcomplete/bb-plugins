@@ -44,6 +44,8 @@ import {
   trendLabel,
   type Segment,
 } from "./chartMath";
+import { readChartNotes, type ChartNote } from "../../core/tufte";
+import { ErrorLine } from "./display";
 import { BoxChart, FunnelChart, HeatmapChart, HistogramChart, RadarChart, ScatterChart } from "./chartTypes";
 import { CHART_DRAW_MS, FADE, type Entrance } from "./motion";
 import {
@@ -60,6 +62,8 @@ import {
   XRangeFrame,
   YRangeFrame,
   ZeroLine,
+  ChartNotes,
+  layoutNotes,
 } from "./tufte";
 
 const PLOT_HEIGHT = 168;
@@ -109,7 +113,30 @@ function arcPath(c: number, r: number, from: number, to: number): string {
 const CHART_TYPES = ["bar", "line", "area", "pie", "scatter", "radar", "funnel", "heatmap", "histogram", "box"] as const;
 type ChartType = (typeof CHART_TYPES)[number];
 
+/** No notes, as a chart without `notes:` has. */
+const NO_NOTES: readonly ChartNote[] = [];
+
+/**
+ * A chart, with its notes read first: notes that can't be drawn (an unknown
+ * label, a pie) leave the chart as it is and say why under it.
+ */
 export function Chart({ props }: { props: Props }) {
+  if (props.notes === undefined || props.notes === null) return <ChartBody props={props} notes={NO_NOTES} />;
+  const type: ChartType = CHART_TYPES.find((name) => name === props.type) ?? "bar";
+  const labels = list(props.labels).map(text);
+  const series = readSeries(props.series);
+  const count = Math.max(labels.length, ...series.map((entry) => entry.values.length));
+  const notes = readChartNotes(props.notes, type, labels, series.map((entry) => entry.name), count);
+  if (notes.ok) return <ChartBody props={props} notes={notes.value} />;
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <ChartBody props={props} notes={NO_NOTES} />
+      <ErrorLine message={notes.error} />
+    </div>
+  );
+}
+
+function ChartBody({ props, notes }: { props: Props; notes: readonly ChartNote[] }) {
   const type: ChartType = CHART_TYPES.find((name) => name === props.type) ?? "bar";
   const labels = list(props.labels).map(text);
   const series = readSeries(props.series);
@@ -140,28 +167,47 @@ export function Chart({ props }: { props: Props }) {
     default: {
       // Stacking only means something for piles: bars and areas with several series.
       const stacked = props.stacked === true && type !== "line" && series.length > 1;
-      return <XYChart type={type} labels={labels} series={series} unit={unit} stacked={stacked} />;
+      return <XYChart type={type} labels={labels} series={series} unit={unit} stacked={stacked} notes={notes} />;
     }
   }
 }
 
-function XYChart({
+/** One panel of SmallMultiples: where it sits in the grid, and the scale every panel shares. */
+export interface PanelLayout {
+  /** The lowest and highest value of all panels, drawn on one scale. */
+  readonly low: number;
+  readonly high: number;
+  readonly plotHeight: number;
+  /** The y range frame: only on the grid's left column. */
+  readonly yAxis: boolean;
+  /** The x labels: only on panels with none under them. */
+  readonly xAxis: boolean;
+}
+
+export function XYChart({
   type,
   labels,
   series: given,
   unit,
   stacked,
+  notes = NO_NOTES,
+  panel,
 }: {
   type: "bar" | "line" | "area";
   labels: string[];
   series: Series[];
   unit: string | null;
   stacked: boolean;
+  notes?: readonly ChartNote[];
+  /** Drawn as a panel of SmallMultiples, always in the Tufte style. */
+  panel?: PanelLayout;
 }) {
   const [frame, width] = useWidth<HTMLDivElement>();
   const gradientId = useId();
   const [hover, setHover] = useState<number | null>(null);
-  const tufte = useTufteStyle();
+  const tufteSetting = useTufteStyle();
+  const tufte = panel !== undefined || tufteSetting;
+  const plotHeight = panel?.plotHeight ?? PLOT_HEIGHT;
   // Tufte: one series needs no color to tell it apart; its latest point keeps the accent.
   const series = tufte ? inkSingleSeries(given, type) : given;
 
@@ -180,8 +226,9 @@ function XYChart({
   if (count === 0 || values.length === 0) return NO_DATA;
 
   // Bars and areas always stand on zero; a line keeps zero unless its data sits far above it.
-  const dataHigh = Math.max(...values);
-  const dataLow = Math.min(...values);
+  // A panel is drawn on the scale all panels share, not its own.
+  const dataHigh = panel?.high ?? Math.max(...values);
+  const dataLow = panel?.low ?? Math.min(...values);
   const keepZero = type !== "line" || dataLow <= 0 || dataLow < dataHigh * 0.5;
   const span = (keepZero ? Math.max(dataHigh, 0) - Math.min(dataLow, 0) : dataHigh - dataLow) || Math.abs(dataHigh) || 1;
   const step = niceStep(span / 4);
@@ -194,7 +241,7 @@ function XYChart({
     ? rangeTicks(
         type === "line" ? dataLow : Math.min(dataLow, 0),
         type === "line" ? dataHigh : Math.max(dataHigh, 0),
-        (FRAME_LABEL_GAP * (ceiling - bottom)) / PLOT_HEIGHT,
+        (FRAME_LABEL_GAP * (ceiling - bottom)) / plotHeight,
       )
     : null;
   const tickLabels = (frameTicks ?? ticks).map((tick) =>
@@ -202,8 +249,8 @@ function XYChart({
   );
 
   const padLeft = Math.max(...tickLabels.map((label) => label.length)) * CHAR_WIDTH + (frameTicks === null ? 10 : FRAME_PAD);
-  const height = PAD_TOP + PLOT_HEIGHT + PAD_BOTTOM;
-  const y = (value: number) => PAD_TOP + ((ceiling - value) / (ceiling - bottom)) * PLOT_HEIGHT;
+  const height = PAD_TOP + plotHeight + PAD_BOTTOM;
+  const y = (value: number) => PAD_TOP + ((ceiling - value) / (ceiling - bottom)) * plotHeight;
   const zero = y(Math.min(Math.max(0, bottom), ceiling));
   /** Where series `seriesIndex` ends: its last value's position, and how high its name sits there. */
   const end = (seriesIndex: number): SeriesEnd | null => {
@@ -216,7 +263,7 @@ function XYChart({
   // Tufte: several lines or areas are named at their ends instead of in a legend, when the names fit.
   const direct =
     tufte && type !== "bar"
-      ? directLabels(series.map((_, index) => end(index)), series, width, PAD_TOP, PAD_TOP + PLOT_HEIGHT)
+      ? directLabels(series.map((_, index) => end(index)), series, width, PAD_TOP, PAD_TOP + plotHeight)
       : null;
   const padRight = direct === null ? PAD_RIGHT : Math.max(PAD_RIGHT, direct.padRight(width - padLeft, count));
   const plotWidth = Math.max(1, width - padLeft - padRight);
@@ -235,6 +282,70 @@ function XYChart({
   const gap = columns > 1 ? 3 : 0;
   const groupWidth = Math.min(band * 0.72, MAX_BAR_WIDTH * columns + gap * (columns - 1));
   const barWidth = (groupWidth - gap * (columns - 1)) / columns;
+
+  /** Where a note points: its series' mark at its label, or the highest mark there. */
+  const noteAnchor = (note: ChartNote): { x: number; y: number } | null => {
+    const marks = (note.series === null ? series.map((_, seriesIndex) => seriesIndex) : [note.series]).flatMap((seriesIndex) => {
+      const value = top(seriesIndex, note.index);
+      return value === null ? [] : [{ seriesIndex, value }];
+    });
+    if (marks.length === 0) return null;
+    const highest = marks.reduce((best, mark) => (mark.value > best.value ? mark : best));
+    const x =
+      type === "bar" && segments === null
+        ? center(note.index) - groupWidth / 2 + highest.seriesIndex * (barWidth + gap) + barWidth / 2
+        : center(note.index);
+    return { x, y: y(highest.value) };
+  };
+
+  /**
+   * What is drawn between `from` and `to` (pixels across), as vertical
+   * extents: each bar column there from its top to the baseline, and each
+   * line from its lowest to its highest point over the span (straight between
+   * points; the smooth curve never overshoots them).
+   */
+  const dataSpans = (from: number, to: number): [number, number][] => {
+    if (type === "bar") {
+      return Array.from({ length: count }, (_, index) => index)
+        .filter((index) => center(index) + groupWidth / 2 > from && center(index) - groupWidth / 2 < to)
+        .flatMap((index) => {
+          const tops = series.flatMap((_, seriesIndex) => {
+            const value = top(seriesIndex, index);
+            return value === null ? [] : [y(value)];
+          });
+          return tops.length === 0 ? [] : [[Math.min(...tops, zero), Math.max(...tops, zero)] as [number, number]];
+        });
+    }
+    return series.flatMap((_, seriesIndex) => {
+      const at = (x: number): number | null => {
+        const position = Math.min(count - 1, Math.max(0, (x - padLeft) / band - 0.5));
+        const lower = top(seriesIndex, Math.floor(position));
+        const upper = top(seriesIndex, Math.ceil(position));
+        if (lower === null || upper === null) return null;
+        return y(lower + (upper - lower) * (position - Math.floor(position)));
+      };
+      const xs = [from, to, ...Array.from({ length: count }, (_, index) => center(index)).filter((x) => x > from && x < to)];
+      const ys = xs.flatMap((x) => {
+        const value = at(x);
+        return value === null ? [] : [value];
+      });
+      return ys.length === 0 ? [] : [[Math.min(...ys), Math.max(...ys)] as [number, number]];
+    });
+  };
+  // Notes sit above the data they cross; the chart grows by only as much as the highest of them needs.
+  const noteLayout =
+    notes.length === 0
+      ? null
+      : layoutNotes(notes, noteAnchor, dataSpans, {
+          left: padLeft,
+          // Clear of the names at the lines' ends and the markers before them, when there are any.
+          right:
+            direct === null
+              ? width - padRight
+              : Math.min(...direct.places.flatMap((place) => (place === null ? [] : [center(place.index)]))) - 6,
+          bottom: PAD_TOP + plotHeight,
+        });
+  const headroom = noteLayout?.headroom ?? 0;
 
   const tooltipX = hover === null ? 0 : center(hover);
   const hoverTotal =
@@ -336,11 +447,19 @@ function XYChart({
       <div
         ref={frame}
         className="relative w-full min-w-0"
-        style={{ height }}
+        style={{ height: height + headroom }}
         onPointerLeave={mouseLeave(() => setHover(null))}
       >
         {width === 0 ? null : (
-          <svg width={width} height={height} role="img" aria-label={summary} className="block overflow-visible">
+          <svg
+            width={width}
+            height={height + headroom}
+            // Notes above the plot: the drawing moves down by the room they need.
+            viewBox={headroom > 0 ? `0 ${-headroom} ${width} ${height + headroom}` : undefined}
+            role="img"
+            aria-label={summary}
+            className="block overflow-visible"
+          >
             {type === "area" && segments === null ? (
               <defs>
                 {series.map((entry, seriesIndex) => (
@@ -378,12 +497,14 @@ function XYChart({
                 {bottom <= 0 && ceiling >= 0 && !(xFrame !== null && bottom === 0) ? (
                   <ZeroLine x1={padLeft} x2={width - padRight} y={zero} />
                 ) : null}
-                <YRangeFrame left={padLeft} ticks={frameTicks} labels={tickLabels} y={y} />
-                {xFrame === null ? null : <XRangeFrame bottom={PAD_TOP + PLOT_HEIGHT} xs={xFrame.map(center)} />}
+                {panel?.yAxis === false ? null : <YRangeFrame left={padLeft} ticks={frameTicks} labels={tickLabels} y={y} />}
+                {xFrame === null || panel?.xAxis === false ? null : (
+                  <XRangeFrame bottom={PAD_TOP + plotHeight} xs={xFrame.map(center)} />
+                )}
               </>
             )}
             {labels.map((label, index) =>
-              (xFrame === null ? index % labelEvery === 0 : xFrame.includes(index)) ? (
+              panel?.xAxis !== false && (xFrame === null ? index % labelEvery === 0 : xFrame.includes(index)) ? (
                 <text
                   key={index}
                   x={center(index)}
@@ -405,7 +526,7 @@ function XYChart({
                 x1={tooltipX}
                 x2={tooltipX}
                 y1={PAD_TOP}
-                y2={PAD_TOP + PLOT_HEIGHT}
+                y2={PAD_TOP + plotHeight}
                 stroke="var(--muted-foreground)"
                 strokeOpacity={0.35}
               />
@@ -431,6 +552,7 @@ function XYChart({
               : null}
 
             {direct === null ? null : <DirectLabels places={direct.places} series={series} x={center} />}
+            {noteLayout === null ? null : <ChartNotes placed={noteLayout.placed} />}
 
             {/* Hover targets: one transparent column per label. */}
             {Array.from({ length: count }, (_, index) => (
@@ -439,7 +561,7 @@ function XYChart({
                 x={padLeft + band * index}
                 y={PAD_TOP}
                 width={band}
-                height={PLOT_HEIGHT}
+                height={plotHeight}
                 fill="transparent"
                 onPointerEnter={() => setHover(index)}
               />

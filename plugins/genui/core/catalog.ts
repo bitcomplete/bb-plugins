@@ -55,12 +55,20 @@ export interface ParamSpec {
    * line, for every component that takes it (`source:`).
    */
   readonly unlisted?: true;
+  /**
+   * Taught only by the Tufte style section and ui_examples (instructions.ts):
+   * left out of the reference every session gets, so sessions with Tufte
+   * style off pay nothing for it. Accepted and drawn whatever the setting.
+   */
+  readonly tufte?: true;
 }
 
 export interface ComponentSpec {
   readonly params: readonly ParamSpec[];
   /** Guidance for the agent instructions, only where the signature alone would mislead. */
   readonly summary?: string;
+  /** A whole component taught only by the Tufte style section and ui_examples (see ParamSpec.tufte). */
+  readonly tufte?: true;
 }
 
 /** Instruction-prompt grouping; one line per group. */
@@ -175,6 +183,7 @@ export const COMPONENTS = {
       { name: "unit", kind: "string", optional: true },
       { name: "stacked", kind: "boolean", optional: true },
       source,
+      { name: "notes", kind: "list", optional: true, tufte: true },
     ],
     summary: "series: numbers or {name: numbers | {values, tone}}; labels: scatter x values, histogram bin edges or []; heatmap: series = rows",
   },
@@ -670,8 +679,9 @@ export const COMPONENTS = {
 export type ComponentName = keyof typeof COMPONENTS;
 
 /** `Name(a, b?, $state, kind:x|y?)`: how the reference and the gallery write a component's or action's call. */
-export function callSignature(name: string, spec: ComponentSpec): string {
-  const params = spec.params.filter((param) => param.legacy !== true && param.unlisted !== true).map((param) => {
+export function callSignature(name: string, spec: ComponentSpec, tufte = false): string {
+  const shown = (param: ParamSpec) => param.legacy !== true && param.unlisted !== true && (tufte || param.tufte !== true);
+  const params = spec.params.filter(shown).map((param) => {
     let base = param.kind === "binding" ? `$${param.name}` : param.name;
     // Tones are listed once in the reference header; other enums inline their values.
     if (param.kind === "enum" && param.name !== "tone") {
@@ -682,10 +692,10 @@ export function callSignature(name: string, spec: ComponentSpec): string {
   return `${name}(${params.join(", ")})`;
 }
 
-/** `Sig: summary`, as the reference lists a component. */
-export function componentSignature(name: ComponentName): string {
+/** `Sig: summary`, as the reference lists a component; `tufte` adds the params only Tufte style teaches. */
+export function componentSignature(name: ComponentName, tufte = false): string {
   const spec: ComponentSpec = COMPONENTS[name];
-  const sig = callSignature(name, spec);
+  const sig = callSignature(name, spec, tufte);
   return spec.summary === undefined ? sig : `${sig}: ${spec.summary}`;
 }
 

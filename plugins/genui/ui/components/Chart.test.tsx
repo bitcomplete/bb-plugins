@@ -271,3 +271,69 @@ describe("the Tufte style setting", () => {
     expect(localStorage.getItem("bb.genui.tufteStyleOff")).toBeNull();
   });
 });
+
+describe("notes on a chart", () => {
+  /** Each note's and each direct label's text box, from where it is drawn. */
+  const boxes = (markup: string, selector: string) => {
+    const holder = document.createElement("div");
+    holder.innerHTML = markup;
+    return [...holder.querySelectorAll<SVGTextElement>(selector)].map((text) => {
+      const width = (text.textContent ?? "").length * 6.2;
+      const x = Number(text.getAttribute("x"));
+      // Notes are centred on x; direct labels start at it.
+      const left = text.getAttribute("text-anchor") === "middle" ? x - width / 2 : x;
+      return { text: text.textContent, left, right: left + width, y: Number(text.getAttribute("y")) };
+    });
+  };
+  const overlap = (a: { left: number; right: number; y: number }, b: { left: number; right: number; y: number }) =>
+    a.left < b.right && b.left < a.right && Math.abs(a.y - b.y) < 12;
+
+  // A note is for the reader at the point: on the chart, and never on top of another word.
+  it("sit by their points, clear of each other and of the names at the lines' ends", async () => {
+    for (const name of ["Chart-notes", "Chart-notes-crowded"]) {
+      const markup = await draw(await readGallerySpec(`${name}.ui`), true);
+      const notes = boxes(markup, 'text.fill-foreground[text-anchor="middle"]');
+      const words = [...notes, ...boxes(markup, "svg text.font-medium")];
+      expect(notes.length, name).toBeGreaterThanOrEqual(3);
+      words.forEach((a, i) => words.slice(i + 1).forEach((b) => expect(overlap(a, b), `${name}: ${a.text} / ${b.text}`).toBe(false)));
+    }
+  });
+
+  it("are drawn with the Tufte style off too", async () => {
+    const markup = await draw(await readGallerySpec("Chart-notes.ui"), false);
+    expect(boxes(markup, 'text.fill-foreground[text-anchor="middle"]').map((note) => note.text)).toEqual(["v2 launch", "3 h outage", "App Store feature"]);
+  });
+
+  it("that can't be placed leave the chart as it is and say why under it", async () => {
+    const plain = await draw(`Chart("line", ["a", "b"], [1, 2])`, true);
+    const wrong = await draw(`Chart("line", ["a", "b"], [1, 2], notes: [{at: "c", text: "x"}])`, true);
+    expect(wrong).toContain(plain);
+    expect(wrong).toContain('Chart note at "c": not one of the labels');
+  });
+});
+
+describe("room for notes", () => {
+  const svg = (markup: string) => {
+    const holder = document.createElement("div");
+    holder.innerHTML = markup;
+    return holder.querySelector("svg")!;
+  };
+
+  // Empty room over the plot is ink-free but not free: it pushes the reply down for nothing.
+  it("is none when every note fits inside the plot clear of the data", async () => {
+    const plain = svg(await draw(`Chart("line", ["a", "b", "c", "d", "e"], [10, 2, 2, 2, 2])`, true));
+    const noted = svg(await draw(`Chart("line", ["a", "b", "c", "d", "e"], [10, 2, 2, 2, 2], notes: [{at: "d", text: "flat"}])`, true));
+    expect(noted.getAttribute("height")).toBe(plain.getAttribute("height"));
+    expect(noted.getAttribute("viewBox")).toBeNull();
+    expect(noted.textContent).toContain("flat");
+  });
+
+  it("is just the line a note on the highest mark needs", async () => {
+    const plain = Number(svg(await draw(`Chart("bar", ["a", "b"], [5, 20])`, true)).getAttribute("height"));
+    const noted = svg(await draw(`Chart("bar", ["a", "b"], [5, 20], notes: [{at: "b", text: "peak"}])`, true));
+    const room = Number(noted.getAttribute("height")) - plain;
+    expect(room).toBeGreaterThan(0);
+    expect(room).toBeLessThanOrEqual(20);
+    expect(noted.getAttribute("viewBox")).toBe(`0 ${-room} 560 ${plain + room}`);
+  });
+});

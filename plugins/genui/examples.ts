@@ -96,6 +96,7 @@ const SOURCES: Partial<Record<ComponentName, string>> = {
  * ui.scene and ui.shader these match.
  */
 const NOTES: Partial<Record<ComponentName, string>> = {
+  Chart: `notes: [{at, text, series?}] on line, area and bar charts: a few words (up to 48 characters) by the point they explain, joined to it by a hairline; at is a label, or a position from 0 when no label matches; series names one of several, else the note points at the highest mark there. Up to 8; neighbouring notes stack instead of overlapping.`,
   Scene: `Real 3D, y up, drawn on the GPU with depth, soft shadows from a key light, and bloom; the camera frames your geometry and the reader drags to orbit (wheel or pinch zooms).
 Scene(objects, height?: px = 320 (120–720), camera?: {yaw = 0.6, pitch = 0.45, zoom = 1}, orbit?: true, spin?: turntable radians per second = 0, animate?: true when objects is a function).
 objects: a list of {shape, ...} records, or a function t => [...] (t in seconds) called every frame for motion; nested lists flatten and null/false drop out, so planets.map(...) and cond ? {...} : null work inside it. Unknown fields are errors.
@@ -165,7 +166,7 @@ export async function examplesReport(components: readonly string[]): Promise<{ o
     const source = SOURCES[component];
     sections.push(
       [
-        `## ${componentSignature(component)}`,
+        `## ${componentSignature(component, true)}`,
         ...(source === undefined ? [] : [`Save the data with: ${source}`]),
         ...(NOTES[component] === undefined ? [] : [NOTES[component]]),
         ...(described.length > 0 ? described : ["No example yet."]),

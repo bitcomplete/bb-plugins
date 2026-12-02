@@ -90,6 +90,7 @@ import {
   type ThreadsView,
 } from "./project";
 import { previewText, threadActivityLabel } from "./thread-activity";
+import { readChartNotes } from "./tufte";
 import { commonDirectory, displayPath, formatDuration, readTestRun, stripAnsi } from "./test-results";
 import { firstError, foldRepeats, readLogs, LOG_LEVELS } from "./logs";
 import { frameRows, memberPlaces, readTrace, relationLabel, type TraceFrame } from "./stack-trace";
@@ -451,7 +452,23 @@ function block(node: UiNode): string {
   if (node.type === "Metric") return metricRun([node]);
   if (node.type !== "Table" && node.type !== "Chart") return blockBody(node);
   const caption = sourceCaption(node.props);
-  return paragraphs([blockBody(node), caption === null ? "" : sourceText(caption)]);
+  return paragraphs([blockBody(node), node.type === "Chart" ? chartNotes(node.props) : "", caption === null ? "" : sourceText(caption)]);
+}
+
+/** A Chart's notes under its table, `Notes: W4 · Web: launch; W6: price cut`; nothing without any. */
+function chartNotes(props: UiNode["props"]): string {
+  if (props.notes === undefined || props.notes === null) return "";
+  const labels = list(props.labels).map(inline);
+  const series = props.series;
+  const names = Array.isArray(series) ? [""] : isPlainObject(series) ? Object.keys(series) : [];
+  const lengths = Array.isArray(series) ? [series.length] : isPlainObject(series) ? Object.values(series).map((values) => list(fields(values, "values").values).length) : [];
+  const read = readChartNotes(props.notes, inline(props.type) || "bar", labels, names, Math.max(labels.length, ...lengths));
+  if (!read.ok) return `_(${read.error})_`;
+  const notes = read.value.map((note) => {
+    const at = [labels[note.index] ?? String(note.index), note.series === null || names[note.series] === "" ? "" : names[note.series]!];
+    return `${at.filter(Boolean).join(" · ")}: ${note.text}`;
+  });
+  return `Notes: ${notes.join("; ")}`;
 }
 
 function blockBody(node: UiNode): string {

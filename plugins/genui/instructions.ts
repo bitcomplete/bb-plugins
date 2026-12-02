@@ -28,6 +28,8 @@ function componentLines(groups: readonly ComponentGroup[]): string {
   const lines = new Map<ComponentGroup, string[]>(groups.map((group) => [group, []]));
   for (const name of Object.keys(COMPONENTS) as ComponentName[]) {
     const spec: ComponentSpec = COMPONENTS[name];
+    // Taught by the Tufte style section only, so sessions with it off pay nothing for them.
+    if (spec.tufte === true) continue;
     const brief = `${name}(${spec.params.filter((param) => !param.optional).map((param) => param.name).join(", ")}, …): ${spec.summary}`;
     lines.get(COMPONENTS[name].group)?.push(Object.hasOwn(BRIEF_GROUPS, COMPONENTS[name].group) ? brief : componentSignature(name));
   }

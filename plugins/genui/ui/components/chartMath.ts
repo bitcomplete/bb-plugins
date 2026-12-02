@@ -205,6 +205,87 @@ export function spreadLabels(targets: readonly number[], gap: number, min: numbe
   return positions;
 }
 
+/** A note's point, and how wide its text is. */
+export interface NoteAnchor {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+}
+
+/** Where a note's text is centred. */
+export interface NotePlace {
+  readonly x: number;
+  readonly y: number;
+}
+
+/**
+ * Where notes on a chart go: each `lift` above its point, moved up past any
+ * data its text would sit on (`dataSpans`: the vertical extent, in pixels, of
+ * each mark drawn between two x positions), and below its point when the top
+ * is too near; centred on the point but kept within `left`..`right` (so
+ * clear of names at the lines' ends). Notes whose texts would touch side by
+ * side are moved apart up and down as one run (spreadLabels), `gap` apart,
+ * within `top`..`bottom`. When a run can't fit, its last notes are left out
+ * (null) until it does: notes never overlap.
+ */
+export function placeNotes(
+  anchors: readonly NoteAnchor[],
+  bounds: {
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+    lift: number;
+    gap: number;
+    dataSpans?: (from: number, to: number) => readonly (readonly [top: number, bottom: number])[];
+  },
+): (NotePlace | null)[] {
+  const { left, right, top, bottom, lift, gap, dataSpans } = bounds;
+  /** Half a note's text height, and the air it keeps from data. */
+  const half = gap / 2 + 1;
+  const xs = anchors.map(({ x, width }) =>
+    width >= right - left ? (left + right) / 2 : Math.min(Math.max(x, left + width / 2), right - width / 2),
+  );
+  const wants = anchors.map(({ y, width }, index) => {
+    let want = y - lift;
+    const spans = dataSpans?.(xs[index]! - width / 2, xs[index]! + width / 2) ?? [];
+    // Up past whatever the text would sit on, until it sits on nothing; each step only goes up, so it ends.
+    for (let hit = spans.find(([from, to]) => from < want + half && to > want - half); hit !== undefined; ) {
+      want = hit[0] - lift;
+      hit = spans.find(([from, to]) => from < want + half && to > want - half);
+    }
+    return want < top ? y + lift : want;
+  });
+  // Runs of notes whose texts overlap side by side (with a little air), left to right.
+  const order = anchors.map((_, index) => index).sort((a, b) => xs[a]! - xs[b]! || a - b);
+  const runs: number[][] = [];
+  let reach = Number.NEGATIVE_INFINITY;
+  for (const index of order) {
+    const half = anchors[index]!.width / 2;
+    if (runs.length > 0 && xs[index]! - half < reach + 4) {
+      runs[runs.length - 1]!.push(index);
+      reach = Math.max(reach, xs[index]! + half);
+    } else {
+      runs.push([index]);
+      reach = xs[index]! + half;
+    }
+  }
+  const places: (NotePlace | null)[] = anchors.map(() => null);
+  for (const run of runs) {
+    // The notes given last give way first.
+    const kept = [...run].sort((a, b) => a - b);
+    for (;;) {
+      const spread = spreadLabels(kept.map((index) => wants[index]!), gap, top, bottom);
+      if (spread !== null) {
+        kept.forEach((index, k) => (places[index] = { x: xs[index]!, y: spread[k]! }));
+        break;
+      }
+      kept.pop();
+    }
+  }
+  return places;
+}
+
 /** `9:30` or `09:30:15` as minutes since midnight; else null. */
 function clockMinutes(label: string): number | null {
   const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(label.trim());
