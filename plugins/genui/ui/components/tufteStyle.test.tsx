@@ -13,6 +13,7 @@ import { loadGalleryFile, readGallerySpec } from "../../data-source";
 import { useBlockAnswerTarget, type AnswerTarget } from "../LiveUi";
 import { RenderNodes } from "../render";
 import { AnswersContext, UiRuntimeContext, type UiRuntime } from "../runtime";
+import { numberLike } from "./tufte";
 
 const settings = vi.hoisted(() => ({ values: undefined as Record<string, unknown> | undefined }));
 // BB draws icons and markdown; here each is an element naming what it would draw, in place.
@@ -29,6 +30,7 @@ const WIDTH = 560;
 
 /** Gallery examples of the components the setting restyles, and of those it was checked against and left alone. */
 const STYLED = [
+  "Sparkline",
   "Table",
   "Metric",
   "Card",
@@ -123,5 +125,102 @@ describe("components with the Tufte style setting off", () => {
     const markup = await drawExample(name, false);
     expect(markup).not.toBe("");
     await expect(markup).toMatchFileSnapshot(`./__snapshots__/style-off/${name}.html`);
+  });
+});
+
+/** `markup` as a detached element, to query. */
+function parse(markup: string): HTMLElement {
+  const holder = document.createElement("div");
+  holder.innerHTML = markup;
+  return holder;
+}
+
+describe("numberLike", () => {
+  // A column of numbers written as text must line its digits up like one of numbers.
+  it("reads numbers written as text, with a sign, currency, thousands or a short unit", () => {
+    for (const cell of [1204, "1,204", "18.2k", "−31%", "+50%", "$5", "210 ms", "6.8 GB", "~0 ms"]) {
+      expect(numberLike(cell), String(cell)).toBe(true);
+    }
+  });
+
+  it("leaves words and mixed text alone", () => {
+    for (const cell of ["Free", "n/a", "$5/mo", "3 weeks", "v1.2.3", "", null, Number.NaN]) {
+      expect(numberLike(cell), String(cell)).toBe(false);
+    }
+  });
+});
+
+describe("components with the Tufte style setting on", () => {
+  it("right-align numbers written as text in tables, in tabular figures", async () => {
+    // Sparkline.ui's p95 column holds "210 ms" and "43 ms".
+    const cells = (markup: string) => [...parse(markup).querySelectorAll("td:last-child")].map((cell) => cell.className);
+    expect(cells(await drawExample("Sparkline", false)).every((name) => !name.includes("text-right"))).toBe(true);
+    expect(cells(await drawExample("Sparkline", true)).every((name) => name.includes("text-right tabular-nums"))).toBe(true);
+  });
+
+  // A pill's wash is ink that says nothing the word and its dot don't.
+  it("draw badges without a pill, dotted only where the tone means something", async () => {
+    const off = parse(await drawExample("Table", false));
+    const on = parse(await drawExample("Table", true));
+    expect(off.querySelectorAll("td .rounded-full").length).toBe(3);
+    // Two good badges keep their dot; the neutral "n/a" loses it.
+    expect(on.querySelectorAll("td .rounded-full").length).toBe(2);
+    expect(on.querySelector('[class*="bg-success/12"]')).toBeNull();
+  });
+
+  it("draw a gauge as a bullet bar: no dial, the value and the range's ends as text", async () => {
+    const off = parse(await drawExample("Gauge", false));
+    const on = parse(await drawExample("Gauge", true));
+    expect(off.querySelectorAll("svg").length).toBe(3);
+    expect(on.querySelectorAll("svg").length).toBe(0);
+    const meters = [...on.querySelectorAll('[role="meter"]')];
+    expect(meters.map((meter) => meter.getAttribute("aria-valuenow"))).toEqual(["72", "6.8", "99.4"]);
+    expect(meters[2]!.textContent).toBe("Uptime %99.490100");
+  });
+
+  it("draw progress as the same thin bar on a faint range", async () => {
+    const on = parse(await drawExample("Progress", true));
+    expect([...on.querySelectorAll('[role="progressbar"]')].map((bar) => bar.textContent)).toEqual([
+      "Rows copied68%",
+      "Tables verified3/12",
+    ]);
+    expect(on.querySelector(".rounded-full")).toBeNull();
+  });
+
+  // The icon and the wash only repeated the tone; a rule in its color says it once.
+  it("draw callouts without a wash or an icon, the tone as a rule", async () => {
+    const on = parse(await drawExample("Callout", true));
+    expect(on.querySelector("[data-icon]")).toBeNull();
+    expect(on.querySelector('[class*="bg-warning"]')).toBeNull();
+    expect([...on.querySelectorAll('[role="note"]')].map((note) => note.className.match(/border-(warning|\[var)/)?.[1])).toEqual([
+      "warning",
+      "[var",
+    ]);
+  });
+
+  it("shade untoned parts of one whole in one hue, and keep tones that mean something", async () => {
+    const swatches = (markup: string) => [...parse(markup).querySelectorAll("li > span[aria-hidden]")].map((swatch) => (swatch as HTMLElement).style.background);
+    const plain = swatches(await drawExample("SegmentedBar", true));
+    expect(plain.slice(0, 3).every((color) => color.includes("--color-timeline-accent"))).toBe(true);
+    expect(new Set(plain.slice(0, 3)).size).toBe(3);
+    expect(swatches(await drawExample("SegmentedBar-status", true))).toEqual(swatches(await drawExample("SegmentedBar-status", false)));
+  });
+
+  it("draw list icons without a tile", async () => {
+    expect(await drawExample("List", false)).toContain("bg-surface-recessed");
+    const on = await drawExample("List", true);
+    expect(on).not.toContain("bg-surface-recessed");
+    expect(parse(on).querySelectorAll("[data-icon]").length).toBeGreaterThan(0);
+  });
+
+  it("title cards in plain type", async () => {
+    expect(parse(await drawExample("Card", false)).querySelector("h3")!.className).toContain("text-[15px] font-semibold");
+    expect(parse(await drawExample("Card", true)).querySelector("h3")!.className).toContain("text-sm font-medium");
+  });
+
+  // Success and warning hues mean good and bad everywhere else in a reply; in a treemap they only meant "another folder".
+  it("draw every treemap group in one hue", async () => {
+    expect(await drawExample("Treemap", false)).toContain("var(--success)");
+    expect(await drawExample("Treemap", true)).not.toContain("var(--success)");
   });
 });

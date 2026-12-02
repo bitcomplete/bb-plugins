@@ -1,14 +1,18 @@
-// The plugin's Tufte style setting, and what charts draw with it on: less
-// ink, after Edward Tufte. Line, area and bar charts get range frames instead
-// of gridlines, several lines are named at their ends instead of in a legend,
-// a pie becomes bars sorted by size, and one series is drawn in plain ink with
-// one accent. The arithmetic (frame ticks, label spreading) lives in
-// chartMath.ts; Chart.tsx asks useTufteStyle() and branches only where the
-// two styles differ, so with the setting off it draws exactly what it drew
-// before the setting existed.
+// The plugin's Tufte style setting, and what components draw with it on:
+// less ink, after Edward Tufte. Line, area and bar charts get range frames
+// instead of gridlines, several lines are named at their ends instead of in a
+// legend, a pie becomes bars sorted by size, and one series is drawn in plain
+// ink with one accent. Beyond charts, gauges and progress become bullet bars,
+// and tables, badges, callouts, cards, lists, segmented bars and treemaps drop
+// washes, tiles and hues that only decorated. The arithmetic (frame ticks,
+// label spreading) lives in chartMath.ts; each component asks useTufteStyle()
+// and branches only where the two styles differ, so with the setting off it
+// draws exactly what it drew before the setting existed.
+import type { HTMLAttributes } from "react";
 import { useSettings } from "@get-bb/plugin-sdk/app";
+import { ACCENT, type Tone } from "../values";
 import type { STYLE_SETTINGS } from "../../server";
-import { AXIS_TEXT, CHAR_WIDTH, formatValue, GROW_STAGGER_STEPS, Marker, NO_DATA, PALETTE, type Series } from "./chartKit";
+import { AXIS_TEXT, CHAR_WIDTH, formatValue, GROW_STAGGER_STEPS, Marker, NO_DATA, PALETTE, TONE_STROKE, type Series } from "./chartKit";
 import { percentages, pieSlices, spreadLabels } from "./chartMath";
 import { CHART_DRAW_MS, useEntrance, type Entrance } from "./motion";
 
@@ -302,4 +306,83 @@ export function SparkExtremes({
       />
     ),
   );
+}
+
+// ── Beyond charts ────────────────────────────────────────────────────────
+
+/**
+ * A cell that reads as a number: `1,204`, `18.2k`, `−31%`, `$5`, `210 ms`.
+ * Tufte style right-aligns such columns in tabular figures, so their digits
+ * line up, as it already does for cells that are numbers.
+ */
+export function numberLike(cell: unknown): boolean {
+  if (typeof cell === "number") return Number.isFinite(cell);
+  return typeof cell === "string" && /^[+\-−~≈]?[$€£¥]?\d[\d,]*(\.\d+)?\s?(%|[a-zA-Z]{1,3})?$/.test(cell.trim());
+}
+
+const BULLET_GROW: Entrance = {
+  keyframes: [{ transform: "scaleX(0)" }, { transform: "scaleX(1)" }],
+  duration: CHART_DRAW_MS,
+};
+
+/** Ink for one measured value: its tone's color where the tone means something, else the foreground. */
+export function valueInk(toneName: Tone): string {
+  return toneName === "neutral" ? "var(--foreground)" : TONE_STROKE[toneName];
+}
+
+/**
+ * One value against its range, as a bullet bar (Stephen Few, after Tufte):
+ * a thin bar of ink over a faint band that is the range, the value printed
+ * beside the label, and the range's ends, when they say something, under the
+ * band. Gauge and Progress draw this in the Tufte style, instead of a dial
+ * and a track.
+ */
+export function BulletBar({
+  ratio,
+  color,
+  label,
+  readout,
+  ends,
+  meter,
+}: {
+  ratio: number;
+  color: string;
+  label: string | null;
+  readout: string;
+  ends: readonly [string, string] | null;
+  /** The role and aria attributes of what is measured, on the outer element. */
+  meter: HTMLAttributes<HTMLDivElement>;
+}) {
+  const fill = useEntrance<HTMLDivElement>(BULLET_GROW);
+  return (
+    <div {...meter} className="flex min-w-0 flex-col gap-1">
+      <div className="flex items-baseline justify-between gap-3 text-xs leading-4">
+        <span className="truncate text-muted-foreground">{label}</span>
+        <span className="shrink-0 font-medium tabular-nums text-foreground">{readout}</span>
+      </div>
+      <div aria-hidden className="relative h-2 w-full bg-muted">
+        <div
+          ref={fill}
+          className="absolute inset-y-[2.5px] left-0 origin-left transition-[width] duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none"
+          style={{ width: `${ratio * 100}%`, background: color }}
+        />
+      </div>
+      {ends === null ? null : (
+        <div aria-hidden className="flex justify-between text-[10.5px] leading-4 tabular-nums text-muted-foreground">
+          <span>{ends[0]}</span>
+          <span>{ends[1]}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Parts told apart only by position and their legend: shades of one hue,
+ * darkest first, instead of a hue each (Tufte: no rainbow where nothing is
+ * ranked or meant by the hue). `count` parts share the steps.
+ */
+export function oneHueShade(position: number, count: number): string {
+  const step = count > 1 ? Math.min(22, 70 / (count - 1)) : 0;
+  return `color-mix(in oklab, ${ACCENT} ${Math.round(100 - position * step)}%, var(--background))`;
 }

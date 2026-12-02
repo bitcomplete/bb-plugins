@@ -8,6 +8,7 @@ import { formatValue, mouseLeave, sliceColor, TONE_STROKE } from "./chartKit";
 import { dialPoint, intensity, percentages } from "./chartMath";
 import { ErrorLine } from "./display";
 import { CHART_DRAW_MS, useEntrance, type Entrance } from "./motion";
+import { BulletBar, oneHueShade, useTufteStyle, valueInk } from "./tufte";
 
 const DIAL_WIDTH = 200;
 const DIAL_STROKE = 14;
@@ -29,6 +30,7 @@ export function Gauge({ props }: { props: Props }) {
     keyframes: [{ strokeDasharray: "0 1" }, { strokeDasharray: `${ratio} 1` }],
     duration: CHART_DRAW_MS,
   });
+  const tufte = useTufteStyle();
   if (value === null) return <ErrorLine message="Gauge needs a number value" />;
   if (!(max > min)) return <ErrorLine message={`Gauge needs max above min (got ${formatNumber(min)} to ${formatNumber(max)})`} />;
   const label = optionalText(props.label);
@@ -37,6 +39,27 @@ export function Gauge({ props }: { props: Props }) {
   const [x1, y1] = dialPoint(DIAL_WIDTH / 2, DIAL_CENTER_Y, DIAL_RADIUS, 1);
   const arc = `M${x0},${y0} A${DIAL_RADIUS},${DIAL_RADIUS} 0 0 1 ${x1},${y1}`;
   const outside = value < min ? "below the range" : value > max ? "above the range" : "";
+  const meter = {
+    role: "meter",
+    "aria-label": label ?? "Gauge",
+    "aria-valuemin": min,
+    "aria-valuemax": max,
+    "aria-valuenow": Math.min(max, Math.max(min, value)),
+    "aria-valuetext": `${formatNumber(value)} on a scale from ${formatNumber(min)} to ${formatNumber(max)}${outside === "" ? "" : `, ${outside}`}`,
+  } as const;
+  // Tufte: a dial spends a half disc of ink on one number; a bullet bar reads the same at a fraction of it.
+  if (tufte) {
+    return (
+      <BulletBar
+        ratio={ratio}
+        color={valueInk(tone(props.tone))}
+        label={label}
+        readout={formatNumber(value)}
+        ends={[formatNumber(min), formatNumber(max)]}
+        meter={meter}
+      />
+    );
+  }
   return (
     <div
       role="meter"
@@ -93,8 +116,12 @@ interface Part {
   readonly color: string;
 }
 
-/** `{label, value, tone?}` parts with a number at or above zero; anything else is dropped. */
-function readParts(parts: readonly unknown[]): Part[] {
+/**
+ * `{label, value, tone?}` parts with a number at or above zero; anything else
+ * is dropped. Untoned parts take the palette, or in the Tufte style shades of
+ * one hue: their legend names them, and the hue would say nothing.
+ */
+function readParts(parts: readonly unknown[], tufte: boolean): Part[] {
   return parts.flatMap((part, position): Part[] => {
     if (!isObject(part)) return [];
     const value = finiteNumber(part.value);
@@ -104,7 +131,14 @@ function readParts(parts: readonly unknown[]): Part[] {
       {
         label: text(part.label) || `Part ${position + 1}`,
         value,
-        color: toneName === null ? sliceColor(position) : toneName === "neutral" ? NEUTRAL_PART : TONE_STROKE[toneName],
+        color:
+          toneName === null
+            ? tufte
+              ? oneHueShade(position, parts.length)
+              : sliceColor(position)
+            : toneName === "neutral"
+              ? NEUTRAL_PART
+              : TONE_STROKE[toneName],
       },
     ];
   });
@@ -114,8 +148,9 @@ function readParts(parts: readonly unknown[]): Part[] {
 export function SegmentedBar({ props }: { props: Props }) {
   const grow = useEntrance<HTMLDivElement>(GROW_X);
   const [hover, setHover] = useState<number | null>(null);
+  const tufte = useTufteStyle();
   const given = list(props.parts);
-  const parts = readParts(given);
+  const parts = readParts(given, tufte);
   if (parts.length === 0) {
     return given.length === 0 ? null : <ErrorLine message="SegmentedBar parts need {label, value} with a number of 0 or more" />;
   }
@@ -129,7 +164,8 @@ export function SegmentedBar({ props }: { props: Props }) {
         ref={grow}
         role="img"
         aria-label={summary}
-        className="flex h-2.5 w-full origin-left gap-[2px] overflow-hidden rounded-full bg-muted"
+        // Tufte: no track behind the parts, so the gaps between them are the page.
+        className={`flex h-2.5 w-full origin-left gap-[2px] overflow-hidden rounded-full${tufte ? "" : " bg-muted"}`}
       >
         {parts.map((part, index) =>
           part.value > 0 ? (
