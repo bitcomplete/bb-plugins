@@ -101,8 +101,13 @@ afterEach(() => {
 
 /** Gallery example `name`, drawn whole with the setting `tufteStyle`, as markup. */
 async function drawExample(name: string, tufteStyle: boolean): Promise<string> {
+  return drawSpec(await readGallerySpec(`${name}.ui`), tufteStyle);
+}
+
+/** `spec`, drawn whole with the setting `tufteStyle`, as markup. */
+async function drawSpec(spec: string, tufteStyle: boolean): Promise<string> {
   settings.values = { animations: true, tufteStyle };
-  const program = compile(await readGallerySpec(`${name}.ui`)).program!;
+  const program = compile(spec).program!;
   const data = new Map<string, LoadedData>();
   for (const request of collectLoads(program)) data.set(dataKey(request), await loadGalleryFile(request.path, request));
   const { roots } = evaluate(program, initialState(program, data), data);
@@ -119,6 +124,21 @@ async function drawExample(name: string, tufteStyle: boolean): Promise<string> {
   act(() => root.render(null));
   return markup;
 }
+
+/** Metric calls as agents write them without trend or vs; they must draw as they did, in either style. */
+const METRICS: Record<string, string> = {
+  "metric-plain": `Metric("Requests", "18.2k")`,
+  "metric-note-tone": `Metric("Errors", "0.02%", note: "vs 0.05% last week", tone: "good")`,
+  "metric-strip": `Row([Metric("p50", "120 ms"), Metric("p95", "310 ms", tone: "warn"), Metric("p99", "1.2 s", note: "3 slow calls", tone: "bad")])`,
+  "metric-sourced": `Metric("Revenue", "$1.2M", note: "Q3", source: "finance.csv")`,
+};
+
+describe("metrics written before trend and vs", () => {
+  it.each(Object.entries(METRICS))("draw %s exactly as before, in either style", async (name, spec) => {
+    await expect(await drawSpec(spec, false)).toMatchFileSnapshot(`./__snapshots__/metric/${name}-off.html`);
+    await expect(await drawSpec(spec, true)).toMatchFileSnapshot(`./__snapshots__/metric/${name}-on.html`);
+  });
+});
 
 describe("components with the Tufte style setting off", () => {
   it.each(STYLED)("draw %s exactly as before the setting", async (name) => {

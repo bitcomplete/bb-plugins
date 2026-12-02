@@ -109,6 +109,13 @@ describe("charts with the Tufte style setting off", () => {
   });
 });
 
+// Chart calls written before notes existed must draw as they did, in either style.
+describe("charts with the Tufte style setting on, without notes", () => {
+  it.each(CASES)("draw %s exactly as before notes", async (name, spec) => {
+    await expect(await draw(await spec(), true)).toMatchFileSnapshot(`./__snapshots__/charts-on/${name}.html`);
+  });
+});
+
 /** The text of every element `selector` matches in `markup`. */
 function texts(markup: string, selector: string): string[] {
   const holder = document.createElement("div");
