@@ -5,7 +5,7 @@
 // draw themselves, areas fade in, bars grow from the baseline and donuts sweep
 // round. The arithmetic (stacking, slices, rounding) lives in chartMath.ts,
 // the shared drawing pieces in chartKit.tsx, and the scatter, radar, funnel,
-// heatmap, histogram and box types in chartTypes.tsx. With the Tufte charts
+// heatmap, histogram and box types in chartTypes.tsx. With the Tufte style
 // setting on, line, area and bar charts trade their gridlines for range
 // frames and their legends for names at the lines' ends, and a pie is drawn
 // as sorted bars (tufte.tsx); each place that differs asks `tufte`.
@@ -56,7 +56,7 @@ import {
   type SeriesEnd,
   ShareBars,
   SparkExtremes,
-  useTufteCharts,
+  useTufteStyle,
   XRangeFrame,
   YRangeFrame,
   ZeroLine,
@@ -114,7 +114,7 @@ export function Chart({ props }: { props: Props }) {
   const labels = list(props.labels).map(text);
   const series = readSeries(props.series);
   const unit = optionalText(props.unit);
-  const tufte = useTufteCharts();
+  const tufte = useTufteStyle();
   switch (type) {
     case "pie":
       // A donut has one ring: the first series; any others are ignored. Tufte
@@ -161,7 +161,7 @@ function XYChart({
   const [frame, width] = useWidth<HTMLDivElement>();
   const gradientId = useId();
   const [hover, setHover] = useState<number | null>(null);
-  const tufte = useTufteCharts();
+  const tufte = useTufteStyle();
   // Tufte: one series needs no color to tell it apart; its latest point keeps the accent.
   const series = tufte ? inkSingleSeries(given, type) : given;
 
@@ -590,7 +590,7 @@ const SPARK_PAD = 2.5;
 
 /** A word-sized trend line: the shape of `values`, the latest one dotted. */
 export function Sparkline({ props }: { props: Props }) {
-  const tufte = useTufteCharts();
+  const tufte = useTufteStyle();
   const values = list(props.values).flatMap((value) => {
     const number = finiteNumber(value);
     return number === null ? [] : [number];

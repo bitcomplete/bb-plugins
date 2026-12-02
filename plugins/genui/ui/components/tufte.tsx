@@ -1,25 +1,25 @@
-// The plugin's Tufte charts setting, and what charts draw with it on: less
+// The plugin's Tufte style setting, and what charts draw with it on: less
 // ink, after Edward Tufte. Line, area and bar charts get range frames instead
 // of gridlines, several lines are named at their ends instead of in a legend,
 // a pie becomes bars sorted by size, and one series is drawn in plain ink with
 // one accent. The arithmetic (frame ticks, label spreading) lives in
-// chartMath.ts; Chart.tsx asks useTufteCharts() and branches only where the
+// chartMath.ts; Chart.tsx asks useTufteStyle() and branches only where the
 // two styles differ, so with the setting off it draws exactly what it drew
 // before the setting existed.
 import { useSettings } from "@get-bb/plugin-sdk/app";
-import type { CHART_SETTINGS } from "../../server";
+import type { STYLE_SETTINGS } from "../../server";
 import { AXIS_TEXT, CHAR_WIDTH, formatValue, GROW_STAGGER_STEPS, Marker, NO_DATA, PALETTE, type Series } from "./chartKit";
 import { percentages, pieSlices, spreadLabels } from "./chartMath";
 import { CHART_DRAW_MS, useEntrance, type Entrance } from "./motion";
 
-const TUFTE_CHARTS: keyof typeof CHART_SETTINGS = "tufteCharts";
+const TUFTE_STYLE: keyof typeof STYLE_SETTINGS = "tufteStyle";
 /**
- * The Tufte charts setting turned off, as a chart last read it. Kept in
+ * The Tufte style setting turned off, as a component last read it. Kept in
  * localStorage too, like the Animations setting (motion.ts): BB answers
  * useSettings after the first blocks of a fresh page have mounted, and they
  * would draw in the style the user turned off, then jump.
  */
-const TUFTE_OFF_STORAGE = "bb.genui.tufteChartsOff";
+const TUFTE_OFF_STORAGE = "bb.genui.tufteStyleOff";
 let tufteOff = readTufteOff();
 
 function readTufteOff(): boolean {
@@ -37,14 +37,14 @@ function rememberTufteOff(off: boolean): void {
     if (off) localStorage.setItem(TUFTE_OFF_STORAGE, "1");
     else localStorage.removeItem(TUFTE_OFF_STORAGE);
   } catch {
-    // Storage unavailable: a fresh page draws Tufte charts until BB answers.
+    // Storage unavailable: a fresh page draws in the Tufte style until BB answers.
   }
 }
 
-/** Whether charts draw in the Tufte style: the setting, on unless the user turned it off. */
-export function useTufteCharts(): boolean {
+/** Whether to draw in the Tufte style: the setting, on unless the user turned it off. */
+export function useTufteStyle(): boolean {
   const { values } = useSettings();
-  if (values !== undefined) rememberTufteOff(values[TUFTE_CHARTS] === false);
+  if (values !== undefined) rememberTufteOff(values[TUFTE_STYLE] === false);
   return !tufteOff;
 }
 

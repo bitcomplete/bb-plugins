@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- **Tufte charts**, a setting that is on by default, draws charts with less ink, after Edward Tufte. Line, area and bar charts get range frames instead of gridlines: an axis only as long as the data, labeled at its ends and at a round value or two between. A chart with two to six lines names each line at its end instead of in a legend. A pie is drawn as bars sorted by size, each with its share. A single series is drawn in ink with one accent on its latest point, and sparklines ring their lowest and highest points. Turn it off (`bb plugin config genui set tufteCharts false`) to draw charts exactly as before.
+- **Tufte style**, a setting that is on by default, draws charts with less ink, after Edward Tufte. Line, area and bar charts get range frames instead of gridlines: an axis only as long as the data, labeled at its ends and at a round value or two between. A chart with two to six lines names each line at its end instead of in a legend. A pie is drawn as bars sorted by size, each with its share. A single series is drawn in ink with one accent on its latest point, and sparklines ring their lowest and highest points. Turn it off (`bb plugin config genui set tufteStyle false`) to draw charts exactly as before.
 - Agents are told to show shares as a SegmentedBar or a sorted bar instead of a pie, and many series as a Grid of small Charts.
 
 ### Fixed

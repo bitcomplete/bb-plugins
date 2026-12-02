@@ -4,12 +4,12 @@ import { AGENT_INSTRUCTIONS, AGENT_INSTRUCTIONS_WEB_OFF, CODE_WORK_INSTRUCTIONS,
 import plugin from "./server";
 
 describe("the plugin's settings", () => {
-  it("lists Animations, Tufte charts, Automatic UI instructions, and Web lookups on by default", async () => {
+  it("lists Animations, Tufte style, Automatic UI instructions, and Web lookups on by default", async () => {
     const host = createFakePluginHost({ pluginId: "genui" });
     await plugin(host.bb);
     expect(host.harness.registrations.settingsDescriptors).toMatchObject({
       animations: { type: "boolean", label: "Animations", default: true },
-      tufteCharts: { type: "boolean", label: "Tufte charts", default: true },
+      tufteStyle: { type: "boolean", label: "Tufte style", default: true },
       automaticInstructions: { type: "boolean", label: "Automatic UI instructions", default: true },
       webLookups: { type: "boolean", label: "Web lookups", default: true },
     });

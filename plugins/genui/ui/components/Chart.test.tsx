@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// The Tufte charts setting. Off, every chart must draw byte for byte what it
+// The Tufte style setting. Off, every chart must draw byte for byte what it
 // drew before the setting existed: the files under __snapshots__/charts-off
 // were written by the renderer as it was then, so any change that leaks past
 // the setting fails here. On, the charts must actually shed the ink the
@@ -13,7 +13,7 @@ import type { UiNode } from "../../core/types";
 import { loadGalleryFile, readGallerySpec } from "../../data-source";
 import { ACCENT } from "../values";
 import { Chart, Sparkline } from "./Chart";
-import { useTufteCharts } from "./tufte";
+import { useTufteStyle } from "./tufte";
 
 const settings = vi.hoisted(() => ({ values: undefined as Record<string, unknown> | undefined }));
 vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({
@@ -84,9 +84,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** Each chart in `spec`, drawn alone with the setting `tufteCharts`, as markup. */
-async function draw(spec: string, tufteCharts: boolean): Promise<string> {
-  settings.values = { animations: true, tufteCharts };
+/** Each chart in `spec`, drawn alone with the setting `tufteStyle`, as markup. */
+async function draw(spec: string, tufteStyle: boolean): Promise<string> {
+  settings.values = { animations: true, tufteStyle };
   const drawn: string[] = [];
   for (const node of await nodesOf(spec)) {
     act(() => root.render(node.type === "Chart" ? <Chart props={node.props} /> : <Sparkline props={node.props} />));
@@ -101,7 +101,7 @@ const CASES: [string, () => Promise<string>][] = [
   ...Object.entries(EXTRA).map(([name, spec]): [string, () => Promise<string>] => [name, async () => spec]),
 ];
 
-describe("charts with the Tufte charts setting off", () => {
+describe("charts with the Tufte style setting off", () => {
   it.each(CASES)("draw %s exactly as before the setting", async (name, spec) => {
     const markup = await draw(await spec(), false);
     expect(markup).not.toBe("");
@@ -116,7 +116,7 @@ function texts(markup: string, selector: string): string[] {
   return [...holder.querySelectorAll(selector)].map((element) => element.textContent ?? "");
 }
 
-describe("charts with the Tufte charts setting on", () => {
+describe("charts with the Tufte style setting on", () => {
   const spec = (name: string) => CASES.find(([found]) => found === name)![1]();
 
   // Gridlines are ink that never changes with the data; the frame's length is itself a reading.
@@ -148,7 +148,7 @@ describe("charts with the Tufte charts setting on", () => {
   });
 });
 
-describe("several lines with the Tufte charts setting on", () => {
+describe("several lines with the Tufte style setting on", () => {
   const spec = (name: string) => CASES.find(([found]) => found === name)![1]();
   /** Names drawn inside the chart, beside the data. */
   const direct = (markup: string) => texts(markup, "svg text.font-medium");
@@ -183,7 +183,7 @@ describe("several lines with the Tufte charts setting on", () => {
   });
 });
 
-describe("a pie with the Tufte charts setting on", () => {
+describe("a pie with the Tufte style setting on", () => {
   const spec = (name: string) => CASES.find(([found]) => found === name)![1]();
   /** Each bar's row as read: name, share, value. */
   const rows = (markup: string) => texts(markup, "li");
@@ -201,7 +201,7 @@ describe("a pie with the Tufte charts setting on", () => {
   });
 });
 
-describe("color with the Tufte charts setting on", () => {
+describe("color with the Tufte style setting on", () => {
   const spec = (name: string) => CASES.find(([found]) => found === name)![1]();
   /** The colors the chart's lines are stroked with and its marks filled with. */
   const inks = (markup: string) => {
@@ -243,9 +243,9 @@ describe("color with the Tufte charts setting on", () => {
   });
 });
 
-describe("the Tufte charts setting", () => {
+describe("the Tufte style setting", () => {
   function Probe() {
-    return <p>{String(useTufteCharts())}</p>;
+    return <p>{String(useTufteStyle())}</p>;
   }
   const read = (values: Record<string, unknown> | undefined) => {
     settings.values = values;
@@ -257,10 +257,10 @@ describe("the Tufte charts setting", () => {
   it("is on by default and remembers being turned off until BB answers", () => {
     localStorage.clear();
     expect(read({ animations: true })).toBe("true");
-    expect(read({ tufteCharts: false })).toBe("false");
-    expect(localStorage.getItem("bb.genui.tufteChartsOff")).toBe("1");
+    expect(read({ tufteStyle: false })).toBe("false");
+    expect(localStorage.getItem("bb.genui.tufteStyleOff")).toBe("1");
     expect(read(undefined)).toBe("false");
-    expect(read({ tufteCharts: true })).toBe("true");
-    expect(localStorage.getItem("bb.genui.tufteChartsOff")).toBeNull();
+    expect(read({ tufteStyle: true })).toBe("true");
+    expect(localStorage.getItem("bb.genui.tufteStyleOff")).toBeNull();
   });
 });

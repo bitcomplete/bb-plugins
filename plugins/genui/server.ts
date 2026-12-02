@@ -16,7 +16,7 @@
 //   Changes, Commits, PullRequest and Threads, and keeps what Changes and
 //   Commits first showed per reply block; and its project's environments
 //   (project/environments.ts) for Environments,
-// - declares the `animations` and `tufteCharts` settings, which only the
+// - declares the `animations` and `tufteStyle` settings, which only the
 //   page reads.
 import { cliCommand, defineCli, defineRpcContract, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -75,12 +75,12 @@ export const MOTION_SETTINGS = {
 } as const;
 
 /** Declared here so BB lists it; the page reads it (ui/components/tufte.tsx). */
-export const CHART_SETTINGS = {
-  tufteCharts: {
+export const STYLE_SETTINGS = {
+  tufteStyle: {
     type: "boolean",
-    label: "Tufte charts",
+    label: "Tufte style",
     description:
-      "Draws charts with less ink, after Edward Tufte: line, area and bar charts get range frames (an axis only as long as the data, with a few ticks) instead of gridlines, the lines of a chart with several series are named at their ends instead of in a legend, a pie is drawn as bars sorted by size, and a chart with one series is drawn in plain ink with one accent. Off, charts are drawn as before.",
+      "Shows data with less ink, after Edward Tufte. Charts get range frames (an axis only as long as the data) instead of gridlines, lines are named at their ends instead of in a legend, a pie becomes bars sorted by size, and one series is drawn in plain ink. Tables, metrics, cards and meters drop fills, boxes and decorative icons, and keep colour only where it means something. Agents are also asked to put every number in context, label graphics directly and prefer small multiples to one crowded chart. Off, everything looks as before and agents get no style guidance.",
     default: true,
   },
 } as const;
@@ -248,7 +248,7 @@ export const rpcContract = defineRpcContract({
 export default async function plugin(bb: BbPluginApi) {
   const web = createWebLookups(bb);
   bb.settings.define(MOTION_SETTINGS);
-  bb.settings.define(CHART_SETTINGS);
+  bb.settings.define(STYLE_SETTINGS);
   const instructionSettings = bb.settings.define(INSTRUCTION_SETTINGS);
   let automaticInstructions: boolean = (await instructionSettings.get()).automaticInstructions;
   instructionSettings.onChange((next) => {
