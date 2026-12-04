@@ -57,10 +57,11 @@ type fakeSlackCode struct {
 }
 
 type slackMessage struct {
-	Channel  string `json:"channel"`
-	ThreadTS string `json:"thread_ts"`
-	Text     string `json:"text"`
-	Blocks   any    `json:"blocks"`
+	Channel        string `json:"channel"`
+	ThreadTS       string `json:"thread_ts"`
+	Text           string `json:"text"`
+	Blocks         any    `json:"blocks"`
+	ReplyBroadcast any    `json:"reply_broadcast"`
 }
 
 // slackEphemeral records one chat.postEphemeral call.
@@ -135,6 +136,14 @@ type fakeSlack struct {
 	replyPageSize int
 	replyRequests int
 	replyForms    []url.Values
+	// history is what conversations.history answers, keyed by channel;
+	// historyError, when set, is the Slack error code it answers instead;
+	// historyRequests counts the calls and historyForms records each call's
+	// arguments. Only a bot token may read it.
+	history         map[string][]map[string]any
+	historyError    string
+	historyRequests int
+	historyForms    []url.Values
 	// joins records every conversations.join form; joinError is what the
 	// next join answers (the Slack error code), "" for success. Only a bot
 	// token may join.
@@ -213,6 +222,7 @@ func newFakeSlack() *fakeSlack {
 		fileBodies:   map[string][]byte{},
 		fileMimes:    map[string]string{},
 		replies:      map[string][]map[string]any{},
+		history:      map[string][]map[string]any{},
 	}
 }
 
@@ -517,6 +527,35 @@ func (f *fakeSlack) dispatch(w http.ResponseWriter, r *http.Request, path, token
 			link = "https://example.slack.com/archives/" + str(m, "channel") + "/p" + strings.ReplaceAll(str(m, "message_ts"), ".", "")
 		}
 		fmt.Fprintf(w, `{"ok":true,"permalink":%q}`, link)
+	case "conversations.history":
+		if token != f.botToken {
+			fmt.Fprint(w, `{"ok":false,"error":"invalid_auth"}`)
+			return
+		}
+		m := readForm()
+		f.mu.Lock()
+		f.historyRequests++
+		f.historyForms = append(f.historyForms, r.PostForm)
+		msgs := f.history[str(m, "channel")]
+		code := f.historyError
+		f.mu.Unlock()
+		if code != "" {
+			fmt.Fprintf(w, `{"ok":false,"error":%q}`, code)
+			return
+		}
+		limit := 0
+		if l := str(m, "limit"); l != "" {
+			if n, err := strconv.Atoi(l); err == nil {
+				limit = n
+			}
+		}
+		if limit > 0 && limit < len(msgs) {
+			msgs = msgs[:limit]
+		}
+		if msgs == nil {
+			msgs = []map[string]any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "messages": msgs})
 	case "conversations.info":
 		if token != f.botToken {
 			fmt.Fprint(w, `{"ok":false,"error":"invalid_auth"}`)
@@ -685,7 +724,7 @@ func (f *fakeSlack) dispatch(w http.ResponseWriter, r *http.Request, path, token
 		f.mu.Lock()
 		f.messageTS++
 		ts := fmt.Sprintf("%d.000000", f.messageTS)
-		f.messages = append(f.messages, slackMessage{Channel: str(m, "channel"), ThreadTS: str(m, "thread_ts"), Text: str(m, "text"), Blocks: m["blocks"]})
+		f.messages = append(f.messages, slackMessage{Channel: str(m, "channel"), ThreadTS: str(m, "thread_ts"), Text: str(m, "text"), Blocks: m["blocks"], ReplyBroadcast: m["reply_broadcast"]})
 		f.mu.Unlock()
 		fmt.Fprintf(w, `{"ok":true,"ts":%q}`, ts)
 	case "chat.postEphemeral":
@@ -3382,6 +3421,171 @@ func TestSlackEphemeral(t *testing.T) {
 	f.api.mu.Unlock()
 	if ep.Channel != "C-1" || ep.User != "U-alice" || ep.Text != "Which project?" || ep.Blocks == nil {
 		t.Fatalf("posted %+v", ep)
+	}
+}
+
+// TestSlackAlertChannelDisabled pins that an empty allow-list disables both
+// alert-channel endpoints with 404 not-enabled, before any identity check
+// and with no Slack call.
+func TestSlackAlertChannelDisabled(t *testing.T) {
+	f := newSlackFixture(t)
+	alice, _ := f.pod(f.api.accessFor(fakeSlackUser{ID: "U-alice", TeamID: slackTeam, Name: "Alice"}))
+	if code, body := f.get("/v1/slack/alert-channel/history?connection=" + alice + "&channel=C-1"); code != http.StatusNotFound || !strings.Contains(string(body), "not-enabled") {
+		t.Fatalf("disabled history: %d %s", code, body)
+	}
+	if code, body := f.post("/v1/slack/alert-channel/reply", map[string]any{"connection": alice, "channel": "C-1", "parent_ts": "1.2", "request_id": "r1", "text": "hi"}); code != http.StatusNotFound || !strings.Contains(string(body), "not-enabled") {
+		t.Fatalf("disabled reply: %d %s", code, body)
+	}
+	f.api.mu.Lock()
+	defer f.api.mu.Unlock()
+	if f.api.historyRequests != 0 || len(f.api.messages) != 0 {
+		t.Fatalf("disabled endpoints called Slack: history=%d messages=%d", f.api.historyRequests, len(f.api.messages))
+	}
+}
+
+// TestSlackAlertChannelHistory pins the history endpoint: the connection
+// must be identified, the channel must be on the allow-list, the limit and
+// oldest arguments reach Slack, the answer is trimmed, and each returned ts
+// is remembered as matched for the connection and channel.
+func TestSlackAlertChannelHistory(t *testing.T) {
+	f := newSlackFixture(t)
+	f.slack.AlertChannels = []string{"C-alert"}
+	alice, _ := f.pod(f.api.accessFor(fakeSlackUser{ID: "U-alice", TeamID: slackTeam, Name: "Alice"}))
+	f.api.mu.Lock()
+	f.api.history = map[string][]map[string]any{
+		"C-alert": {{
+			"ts": "1.001", "thread_ts": "1.000", "user": "U-bot", "bot_id": "B1", "text": "alert",
+			"attachments": []map[string]any{{
+				"title": "Firing", "text": "job failed", "fallback": "fb",
+				"fields": []map[string]any{{"title": "job", "value": "backup", "short": true}},
+			}},
+		}},
+	}
+	f.api.mu.Unlock()
+
+	if code, body := f.get("/v1/slack/alert-channel/history?connection=c_nope&channel=C-alert"); code != http.StatusNotFound || !strings.Contains(string(body), "unknown-connection") {
+		t.Fatalf("unknown connection: %d %s", code, body)
+	}
+	stranger, _ := f.stream()
+	if code, body := f.get("/v1/slack/alert-channel/history?connection=" + stranger + "&channel=C-alert"); code != http.StatusForbidden || !strings.Contains(string(body), "not-identified") {
+		t.Fatalf("unidentified: %d %s", code, body)
+	}
+	if code, body := f.get("/v1/slack/alert-channel/history?connection=" + alice + "&channel=C-other"); code != http.StatusForbidden || !strings.Contains(string(body), "channel-not-allowed") {
+		t.Fatalf("not allowed: %d %s", code, body)
+	}
+	if code, _ := f.get("/v1/slack/alert-channel/history?connection=" + alice + "&channel=C-alert&limit=51"); code != http.StatusBadRequest {
+		t.Fatalf("limit 51: %d", code)
+	}
+	if code, _ := f.get("/v1/slack/alert-channel/history?connection=" + alice + "&channel=C-alert&oldest=not-a-ts"); code != http.StatusBadRequest {
+		t.Fatalf("bad oldest: %d", code)
+	}
+	f.api.mu.Lock()
+	if f.api.historyRequests != 0 {
+		t.Fatalf("refused history called Slack: %d", f.api.historyRequests)
+	}
+	f.api.mu.Unlock()
+
+	code, body := f.get("/v1/slack/alert-channel/history?connection=" + alice + "&channel=C-alert&limit=10&oldest=1700000000.000000")
+	if code != http.StatusOK {
+		t.Fatalf("history: %d %s", code, body)
+	}
+	var out struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Messages) != 1 || out.Messages[0]["ts"] != "1.001" || out.Messages[0]["thread_ts"] != "1.000" {
+		t.Fatalf("messages: %s", body)
+	}
+	atts, _ := out.Messages[0]["attachments"].([]any)
+	if len(atts) != 1 {
+		t.Fatalf("attachments: %s", body)
+	}
+	if _, leaked := out.Messages[0]["blocks"]; leaked {
+		t.Fatalf("history leaked an untrimmed field: %s", body)
+	}
+	f.api.mu.Lock()
+	reqs := f.api.historyRequests
+	form := f.api.historyForms[0]
+	f.api.mu.Unlock()
+	if reqs != 1 {
+		t.Fatalf("history requests: %d", reqs)
+	}
+	if form.Get("channel") != "C-alert" || form.Get("limit") != "10" || form.Get("oldest") != "1700000000.000000" {
+		t.Fatalf("history form: %v", form)
+	}
+	if !f.slack.alertParentMatched(alice, "C-alert", "1.001") {
+		t.Fatal("history did not record the match")
+	}
+}
+
+// TestSlackAlertChannelReply pins the reply endpoint: the allow-list, the
+// matched-parent rule per connection and channel, the one-reply rule, and
+// that the only write is one chat.postMessage with thread_ts.
+func TestSlackAlertChannelReply(t *testing.T) {
+	f := newSlackFixture(t)
+	f.slack.AlertChannels = []string{"C-alert", "C-other"}
+	alice, _ := f.pod(f.api.accessFor(fakeSlackUser{ID: "U-alice", TeamID: slackTeam, Name: "Alice"}))
+	bob, _ := f.pod(f.api.accessFor(fakeSlackUser{ID: "U-bob", TeamID: slackTeam, Name: "Bob"}))
+	f.api.mu.Lock()
+	f.api.history = map[string][]map[string]any{
+		"C-alert": {{"ts": "1.001", "text": "alert"}},
+		"C-other": {{"ts": "2.001", "text": "other"}},
+	}
+	f.api.mu.Unlock()
+	if code, body := f.get("/v1/slack/alert-channel/history?connection=" + alice + "&channel=C-alert"); code != http.StatusOK {
+		t.Fatalf("alice history: %d %s", code, body)
+	}
+	if code, body := f.get("/v1/slack/alert-channel/history?connection=" + bob + "&channel=C-other"); code != http.StatusOK {
+		t.Fatalf("bob history: %d %s", code, body)
+	}
+	reply := func(conn, channel, parent, reqID, text string) (int, string) {
+		code, body := f.post("/v1/slack/alert-channel/reply", map[string]any{"connection": conn, "channel": channel, "parent_ts": parent, "request_id": reqID, "text": text})
+		return code, string(body)
+	}
+	if code, body := reply(alice, "C-nope", "1.001", "r0", "hi"); code != http.StatusForbidden || !strings.Contains(body, "channel-not-allowed") {
+		t.Fatalf("channel not allowed: %d %s", code, body)
+	}
+	if code, body := reply(alice, "C-alert", "9.999", "r0", "hi"); code != http.StatusForbidden || !strings.Contains(body, "parent-not-matched") {
+		t.Fatalf("unmatched parent: %d %s", code, body)
+	}
+	if code, body := reply(bob, "C-alert", "1.001", "r0", "hi"); code != http.StatusForbidden || !strings.Contains(body, "parent-not-matched") {
+		t.Fatalf("other connection's match: %d %s", code, body)
+	}
+	if code, body := reply(alice, "C-other", "1.001", "r0", "hi"); code != http.StatusForbidden || !strings.Contains(body, "parent-not-matched") {
+		t.Fatalf("other channel's match: %d %s", code, body)
+	}
+	if code, body := f.post("/v1/slack/alert-channel/reply", map[string]any{"connection": alice, "channel": "C-alert"}); code != http.StatusBadRequest {
+		t.Fatalf("malformed: %d %s", code, body)
+	}
+	long := strings.Repeat("x", slackReplyBody+1)
+	if code, body := reply(alice, "C-alert", "1.001", "r-long", long); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("long body: %d %s", code, body)
+	}
+	f.api.mu.Lock()
+	if len(f.api.messages) != 0 {
+		t.Fatalf("refusals posted: %+v", f.api.messages)
+	}
+	f.api.mu.Unlock()
+
+	if code, body := reply(alice, "C-alert", "1.001", "r1", "on it"); code != http.StatusOK || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("reply: %d %s", code, body)
+	}
+	if code, body := reply(alice, "C-alert", "1.001", "r1", "on it"); code != http.StatusOK || !strings.Contains(body, `"duplicate":true`) {
+		t.Fatalf("duplicate: %d %s", code, body)
+	}
+	if code, body := reply(alice, "C-alert", "1.001", "r2", "again"); code != http.StatusConflict || !strings.Contains(body, "already-replied") {
+		t.Fatalf("conflict: %d %s", code, body)
+	}
+	f.api.mu.Lock()
+	msgs := append([]slackMessage(nil), f.api.messages...)
+	f.api.mu.Unlock()
+	if len(msgs) != 1 {
+		t.Fatalf("want one post, got %+v", msgs)
+	}
+	if msgs[0].Channel != "C-alert" || msgs[0].ThreadTS != "1.001" || msgs[0].Text != "on it" || msgs[0].Blocks != nil || msgs[0].ReplyBroadcast != nil {
+		t.Fatalf("posted %+v", msgs[0])
 	}
 }
 

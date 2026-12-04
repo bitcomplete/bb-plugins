@@ -202,6 +202,8 @@ func (s *Server) Subscriber() http.Handler {
 		mux.HandleFunc("POST /v1/slack/bot/join", s.Slack.handleJoin)
 		mux.HandleFunc("POST /v1/slack/conversations", s.Slack.handleConversations)
 		mux.HandleFunc("POST /v1/slack/ephemeral", s.Slack.handleEphemeral)
+		mux.HandleFunc("GET /v1/slack/alert-channel/history", s.Slack.handleAlertHistory)
+		mux.HandleFunc("POST /v1/slack/alert-channel/reply", s.Slack.handleAlertReply)
 		mux.HandleFunc("POST /v1/slack/sessions/{session}/message", s.Slack.handleReply)
 		mux.HandleFunc("GET /v1/slack/sessions/{session}/files/{id}", s.Slack.handleFile)
 		mux.HandleFunc("POST /v1/slack/sessions/{session}/status", s.Slack.handleStatus)

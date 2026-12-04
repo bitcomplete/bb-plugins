@@ -94,6 +94,7 @@ rotate without a restart.
 | `-public-base-url` | `PUBLIC_BASE_URL` | | public base URL of a developer's bb server, used in the Slack set-up replies; no default |
 | `-slack-team-id` | `SLACK_TEAM_ID` | | the Slack app's workspace id; discovered from the bot token when empty |
 | `-slack-app-id` | `SLACK_APP_ID` | | the Slack app's id; discovered from the bot token when empty |
+| `-slack-alert-channels` | `SLACK_ALERT_CHANNELS` | | comma-separated Slack channel ids (C…/G…) the alert-channel history and reply endpoints may use; empty disables both |
 | `-slack-api` | | `https://slack.com/api` | Slack Web API root |
 | `-v` | | `false` | debug logging |
 | | `SENTRY_DSN` | | report the service's own errors to Sentry; unset disables reporting |
