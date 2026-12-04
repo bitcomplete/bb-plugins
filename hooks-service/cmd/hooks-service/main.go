@@ -65,6 +65,7 @@ func run() error {
 		publicBase  = flag.String("public-base-url", os.Getenv("PUBLIC_BASE_URL"), "the public base URL of a developer's bb server, used in the Slack set-up replies; no default, the deployment sets it")
 		slackTeam   = flag.String("slack-team-id", os.Getenv("SLACK_TEAM_ID"), "the team app's workspace id; discovered from the bot token when empty")
 		slackApp    = flag.String("slack-app-id", os.Getenv("SLACK_APP_ID"), "the team app's id; discovered from the bot token when empty")
+		slackAlert  = flag.String("slack-alert-channels", os.Getenv("SLACK_ALERT_CHANNELS"), "comma-separated Slack channel ids (C…/G…) the alert-channel history and reply endpoints may use; empty disables both")
 		slackAPI    = flag.String("slack-api", hooks.SlackAPI, "Slack Web API root")
 		verbose     = flag.Bool("v", false, "debug logging")
 	)
@@ -121,6 +122,12 @@ func run() error {
 	// bot token posts as the app, and the OAuth client secret is used only
 	// here to exchange a developer's "Sign in with Slack" code. None of the
 	// three ever reaches a pod.
+	var alertChannels []string
+	for _, id := range strings.Split(*slackAlert, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			alertChannels = append(alertChannels, id)
+		}
+	}
 	slack := &hooks.Slack{
 		SigningSecret:     []byte(strings.TrimSpace(os.Getenv("SLACK_SIGNING_SECRET"))),
 		SigningSecretFile: *slackSec,
@@ -133,6 +140,7 @@ func run() error {
 		PublicBaseURL:     strings.TrimSpace(*publicBase),
 		TeamID:            strings.TrimSpace(*slackTeam),
 		AppID:             strings.TrimSpace(*slackApp),
+		AlertChannels:     alertChannels,
 		API:               *slackAPI,
 		HTTP:              &http.Client{Timeout: 10 * time.Second},
 	}

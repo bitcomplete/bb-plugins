@@ -117,6 +117,17 @@ const (
 	// for the ephemeral endpoint, so a misbehaving wake source cannot grow
 	// the table without bound.
 	maxSlackEphemeralChannels = 256
+	// maxSlackAlertChannels caps the (connection, channel) entries whose
+	// matched message timestamps are remembered for the alert-channel reply
+	// endpoint, so a misbehaving subscriber cannot grow the table without
+	// bound.
+	maxSlackAlertChannels = 256
+	// maxSlackAlertMatches caps the matched message timestamps remembered per
+	// connection and channel.
+	maxSlackAlertMatches = 512
+	// maxSlackAlertReplies caps the one-reply-per-parent table for the
+	// alert-channel reply endpoint.
+	maxSlackAlertReplies = 4096
 	// maxSlackUserBindings caps the per-Slack-user last-bound table. In
 	// memory only: a restart forgets, and the startup grace covers the
 	// reconnecting pods.
@@ -398,6 +409,15 @@ type slackPending struct {
 	timer *time.Timer
 }
 
+// slackAlertReply is the one reply posted to an alert-channel parent: the
+// request_id that posted it, whether the post is still in flight, and when
+// it lapses. In memory only.
+type slackAlertReply struct {
+	requestID string
+	pending   bool
+	expires   time.Time
+}
+
 // Slack is the team app's service-side state and handlers.
 type Slack struct {
 	Registry *Registry
@@ -480,6 +500,21 @@ type Slack struct {
 	// delivered to it for, so the ephemeral endpoint can post only where
 	// this service already spoke. In memory only.
 	ephemeralChannels map[string]map[string]time.Time
+	// AlertChannels is the allow-list of channel ids (C…/G…) the
+	// alert-channel history and reply endpoints may use. Empty disables both
+	// endpoints, which answer 404 not-enabled. It is deployment
+	// configuration (-slack-alert-channels).
+	AlertChannels []string
+	// alertMatches remembers, keyed by "connection\x00channel", the message
+	// timestamps a history read returned, so a reply may attach to one of
+	// them. In memory only, for the same 24-hour window as a routed session,
+	// bounded in size.
+	alertMatches map[string]map[string]time.Time
+	// alertReplies remembers, keyed by "connection\x00channel\x00parent", the
+	// request_id of the one reply posted there, so a repeat is answered
+	// duplicate and a second request_id is refused already-replied. In memory
+	// only, bounded in size.
+	alertReplies map[string]slackAlertReply
 	// fileRefs remembers, per session, the file ids a routed wake carried and
 	// the url_private to fetch each with, so the file endpoint refuses any id
 	// not seen on a wake routed to that session. In memory only; it holds no
@@ -2413,6 +2448,189 @@ func (s *Slack) allowedChannel(conn, channel string) bool {
 		return false
 	}
 	return true
+}
+
+// alertChannelEnabled reports whether the alert-channel endpoints are
+// configured. An empty allow-list disables both.
+func (s *Slack) alertChannelEnabled() bool {
+	return s != nil && len(s.AlertChannels) > 0
+}
+
+// alertChannelAllowed reports whether channel is on the deployment's
+// alert-channel allow-list.
+func (s *Slack) alertChannelAllowed(channel string) bool {
+	for _, id := range s.AlertChannels {
+		if id == channel {
+			return true
+		}
+	}
+	return false
+}
+
+// rememberAlertMatches records the message timestamps a history read
+// returned for (conn, channel), so a reply may attach to one of them. In
+// memory only, for the same 24-hour window as a routed session, bounded in
+// size.
+func (s *Slack) rememberAlertMatches(conn, channel string, ts []string) {
+	if conn == "" || channel == "" || len(ts) == 0 {
+		return
+	}
+	now := s.now()
+	exp := now.Add(DefaultSessionKeep)
+	key := conn + "\x00" + channel
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.alertMatches == nil {
+		s.alertMatches = map[string]map[string]time.Time{}
+	}
+	m := s.alertMatches[key]
+	if m == nil {
+		m = map[string]time.Time{}
+		s.alertMatches[key] = m
+	}
+	for _, t := range ts {
+		if t != "" {
+			m[t] = exp
+		}
+	}
+	for t, e := range m {
+		if !e.After(now) {
+			delete(m, t)
+		}
+	}
+	for len(m) > maxSlackAlertMatches {
+		oldest, at := "", time.Time{}
+		for t, e := range m {
+			if oldest == "" || e.Before(at) {
+				oldest, at = t, e
+			}
+		}
+		delete(m, oldest)
+	}
+	for k, mm := range s.alertMatches {
+		if len(mm) == 0 {
+			delete(s.alertMatches, k)
+		}
+	}
+	for len(s.alertMatches) > maxSlackAlertChannels {
+		oldestKey := ""
+		var oldestAt time.Time
+		for k, mm := range s.alertMatches {
+			var newest time.Time
+			for _, e := range mm {
+				if e.After(newest) {
+					newest = e
+				}
+			}
+			if oldestKey == "" || newest.Before(oldestAt) {
+				oldestKey, oldestAt = k, newest
+			}
+		}
+		delete(s.alertMatches, oldestKey)
+	}
+}
+
+// alertParentMatched reports whether parentTS was returned by a history read
+// for the same connection and channel and has not lapsed.
+func (s *Slack) alertParentMatched(conn, channel, parentTS string) bool {
+	if conn == "" || channel == "" || parentTS == "" {
+		return false
+	}
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.alertMatches[conn+"\x00"+channel]
+	if m == nil {
+		return false
+	}
+	exp, ok := m[parentTS]
+	if !ok {
+		return false
+	}
+	if !exp.After(now) {
+		delete(m, parentTS)
+		return false
+	}
+	return true
+}
+
+// alertReplyClaim is the outcome of claiming the one reply to an
+// alert-channel parent.
+type alertReplyClaim int
+
+const (
+	alertReplyNew alertReplyClaim = iota
+	alertReplyDuplicate
+	alertReplyConflict
+	alertReplyInFlight
+)
+
+// claimAlertReply reserves the one reply to (conn, channel, parentTS) for
+// requestID. A repeat while the first post is still in flight is in-flight
+// (retryable); once posted, the same request_id is a duplicate and a
+// different request_id is a conflict. In memory only, bounded in size.
+func (s *Slack) claimAlertReply(conn, channel, parentTS, requestID string) alertReplyClaim {
+	now := s.now()
+	key := conn + "\x00" + channel + "\x00" + parentTS
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.alertReplies == nil {
+		s.alertReplies = map[string]slackAlertReply{}
+	}
+	for k, r := range s.alertReplies {
+		if !r.expires.After(now) {
+			delete(s.alertReplies, k)
+		}
+	}
+	if r, ok := s.alertReplies[key]; ok {
+		if r.pending {
+			return alertReplyInFlight
+		}
+		if r.requestID == requestID {
+			return alertReplyDuplicate
+		}
+		return alertReplyConflict
+	}
+	if len(s.alertReplies) >= maxSlackAlertReplies {
+		oldestKey := ""
+		var oldestAt time.Time
+		for k, r := range s.alertReplies {
+			if oldestKey == "" || r.expires.Before(oldestAt) {
+				oldestKey, oldestAt = k, r.expires
+			}
+		}
+		delete(s.alertReplies, oldestKey)
+	}
+	s.alertReplies[key] = slackAlertReply{requestID: requestID, pending: true, expires: now.Add(DefaultSessionKeep)}
+	return alertReplyNew
+}
+
+// completeAlertReply marks the in-flight reply for (conn, channel, parentTS)
+// as posted, so a repeat is answered duplicate and a different request_id is
+// refused already-replied. A claim another request_id now holds is left
+// alone.
+func (s *Slack) completeAlertReply(conn, channel, parentTS, requestID string) {
+	now := s.now()
+	key := conn + "\x00" + channel + "\x00" + parentTS
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.alertReplies[key]; ok && r.requestID == requestID {
+		r.pending = false
+		r.expires = now.Add(DefaultSessionKeep)
+		s.alertReplies[key] = r
+	}
+}
+
+// releaseAlertReply drops a claim that was not posted, so a retry with the
+// same request_id can post. A claim another request_id now holds is left
+// alone.
+func (s *Slack) releaseAlertReply(conn, channel, parentTS, requestID string) {
+	key := conn + "\x00" + channel + "\x00" + parentTS
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.alertReplies[key]; ok && r.requestID == requestID {
+		delete(s.alertReplies, key)
+	}
 }
 
 // rememberFiles records the file ids a wake carried for a session and the
@@ -4355,6 +4573,214 @@ func (s *Slack) handleEphemeral(w http.ResponseWriter, r *http.Request) {
 	s.logger().Info("slack ephemeral", "connection", c.ID, "channel", req.Channel, "textLen", len(req.Text))
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"ok":true}`+"\n")
+}
+
+// slackAlertHistoryPage is the part of conversations.history this service
+// reads.
+type slackAlertHistoryPage struct {
+	Messages []slackAlertMessage `json:"messages"`
+}
+
+// slackAlertMessage is one message from conversations.history, trimmed to
+// what an alert match needs. Nothing else Slack sent is returned.
+type slackAlertMessage struct {
+	TS          string                 `json:"ts"`
+	ThreadTS    string                 `json:"thread_ts,omitempty"`
+	User        string                 `json:"user,omitempty"`
+	BotID       string                 `json:"bot_id,omitempty"`
+	Text        string                 `json:"text,omitempty"`
+	Attachments []slackAlertAttachment `json:"attachments,omitempty"`
+}
+
+// slackAlertAttachment is the attachment subset Alertmanager's Slack
+// receiver writes: title, text, fallback and fields.
+type slackAlertAttachment struct {
+	Title    string            `json:"title,omitempty"`
+	Text     string            `json:"text,omitempty"`
+	Fallback string            `json:"fallback,omitempty"`
+	Fields   []slackAlertField `json:"fields,omitempty"`
+}
+
+// slackAlertField is one attachment field.
+type slackAlertField struct {
+	Title string `json:"title,omitempty"`
+	Value string `json:"value,omitempty"`
+	Short bool   `json:"short,omitempty"`
+}
+
+// handleAlertHistory is GET /v1/slack/alert-channel/history on the
+// cluster-only listener: read recent messages in an allow-listed channel
+// with the bot token and remember their ts as matched for the connection
+// and channel, so a reply may attach to one of them.
+func (s *Slack) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
+	if !s.alertChannelEnabled() {
+		jsonError(w, http.StatusNotFound, "not-enabled")
+		return
+	}
+	q := r.URL.Query()
+	conn := strings.TrimSpace(q.Get("connection"))
+	channel := strings.TrimSpace(q.Get("channel"))
+	if conn == "" || channel == "" {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	limit := 20
+	if v := strings.TrimSpace(q.Get("limit")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 50 {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		limit = n
+	}
+	oldest := strings.TrimSpace(q.Get("oldest"))
+	if oldest != "" {
+		if _, err := strconv.ParseFloat(oldest, 64); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+	}
+	c := s.Registry.Get(conn)
+	if c == nil {
+		unknownConnection(w)
+		return
+	}
+	if _, ok := s.Registry.IdentityOf(c, "slack"); !ok {
+		jsonError(w, http.StatusForbidden, "not-identified")
+		return
+	}
+	if !s.alertChannelAllowed(channel) {
+		s.logger().Warn("slack alert history refused: channel not allowed", "connection", c.ID, "channel", channel)
+		jsonError(w, http.StatusForbidden, "channel-not-allowed")
+		return
+	}
+	msgs, err := s.fetchAlertHistory(r.Context(), channel, limit, oldest)
+	if err != nil {
+		s.alertSlackError(w, "alert-history", c.ID, err)
+		return
+	}
+	ts := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		ts = append(ts, m.TS)
+	}
+	s.rememberAlertMatches(conn, channel, ts)
+	s.logger().Info("slack alert history", "connection", c.ID, "channel", channel, "limit", limit, "count", len(msgs))
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"messages": msgs})
+}
+
+// fetchAlertHistory reads recent messages in channel with the bot token's
+// conversations.history. It is one call, bounded by slackHistoryTimeout; the
+// caller's limit is passed through and no pagination is followed.
+func (s *Slack) fetchAlertHistory(ctx context.Context, channel string, limit int, oldest string) ([]slackAlertMessage, error) {
+	params := url.Values{
+		"channel": {channel},
+		"limit":   {strconv.Itoa(limit)},
+	}
+	if oldest != "" {
+		params.Set("oldest", oldest)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, slackHistoryTimeout)
+	defer cancel()
+	var out slackAlertHistoryPage
+	if err := s.callForm(callCtx, "conversations.history", string(s.botToken()), params, &out); err != nil {
+		return nil, err
+	}
+	if out.Messages == nil {
+		return []slackAlertMessage{}, nil
+	}
+	return out.Messages, nil
+}
+
+// slackAlertReplyRequest is the body of POST /v1/slack/alert-channel/reply.
+type slackAlertReplyRequest struct {
+	Connection string `json:"connection"`
+	Channel    string `json:"channel"`
+	ParentTS   string `json:"parent_ts"`
+	RequestID  string `json:"request_id"`
+	Text       string `json:"text"`
+}
+
+// handleAlertReply is POST /v1/slack/alert-channel/reply on the cluster-only
+// listener: post one text reply under a parent message a history read
+// returned for the same connection and channel.
+func (s *Slack) handleAlertReply(w http.ResponseWriter, r *http.Request) {
+	if !s.alertChannelEnabled() {
+		jsonError(w, http.StatusNotFound, "not-enabled")
+		return
+	}
+	var req slackAlertReplyRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if req.Connection == "" || req.Channel == "" || req.ParentTS == "" || req.RequestID == "" {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if len(req.Text) > slackReplyBody {
+		http.Error(w, "body too long", http.StatusRequestEntityTooLarge)
+		return
+	}
+	c := s.Registry.Get(req.Connection)
+	if c == nil {
+		unknownConnection(w)
+		return
+	}
+	if _, ok := s.Registry.IdentityOf(c, "slack"); !ok {
+		jsonError(w, http.StatusForbidden, "not-identified")
+		return
+	}
+	if !s.alertChannelAllowed(req.Channel) {
+		s.logger().Warn("slack alert reply refused: channel not allowed", "connection", c.ID, "channel", req.Channel)
+		jsonError(w, http.StatusForbidden, "channel-not-allowed")
+		return
+	}
+	if !s.alertParentMatched(req.Connection, req.Channel, req.ParentTS) {
+		s.logger().Warn("slack alert reply refused: parent not matched", "connection", c.ID, "channel", req.Channel)
+		jsonError(w, http.StatusForbidden, "parent-not-matched")
+		return
+	}
+	switch s.claimAlertReply(req.Connection, req.Channel, req.ParentTS, req.RequestID) {
+	case alertReplyInFlight:
+		jsonError(w, http.StatusConflict, "in-flight")
+		return
+	case alertReplyDuplicate:
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true,"duplicate":true}`+"\n")
+		return
+	case alertReplyConflict:
+		jsonError(w, http.StatusConflict, "already-replied")
+		return
+	}
+	// Post on a context that outlives the caller: a disconnect must not
+	// cancel a post whose outcome is unknown, which would let a retry post
+	// twice. The claim is released only on a Slack failure.
+	if err := s.postMessage(context.WithoutCancel(r.Context()), req.Channel, req.ParentTS, req.Text, nil); err != nil {
+		s.releaseAlertReply(req.Connection, req.Channel, req.ParentTS, req.RequestID)
+		s.alertSlackError(w, "alert-reply", c.ID, err)
+		return
+	}
+	s.completeAlertReply(req.Connection, req.Channel, req.ParentTS, req.RequestID)
+	s.logger().Info("slack alert reply", "connection", c.ID, "channel", req.Channel, "textLen", len(req.Text))
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, `{"ok":true}`+"\n")
+}
+
+// alertSlackError answers a failed Slack call for the alert-channel
+// endpoints: 503 missing-scope when the token lacks a needed scope, else the
+// same 502/503 as a reply. Nothing Slack said is passed back; the Slack code
+// is in the log line.
+func (s *Slack) alertSlackError(w http.ResponseWriter, op, connection string, err error) {
+	if slackErrorCode(err) == "missing_scope" {
+		jsonError(w, http.StatusServiceUnavailable, "missing-scope")
+		return
+	}
+	s.slackFailed(w, op, connection, err)
 }
 
 // slackInteraction is the subset of a Block Kit interactivity payload this
