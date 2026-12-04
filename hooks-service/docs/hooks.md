@@ -1709,7 +1709,10 @@ POST /v1/slack/alert-channel/reply
   `parent_ts`. One reply is allowed per `(connection, channel, parent_ts)`:
   a repeat with the same `request_id` returns 200
   `{"ok":true,"duplicate":true}` without posting, and a repeat with a
-  different `request_id` is 409 `{"error":"already-replied"}`.
+  different `request_id` is 409 `{"error":"already-replied"}`. While the
+  first post is still in flight a repeat gets 409 `{"error":"in-flight"}`
+  and should be retried; a post Slack refused releases the claim, so a
+  retry with the same `request_id` can post.
 
 The error cases for both endpoints:
 
@@ -1721,6 +1724,7 @@ The error cases for both endpoints:
 | 403 | `channel-not-allowed` | the channel is not on the allow-list |
 | 403 | `parent-not-matched` | reply only: `parent_ts` was not matched for this connection and channel |
 | 409 | `already-replied` | reply only: another `request_id` already posted |
+| 409 | `in-flight` | reply only: the first post for this parent is still in flight; retry |
 | 400 | (plain text) | a missing or malformed field, a bad `limit` or `oldest` |
 | 413 | (plain text) | a reply body over 32 KiB |
 | 503 | `missing-scope` | the bot token lacks `channels:history`/`groups:history` |

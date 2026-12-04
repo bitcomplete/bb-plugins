@@ -410,9 +410,11 @@ type slackPending struct {
 }
 
 // slackAlertReply is the one reply posted to an alert-channel parent: the
-// request_id that posted it and when it lapses. In memory only.
+// request_id that posted it, whether the post is still in flight, and when
+// it lapses. In memory only.
 type slackAlertReply struct {
 	requestID string
+	pending   bool
 	expires   time.Time
 }
 
@@ -2560,11 +2562,13 @@ const (
 	alertReplyNew alertReplyClaim = iota
 	alertReplyDuplicate
 	alertReplyConflict
+	alertReplyInFlight
 )
 
 // claimAlertReply reserves the one reply to (conn, channel, parentTS) for
-// requestID. A repeat with the same request_id is a duplicate; a different
-// request_id is a conflict. In memory only, bounded in size.
+// requestID. A repeat while the first post is still in flight is in-flight
+// (retryable); once posted, the same request_id is a duplicate and a
+// different request_id is a conflict. In memory only, bounded in size.
 func (s *Slack) claimAlertReply(conn, channel, parentTS, requestID string) alertReplyClaim {
 	now := s.now()
 	key := conn + "\x00" + channel + "\x00" + parentTS
@@ -2579,6 +2583,9 @@ func (s *Slack) claimAlertReply(conn, channel, parentTS, requestID string) alert
 		}
 	}
 	if r, ok := s.alertReplies[key]; ok {
+		if r.pending {
+			return alertReplyInFlight
+		}
 		if r.requestID == requestID {
 			return alertReplyDuplicate
 		}
@@ -2594,8 +2601,24 @@ func (s *Slack) claimAlertReply(conn, channel, parentTS, requestID string) alert
 		}
 		delete(s.alertReplies, oldestKey)
 	}
-	s.alertReplies[key] = slackAlertReply{requestID: requestID, expires: now.Add(DefaultSessionKeep)}
+	s.alertReplies[key] = slackAlertReply{requestID: requestID, pending: true, expires: now.Add(DefaultSessionKeep)}
 	return alertReplyNew
+}
+
+// completeAlertReply marks the in-flight reply for (conn, channel, parentTS)
+// as posted, so a repeat is answered duplicate and a different request_id is
+// refused already-replied. A claim another request_id now holds is left
+// alone.
+func (s *Slack) completeAlertReply(conn, channel, parentTS, requestID string) {
+	now := s.now()
+	key := conn + "\x00" + channel + "\x00" + parentTS
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.alertReplies[key]; ok && r.requestID == requestID {
+		r.pending = false
+		r.expires = now.Add(DefaultSessionKeep)
+		s.alertReplies[key] = r
+	}
 }
 
 // releaseAlertReply drops a claim that was not posted, so a retry with the
@@ -4723,6 +4746,9 @@ func (s *Slack) handleAlertReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch s.claimAlertReply(req.Connection, req.Channel, req.ParentTS, req.RequestID) {
+	case alertReplyInFlight:
+		jsonError(w, http.StatusConflict, "in-flight")
+		return
 	case alertReplyDuplicate:
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true,"duplicate":true}`+"\n")
@@ -4731,11 +4757,15 @@ func (s *Slack) handleAlertReply(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusConflict, "already-replied")
 		return
 	}
-	if err := s.postMessage(r.Context(), req.Channel, req.ParentTS, req.Text, nil); err != nil {
+	// Post on a context that outlives the caller: a disconnect must not
+	// cancel a post whose outcome is unknown, which would let a retry post
+	// twice. The claim is released only on a Slack failure.
+	if err := s.postMessage(context.WithoutCancel(r.Context()), req.Channel, req.ParentTS, req.Text, nil); err != nil {
 		s.releaseAlertReply(req.Connection, req.Channel, req.ParentTS, req.RequestID)
 		s.alertSlackError(w, "alert-reply", c.ID, err)
 		return
 	}
+	s.completeAlertReply(req.Connection, req.Channel, req.ParentTS, req.RequestID)
 	s.logger().Info("slack alert reply", "connection", c.ID, "channel", req.Channel, "textLen", len(req.Text))
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"ok":true}`+"\n")

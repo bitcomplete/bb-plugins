@@ -3589,6 +3589,125 @@ func TestSlackAlertChannelReply(t *testing.T) {
 	}
 }
 
+// TestSlackAlertChannelMatchLapses pins that a match older than the session
+// window is refused parent-not-matched with no Slack call.
+func TestSlackAlertChannelMatchLapses(t *testing.T) {
+	f := newSlackFixture(t)
+	f.slack.AlertChannels = []string{"C-alert"}
+	alice, _ := f.pod(f.api.accessFor(fakeSlackUser{ID: "U-alice", TeamID: slackTeam, Name: "Alice"}))
+	f.api.mu.Lock()
+	f.api.history = map[string][]map[string]any{"C-alert": {{"ts": "1.001", "text": "alert"}}}
+	f.api.mu.Unlock()
+	if code, body := f.get("/v1/slack/alert-channel/history?connection=" + alice + "&channel=C-alert"); code != http.StatusOK {
+		t.Fatalf("history: %d %s", code, body)
+	}
+	f.now = f.now.Add(DefaultSessionKeep + time.Minute)
+	// The connection identity has its own (shorter) lease, so renew it before
+	// checking that the match itself lapsed.
+	if code, _ := f.identify(alice, f.api.accessFor(fakeSlackUser{ID: "U-alice", TeamID: slackTeam, Name: "Alice"})); code != http.StatusOK {
+		t.Fatalf("re-identify: %d", code)
+	}
+	code, body := f.post("/v1/slack/alert-channel/reply", map[string]any{"connection": alice, "channel": "C-alert", "parent_ts": "1.001", "request_id": "r1", "text": "on it"})
+	if code != http.StatusForbidden || !strings.Contains(string(body), "parent-not-matched") {
+		t.Fatalf("lapsed match: %d %s", code, body)
+	}
+	f.api.mu.Lock()
+	defer f.api.mu.Unlock()
+	if len(f.api.messages) != 0 {
+		t.Fatalf("lapsed match posted: %+v", f.api.messages)
+	}
+}
+
+// TestSlackAlertChannelReplyRetry pins the in-flight and failure paths: a
+// repeat while the first post is in flight is 409 in-flight, and a post
+// Slack refused releases the claim so a retry with the same request_id posts
+// exactly once.
+func TestSlackAlertChannelReplyRetry(t *testing.T) {
+	f := newSlackFixture(t)
+	f.slack.AlertChannels = []string{"C-alert"}
+	alice, _ := f.pod(f.api.accessFor(fakeSlackUser{ID: "U-alice", TeamID: slackTeam, Name: "Alice"}))
+	f.api.mu.Lock()
+	f.api.history = map[string][]map[string]any{"C-alert": {{"ts": "1.001", "text": "alert"}}}
+	f.api.mu.Unlock()
+	if code, body := f.get("/v1/slack/alert-channel/history?connection=" + alice + "&channel=C-alert"); code != http.StatusOK {
+		t.Fatalf("history: %d %s", code, body)
+	}
+	payload := map[string]any{"connection": alice, "channel": "C-alert", "parent_ts": "1.001", "request_id": "r1", "text": "on it"}
+	f.api.mu.Lock()
+	f.api.postError = "boom"
+	f.api.mu.Unlock()
+	if code, body := f.post("/v1/slack/alert-channel/reply", payload); code != http.StatusBadGateway {
+		t.Fatalf("failed post: %d %s", code, body)
+	}
+	f.api.mu.Lock()
+	f.api.postError = ""
+	f.api.mu.Unlock()
+	if code, body := f.post("/v1/slack/alert-channel/reply", payload); code != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("retry after failure: %d %s", code, body)
+	}
+	f.api.mu.Lock()
+	if len(f.api.messages) != 1 {
+		t.Fatalf("want one post after retry, got %+v", f.api.messages)
+	}
+	f.api.mu.Unlock()
+
+	f2 := newSlackFixture(t)
+	f2.slack.AlertChannels = []string{"C-alert"}
+	alice2, _ := f2.pod(f2.api.accessFor(fakeSlackUser{ID: "U-alice", TeamID: slackTeam, Name: "Alice"}))
+	f2.api.mu.Lock()
+	f2.api.history = map[string][]map[string]any{"C-alert": {{"ts": "1.001", "text": "alert"}}}
+	f2.api.postDelay = 400 * time.Millisecond
+	f2.api.mu.Unlock()
+	if code, body := f2.get("/v1/slack/alert-channel/history?connection=" + alice2 + "&channel=C-alert"); code != http.StatusOK {
+		t.Fatalf("history: %d %s", code, body)
+	}
+	rawPost := func(v any) (int, string) {
+		body, _ := json.Marshal(v)
+		resp, err := http.Post(f2.sub.URL+"/v1/slack/alert-channel/reply", "application/json", bytes.NewReader(body))
+		if err != nil {
+			return 0, err.Error()
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(out)
+	}
+	type result struct {
+		code int
+		body string
+	}
+	payload2 := map[string]any{"connection": alice2, "channel": "C-alert", "parent_ts": "1.001", "request_id": "r1", "text": "on it"}
+	done := make(chan result, 1)
+	go func() {
+		code, body := rawPost(payload2)
+		done <- result{code, body}
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f2.slack.mu.Lock()
+		r, ok := f2.slack.alertReplies[alice2+"\x00C-alert\x001.001"]
+		f2.slack.mu.Unlock()
+		if ok && r.pending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first post never went in flight")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if code, body := rawPost(payload2); code != http.StatusConflict || !strings.Contains(body, "in-flight") {
+		t.Fatalf("in-flight repeat: %d %s", code, body)
+	}
+	got := <-done
+	if got.code != http.StatusOK {
+		t.Fatalf("first post: %d %s", got.code, got.body)
+	}
+	f2.api.mu.Lock()
+	defer f2.api.mu.Unlock()
+	if len(f2.api.messages) != 1 {
+		t.Fatalf("want one post, got %+v", f2.api.messages)
+	}
+}
+
 func TestSlackIdentify(t *testing.T) {
 	f := newSlackFixture(t)
 	conn, wakes := f.stream()
