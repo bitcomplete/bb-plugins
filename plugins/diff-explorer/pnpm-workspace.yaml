@@ -8,4 +8,5 @@ strictDepBuilds: true
 onlyBuiltDependencies:
   - esbuild@0.28.2
 overrides:
+  cross-spawn: 7.1.2
   dompurify: 3.5.1
