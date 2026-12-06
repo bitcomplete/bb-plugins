@@ -588,7 +588,7 @@ a steward's or the project steward's turn the plugin compacts its context once
 it holds more than a setting (120,000 tokens by default), and before a wake
 that would push it over. Left to the provider, compaction comes near the
 window's end, and every turn before then reads the whole transcript. A wake
-too long to send is cut in its snapshot, never in what changed. The steward acts and must end its turn with `steward_report`,
+too long to send gives up its snapshot and then its playbook text, never its newest guidance or what changed. The steward acts and must end its turn with `steward_report`,
 which writes the status record:
 
 | Field | Holds |

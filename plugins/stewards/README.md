@@ -182,7 +182,10 @@ install on a stock bb: one repository, no Linear, no hooks service.
 - **Wakes are self-contained**: playbook instructions for the phase, the
   ready gate, guidance and holds, the snapshot, and what changed. Each
   woken turn ends with `steward_report`, the status record. A wake past
-  30,000 characters is cut in its snapshot, never in what changed. Because
+  30,000 characters gives up its snapshot first and then the head's playbook
+  text, never its newest guidance, the deployment lines or what changed:
+  older guidance is named by count with a `bb stewards show <key>` pointer.
+  Because
   a wake carries what the steward needs, its transcript can go: after a
   steward's or the project steward's turn, the plugin compacts its context
   once it holds more than **Compact a steward above this many context
