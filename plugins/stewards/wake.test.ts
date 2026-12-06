@@ -488,6 +488,64 @@ describe("the nightly prompt", () => {
     expect(wake.length).toBeLessThanOrEqual(WAKE_MAX_CHARS + 200);
   });
 
+  describe("the guidance budget (BB-425)", () => {
+    /** A guidance history of `count` entries, oldest first, the newest marked. */
+    function guidanceHistory(count: number, chars: number, newest = "NEWEST_GUIDANCE_ENTRY") {
+      return Array.from({ length: count }, (_, i) => ({
+        at: T + i,
+        by: "owner",
+        text: i === count - 1 ? newest : `Guidance entry ${i}: ${"g".repeat(chars)}`,
+      }));
+    }
+
+    /** A binding whose guidance is `history`, with `s` the store that holds it. */
+    function withGuidance(history: ReturnType<typeof guidanceHistory>) {
+      const { s, bind } = world();
+      const base = bind("ENG-12");
+      s.patch(base.id, { guidance: history });
+      return { s, binding: s.binding(base.id)! };
+    }
+
+    it("always shows the newest guidance and names the dropped older entries", () => {
+      // Twenty 3,000-character entries: 60,000 characters of history, well
+      // over the wake cap on its own.
+      const { binding } = withGuidance(guidanceHistory(20, 3_000));
+      const wake = formatWake(wakeInput({ binding, changes: ["Something changed."] }));
+      expect(wake).toContain("NEWEST_GUIDANCE_ENTRY");
+      expect(wake).toContain("## 5. What changed since your last turn");
+      expect(wake).toContain("- Something changed.");
+      expect(wake).toMatch(/End your turn with steward_report/u);
+      expect(wake).toMatch(/older guidance entr(?:y|ies) not shown/u);
+      expect(wake).toContain("bb stewards show ENG-12");
+      expect(wake.length).toBeLessThanOrEqual(WAKE_MAX_CHARS + 200);
+    });
+
+    it("adds no dropped-entries pointer when nothing is dropped", () => {
+      const { binding } = withGuidance(guidanceHistory(3, 50, "SHOWN_ENTRY"));
+      const wake = formatWake(wakeInput({ binding }));
+      expect(wake).toContain("SHOWN_ENTRY");
+      expect(wake).not.toContain("not shown");
+      expect(wake).not.toContain("bb stewards show");
+    });
+
+    it("keeps the tail and the newest guidance when a large playbook leaves no room", () => {
+      const { binding } = withGuidance(guidanceHistory(10, 3_000));
+      const parsed = parsePlaybook(LINEAR_TICKETS, "linear-tickets");
+      if (!parsed.ok) throw new Error(parsed.error);
+      const playbook = { ...parsed.value, general: "p".repeat(25_000) };
+      const wake = formatWake(wakeInput({ binding, playbook, changes: ["Something changed."] }));
+      expect(wake).toContain("NEWEST_GUIDANCE_ENTRY");
+      // The head gives way, but a slice of the snapshot and the whole tail
+      // still reach the steward (BB-425).
+      expect(wake).toContain("## 4. Snapshot");
+      expect(wake).toContain("## 5. What changed since your last turn");
+      expect(wake).toContain("- Something changed.");
+      expect(wake).toMatch(/End your turn with steward_report/u);
+      expect(wake).toContain("… (");
+      expect(wake.length).toBeLessThanOrEqual(WAKE_MAX_CHARS + 200);
+    });
+  });
+
   it("names the five resolution kinds and how a credential is forwarded (BB-51, BB-176)", () => {
     const { s, bind } = world();
     const b = bind("ENG-12");
@@ -1249,18 +1307,39 @@ describe("the per-turn brief cap (BB-254)", () => {
     }
   });
 
-  it("clips the middle first when a brief is over the cap, keeping the prefix and the steward_report tail", () => {
+  it("keeps the newest guidance and the steward_report tail when a brief is over the cap", () => {
+    // The production shape: a large guidance-unit index (this project's real
+    // `.bb` is ~90 units) ends the clipped middle, so a clip that kept the
+    // middle's end would drop the guidance before it (BB-425).
+    const units = Array.from({ length: 90 }, (_, i) => ({
+      id: `gu_${String(i).padStart(16, "0")}`,
+      file: i < 60 ? "AGENTS.md" : "stewards/playbooks/linear-tickets.md",
+      heading: `Section ${i}`,
+      text: `Guidance paragraph number ${i}. `.repeat(6),
+      lessonId: null,
+    }));
     const { input } = briefInputFor("linear-tickets", LINEAR_TICKETS, { firstGuidance: "x".repeat(40_000), lastGuidance: "SENTINEL_LAST_GUIDANCE" });
-    const full = formatBrief(input);
-    expect(full.length).toBeGreaterThan(BRIEF_MAX_CHARS);
-    expect(full).toContain("SENTINEL_LAST_GUIDANCE");
-    const brief = formatBrief(input, BRIEF_MAX_CHARS);
+    const brief = formatBrief({ ...input, guidance: units }, BRIEF_MAX_CHARS);
     expect(brief.startsWith(BRIEF_PREFIX)).toBe(true);
     const lines = brief.split("\n");
     expect(lines[lines.length - 1]).toMatch(/^End your turn with steward_report; requeueAfter defaults to /u);
-    // The middle gave way, not the head or the tail.
-    expect(brief).toContain("… (");
-    expect(brief).not.toContain("SENTINEL_LAST_GUIDANCE");
+    // The newest guidance is always shown, and the dropped older entries are
+    // named by count rather than silently lost (BB-425).
+    expect(brief).toContain("SENTINEL_LAST_GUIDANCE");
+    expect(brief).toContain("bb stewards show ENG-1");
     expect(brief).toContain(STANDING_RULES[0]!);
+    expect(brief.length).toBeLessThanOrEqual(BRIEF_MAX_CHARS + 200);
+  });
+
+  it("keeps the newest guidance and the tail when a large playbook leaves no room (BB-425)", () => {
+    // A playbook body large enough to fill the budget, plus a guidance history
+    // the helper has to bound: the newest entry and the tail still survive.
+    const { playbook, input } = briefInputFor("linear-tickets", LINEAR_TICKETS, { guidance: 300 });
+    const brief = formatBrief({ ...input, playbook: { ...playbook, general: "p".repeat(25_000) } }, BRIEF_MAX_CHARS);
+    expect(brief).toContain("Guidance entry 299: do the thing carefully and report.");
+    const lines = brief.split("\n");
+    expect(lines[lines.length - 1]).toMatch(/^End your turn with steward_report; requeueAfter defaults to /u);
+    expect(brief).toContain("… (");
+    expect(brief.length).toBeLessThanOrEqual(BRIEF_MAX_CHARS + 200);
   });
 });

@@ -26,11 +26,36 @@ import { currentStoredGate, type StoredGate } from "./assessed-gate.js";
 import { conflictsOf, openPull, type Conflict } from "./schedule.js";
 import { SNAPSHOT_COMMENTS_MAX, type EntitySnapshot, type SessionWake, type SnapshotChild, type SnapshotComment, type Source, type WorkflowRun } from "./source-contract.js";
 import { waitPhrase, type WaitKind } from "./wait.js";
-import { needChoices, ESCALATED_NEED_KINDS, RESOLUTION_KINDS, STEWARD_NEED_KINDS, type Assumption, type Binding, type DepsDecision, type Escalation, type Lesson, type Need, type Observed, type PlaybookRefresh, type Question, type Worker } from "./store.js";
+import { needChoices, ESCALATED_NEED_KINDS, RESOLUTION_KINDS, STEWARD_NEED_KINDS, type Assumption, type Binding, type DepsDecision, type Escalation, type GuidanceEntry, type Lesson, type Need, type Observed, type PlaybookRefresh, type Question, type Worker } from "./store.js";
 import type { CheckFinding } from "./template-stamp.js";
 
-/** A wake longer than this is cut in its snapshot, never in what changed or what to do. */
+/**
+ * A wake longer than this is cut in its middle, never in what changed or what
+ * to do: the snapshot gives way first (keeping its header and first lines),
+ * then the head's playbook text, while the guidance block and the deployment
+ * lines at the head's end and the tail are kept (BB-425).
+ */
 export const WAKE_MAX_CHARS = 30_000;
+
+/**
+ * The guidance history a wake or brief renders before it names the rest
+ * (BB-425). The newest entry is always shown in full; older entries are kept
+ * newest-first while this budget allows. It is smaller than `HEAD_END_CHARS`,
+ * so a head clipped at the end still carries the whole block.
+ */
+export const GUIDANCE_MAX_CHARS = 12_000;
+
+/** Room reserved in the guidance budget for the dropped-entries note. */
+const GUIDANCE_NOTE_CHARS = 200;
+
+/** The characters of a clipped head's start that are kept: the title and the first instructions (BB-425). */
+const HEAD_START_CHARS = 3_000;
+
+/** The characters of a clipped head's end that are kept: the guidance block and the deployment lines (BB-425). */
+const HEAD_END_CHARS = 24_000;
+
+/** The slice of the middle a wake keeps when the head alone is over budget, so the snapshot header and its first lines still reach the steward (BB-425). */
+const MIDDLE_MIN_CHARS = 800;
 
 /** The characters of a unit's own text a wake or brief shows; the `gu_` id is what is cited (BB-288). */
 const GUIDANCE_UNIT_CHARS = 120;
@@ -186,17 +211,70 @@ function workerQuestionLines(q: WorkerQuestion): string[] {
 }
 
 /**
- * Join a message's three parts within WAKE_MAX_CHARS, cutting the middle
- * (the snapshot, the list of bindings) and keeping the head and the tail: the
- * tail says what changed and what to do, which a cut wake must not lose.
+ * One binding's guidance within `budget`, newest always in full (BB-425).
+ * Older entries are kept newest-first while the budget allows; the dropped
+ * ones are named by count with a pointer to `bb stewards show <entityKey>`.
+ * With nothing dropped the lines are exactly the ones the wake always
+ * rendered, so an under-budget wake is unchanged.
+ */
+function guidanceLines(guidance: readonly GuidanceEntry[], entityKey: string, budget = GUIDANCE_MAX_CHARS): string[] {
+  if (guidance.length === 0) return ["No standing guidance."];
+  const line = (g: GuidanceEntry) => `- ${iso(g.at)} (${g.by}): ${g.text}`;
+  const kept: string[] = [line(guidance[guidance.length - 1]!)];
+  let used = kept[0]!.length;
+  let dropped = 0;
+  for (let i = guidance.length - 2; i >= 0; i--) {
+    const next = line(guidance[i]!);
+    // Reserve room for the note, so naming the dropped entries cannot itself
+    // push the block past the budget.
+    if (used + next.length + 1 + GUIDANCE_NOTE_CHARS > budget) {
+      dropped = i + 1;
+      break;
+    }
+    kept.push(next);
+    used += next.length + 1;
+  }
+  kept.reverse();
+  if (dropped === 0) return kept;
+  return [`- ${dropped} older guidance ${dropped === 1 ? "entry" : "entries"} not shown; run \`bb stewards show ${entityKey}\`.`, ...kept];
+}
+
+/**
+ * Keep the start and the end of a block, naming what was cut from its middle.
+ * The end is given `endChars` when the budget allows; the start takes the
+ * rest. Used for the head, where the start (the title) and the end (the
+ * guidance block and the deployment lines) must survive (BB-425).
+ */
+function clipMiddle(text: string, maxChars: number, endChars: number, startChars = endChars): string {
+  if (text.length <= maxChars) return text;
+  const room = Math.max(0, maxChars - 60);
+  // The end is the priority: it carries the guidance block and the deployment
+  // lines. The start gets whatever is left, up to `startChars`.
+  const keepEnd = Math.min(endChars, room);
+  const keepStart = Math.min(startChars, Math.max(0, room - keepEnd));
+  const cut = text.length - keepStart - keepEnd;
+  return `${text.slice(0, keepStart)}\n… (${cut} more characters)\n${text.slice(text.length - keepEnd)}`;
+}
+
+/**
+ * Join a message's parts within `maxChars`. The middle gives way first, cut
+ * from its end (the snapshot's guidance index, the bindings list). When the
+ * head alone would swallow the tail, the head's own middle (the playbook
+ * text) is cut too, keeping its start and its end — the guidance block and
+ * the deployment lines — while a slice of the middle and the tail are kept
+ * (BB-425).
  */
 function fit(head: string[], middle: string[], tail: string[], maxChars = WAKE_MAX_CHARS): string {
   const h = head.join("\n");
   const t = tail.join("\n");
-  const room = maxChars - h.length - t.length - 200;
   const m = middle.join("\n");
-  if (room <= 0) return clip([h, t].join("\n"), maxChars);
-  return [h, clip(m, room), t].join("\n");
+  const room = maxChars - h.length - t.length - 200;
+  if (room >= 0) return [h, clip(m, room), t].join("\n");
+  // The head alone is over budget. Keep the middle's first slice, so the
+  // snapshot header and its first lines still reach the steward, and give the
+  // rest of the budget to the head's ends. The tail is never touched.
+  const middleSlice = clip(m, MIDDLE_MIN_CHARS);
+  return [clipMiddle(h, maxChars - t.length - 200 - middleSlice.length, HEAD_END_CHARS, HEAD_START_CHARS), middleSlice, t].join("\n");
 }
 
 /** Why this wake: an ordinary reconcile, or a lifecycle turn with its own instructions. */
@@ -650,8 +728,7 @@ export function formatWake(input: WakeInput): string {
   }
 
   out.push("", "## 3. Guidance, priority, holds and scheduling", "");
-  if (binding.guidance.length === 0) out.push("No standing guidance.");
-  for (const g of binding.guidance) out.push(`- ${iso(g.at)} (${g.by}): ${g.text}`);
+  out.push(...guidanceLines(binding.guidance, binding.entityKey));
   out.push(`- Priority: ${binding.priority ?? "normal"}`);
   out.push(holdLine(binding, "take no new actions and start no workers until it is lifted."));
   const idleWake = initiativeIdleWakeLine(binding, input.now);
@@ -747,9 +824,8 @@ function briefGateLine(gate: GateState, escalations: Escalation[]): string {
  * ready gate, the spawn command, phase instructions, guidance and holds, the
  * standing rules and "end with steward_report". `bb stewards brief` prints it
  * whole; the per-turn system context injects it with a character budget, and
- * clips the middle (phase instructions, the gate's detail and guidance),
- * never the head or the tail, so a compacted steward still gets what it must
- * act on.
+ * clips the middle first and then the head's playbook text, never the tail or
+ * the newest guidance, so a compacted steward still gets what it must act on.
  */
 export function formatBrief(input: BriefInput, maxChars?: number): string {
   const { binding: b, playbook, gate } = input;
@@ -781,15 +857,19 @@ export function formatBrief(input: BriefInput, maxChars?: number): string {
     middle.push("", `## Phase: ${phase}`, "", section === null ? "(The playbook has no section for this phase; use the general instructions and escalate a decision if unsure.)" : section);
   }
   if (playbook.general !== "") middle.push("", "## General", "", playbook.general);
-  middle.push("", "## Guidance and holds", "");
-  if (b.guidance.length === 0) middle.push("No standing guidance.");
-  for (const g of b.guidance) middle.push(`- ${iso(g.at)} (${g.by}): ${g.text}`);
-  middle.push(`- Priority: ${b.priority ?? "normal"}`);
-  middle.push(holdLine(b, "take no new actions and start no workers until it is lifted."));
-  middle.push(...schedulingLines(b, input.conflicts ?? [], escalations));
+  // BB-288: the guidance-unit index ends the middle, so `fit` clips it first.
+  // The binding's own guidance sits in the tail, which `fit` never clips, so a
+  // compacted steward always has its newest guidance (BB-425).
   middle.push(...guidanceUnitLines(input.guidance ?? []));
 
   const tail: string[] = [
+    "",
+    "## Guidance and holds",
+    "",
+    ...guidanceLines(b.guidance, b.entityKey),
+    `- Priority: ${b.priority ?? "normal"}`,
+    holdLine(b, "take no new actions and start no workers until it is lifted."),
+    ...schedulingLines(b, input.conflicts ?? [], escalations),
     "",
     "## Standing rules",
     "",
@@ -936,8 +1016,7 @@ export function formatOpsWake(input: OpsWakeInput): string {
   if (input.autoAdopt.length > 0) out.push(autoAdoptInstruction(input.target, input.autoAdopt, input.label, "ops"));
 
   out.push("", "## 2. Guidance, priority and holds", "");
-  if (binding.guidance.length === 0) out.push("No standing guidance.");
-  for (const g of binding.guidance) out.push(`- ${iso(g.at)} (${g.by}): ${g.text}`);
+  out.push(...guidanceLines(binding.guidance, binding.entityKey));
   out.push(`- Priority: ${binding.priority ?? "normal"}`);
   out.push(!bindingHeld(binding) ? "- Hold: none" : `- **HOLD: ${binding.hold}** — file and comment nothing until it is lifted.`);
   if (derivedStalled(binding, look.at)) out.push("", ...stalledWaitLines(binding));
@@ -1064,8 +1143,7 @@ export function formatDepsWake(input: DepsWakeInput): string {
   );
 
   out.push("", "## 2. Guidance, priority and holds", "");
-  if (binding.guidance.length === 0) out.push("No standing guidance.");
-  for (const g of binding.guidance) out.push(`- ${iso(g.at)} (${g.by}): ${g.text}`);
+  out.push(...guidanceLines(binding.guidance, binding.entityKey));
   out.push(`- Priority: ${binding.priority ?? "normal"}`);
   out.push(!bindingHeld(binding) ? "- Hold: none" : `- **HOLD: ${binding.hold}** — file and comment nothing until it is lifted.`);
   if (derivedStalled(binding, look.at)) out.push("", ...stalledWaitLines(binding));
@@ -1194,8 +1272,7 @@ export function formatBacklogWake(input: BacklogWakeInput): string {
   );
 
   out.push("", "## 2. Guidance, priority and holds", "");
-  if (binding.guidance.length === 0) out.push("No standing guidance.");
-  for (const g of binding.guidance) out.push(`- ${iso(g.at)} (${g.by}): ${g.text}`);
+  out.push(...guidanceLines(binding.guidance, binding.entityKey));
   out.push(`- Priority: ${binding.priority ?? "normal"}`);
   out.push(!bindingHeld(binding) ? "- Hold: none" : `- **HOLD: ${binding.hold}** — file and comment nothing until it is lifted.`);
   if (derivedStalled(binding, look.at)) out.push("", ...stalledWaitLines(binding));
@@ -1307,8 +1384,7 @@ export function formatSentryWake(input: SentryWakeInput): string {
   if (input.autoAdopt.length > 0) out.push(autoAdoptInstruction(input.target, input.autoAdopt, input.label, "ops"));
 
   out.push("", "## 2. Guidance, priority and holds", "");
-  if (binding.guidance.length === 0) out.push("No standing guidance.");
-  for (const g of binding.guidance) out.push(`- ${iso(g.at)} (${g.by}): ${g.text}`);
+  out.push(...guidanceLines(binding.guidance, binding.entityKey));
   out.push(`- Priority: ${binding.priority ?? "normal"}`);
   out.push(!bindingHeld(binding) ? "- Hold: none" : `- **HOLD: ${binding.hold}** — file and comment nothing until it is lifted.`);
   if (derivedStalled(binding, look.at)) out.push("", ...stalledWaitLines(binding));
@@ -1448,8 +1524,7 @@ export function formatAlertmanagerWake(input: AlertmanagerWakeInput): string {
   if (input.autoAdopt.length > 0) out.push(autoAdoptInstruction(input.target, input.autoAdopt, input.label, "ops"));
 
   out.push("", "## 2. Guidance, priority and holds", "");
-  if (binding.guidance.length === 0) out.push("No standing guidance.");
-  for (const g of binding.guidance) out.push(`- ${iso(g.at)} (${g.by}): ${g.text}`);
+  out.push(...guidanceLines(binding.guidance, binding.entityKey));
   out.push(`- Priority: ${binding.priority ?? "normal"}`);
   out.push(!bindingHeld(binding) ? "- Hold: none" : `- **HOLD: ${binding.hold}** — file and comment nothing until it is lifted.`);
   if (derivedStalled(binding, look.at)) out.push("", ...stalledWaitLines(binding));
