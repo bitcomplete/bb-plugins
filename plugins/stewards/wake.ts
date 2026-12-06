@@ -31,9 +31,9 @@ import type { CheckFinding } from "./template-stamp.js";
 
 /**
  * A wake longer than this is cut in its middle, never in what changed or what
- * to do: the snapshot gives way first, then the head's playbook text, while
- * the guidance block and the deployment lines at the head's end and the tail
- * are kept (BB-425).
+ * to do: the snapshot gives way first (keeping its header and first lines),
+ * then the head's playbook text, while the guidance block and the deployment
+ * lines at the head's end and the tail are kept (BB-425).
  */
 export const WAKE_MAX_CHARS = 30_000;
 
@@ -53,6 +53,9 @@ const HEAD_START_CHARS = 3_000;
 
 /** The characters of a clipped head's end that are kept: the guidance block and the deployment lines (BB-425). */
 const HEAD_END_CHARS = 24_000;
+
+/** The slice of the middle a wake keeps when the head alone is over budget, so the snapshot header and its first lines still reach the steward (BB-425). */
+const MIDDLE_MIN_CHARS = 800;
 
 /** The characters of a unit's own text a wake or brief shows; the `gu_` id is what is cited (BB-288). */
 const GUIDANCE_UNIT_CHARS = 120;
@@ -240,9 +243,7 @@ function guidanceLines(guidance: readonly GuidanceEntry[], entityKey: string, bu
  * Keep the start and the end of a block, naming what was cut from its middle.
  * The end is given `endChars` when the budget allows; the start takes the
  * rest. Used for the head, where the start (the title) and the end (the
- * guidance block and the deployment lines) must survive, and for the
- * snapshot, where the entity's facts at the start and the guidance index at
- * the end both matter (BB-425).
+ * guidance block and the deployment lines) must survive (BB-425).
  */
 function clipMiddle(text: string, maxChars: number, endChars: number, startChars = endChars): string {
   if (text.length <= maxChars) return text;
@@ -256,10 +257,11 @@ function clipMiddle(text: string, maxChars: number, endChars: number, startChars
 }
 
 /**
- * Join a message's parts within `maxChars`. The snapshot gives way first, in
- * its middle. When the head alone would swallow the tail, the head's own
- * middle (the playbook text) is cut too, keeping its start and its end — the
- * guidance block and the deployment lines — and the tail is never touched
+ * Join a message's parts within `maxChars`. The middle gives way first, cut
+ * from its end (the snapshot's guidance index, the bindings list). When the
+ * head alone would swallow the tail, the head's own middle (the playbook
+ * text) is cut too, keeping its start and its end — the guidance block and
+ * the deployment lines — while a slice of the middle and the tail are kept
  * (BB-425).
  */
 function fit(head: string[], middle: string[], tail: string[], maxChars = WAKE_MAX_CHARS): string {
@@ -267,8 +269,12 @@ function fit(head: string[], middle: string[], tail: string[], maxChars = WAKE_M
   const t = tail.join("\n");
   const m = middle.join("\n");
   const room = maxChars - h.length - t.length - 200;
-  if (room >= 0) return [h, clipMiddle(m, room, Math.floor(room / 2)), t].join("\n");
-  return [clipMiddle(h, maxChars - t.length - 200, HEAD_END_CHARS, HEAD_START_CHARS), t].join("\n");
+  if (room >= 0) return [h, clip(m, room), t].join("\n");
+  // The head alone is over budget. Keep the middle's first slice, so the
+  // snapshot header and its first lines still reach the steward, and give the
+  // rest of the budget to the head's ends. The tail is never touched.
+  const middleSlice = clip(m, MIDDLE_MIN_CHARS);
+  return [clipMiddle(h, maxChars - t.length - 200 - middleSlice.length, HEAD_END_CHARS, HEAD_START_CHARS), middleSlice, t].join("\n");
 }
 
 /** Why this wake: an ordinary reconcile, or a lifecycle turn with its own instructions. */
@@ -851,14 +857,19 @@ export function formatBrief(input: BriefInput, maxChars?: number): string {
     middle.push("", `## Phase: ${phase}`, "", section === null ? "(The playbook has no section for this phase; use the general instructions and escalate a decision if unsure.)" : section);
   }
   if (playbook.general !== "") middle.push("", "## General", "", playbook.general);
-  middle.push("", "## Guidance and holds", "");
-  middle.push(...guidanceLines(b.guidance, b.entityKey));
-  middle.push(`- Priority: ${b.priority ?? "normal"}`);
-  middle.push(holdLine(b, "take no new actions and start no workers until it is lifted."));
-  middle.push(...schedulingLines(b, input.conflicts ?? [], escalations));
+  // BB-288: the guidance-unit index ends the middle, so `fit` clips it first.
+  // The binding's own guidance sits in the tail, which `fit` never clips, so a
+  // compacted steward always has its newest guidance (BB-425).
   middle.push(...guidanceUnitLines(input.guidance ?? []));
 
   const tail: string[] = [
+    "",
+    "## Guidance and holds",
+    "",
+    ...guidanceLines(b.guidance, b.entityKey),
+    `- Priority: ${b.priority ?? "normal"}`,
+    holdLine(b, "take no new actions and start no workers until it is lifted."),
+    ...schedulingLines(b, input.conflicts ?? [], escalations),
     "",
     "## Standing rules",
     "",

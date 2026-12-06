@@ -535,6 +535,9 @@ describe("the nightly prompt", () => {
       const playbook = { ...parsed.value, general: "p".repeat(25_000) };
       const wake = formatWake(wakeInput({ binding, playbook, changes: ["Something changed."] }));
       expect(wake).toContain("NEWEST_GUIDANCE_ENTRY");
+      // The head gives way, but a slice of the snapshot and the whole tail
+      // still reach the steward (BB-425).
+      expect(wake).toContain("## 4. Snapshot");
       expect(wake).toContain("## 5. What changed since your last turn");
       expect(wake).toContain("- Something changed.");
       expect(wake).toMatch(/End your turn with steward_report/u);
@@ -1305,8 +1308,18 @@ describe("the per-turn brief cap (BB-254)", () => {
   });
 
   it("keeps the newest guidance and the steward_report tail when a brief is over the cap", () => {
+    // The production shape: a large guidance-unit index (this project's real
+    // `.bb` is ~90 units) ends the clipped middle, so a clip that kept the
+    // middle's end would drop the guidance before it (BB-425).
+    const units = Array.from({ length: 90 }, (_, i) => ({
+      id: `gu_${String(i).padStart(16, "0")}`,
+      file: i < 60 ? "AGENTS.md" : "stewards/playbooks/linear-tickets.md",
+      heading: `Section ${i}`,
+      text: `Guidance paragraph number ${i}. `.repeat(6),
+      lessonId: null,
+    }));
     const { input } = briefInputFor("linear-tickets", LINEAR_TICKETS, { firstGuidance: "x".repeat(40_000), lastGuidance: "SENTINEL_LAST_GUIDANCE" });
-    const brief = formatBrief(input, BRIEF_MAX_CHARS);
+    const brief = formatBrief({ ...input, guidance: units }, BRIEF_MAX_CHARS);
     expect(brief.startsWith(BRIEF_PREFIX)).toBe(true);
     const lines = brief.split("\n");
     expect(lines[lines.length - 1]).toMatch(/^End your turn with steward_report; requeueAfter defaults to /u);
@@ -1315,6 +1328,7 @@ describe("the per-turn brief cap (BB-254)", () => {
     expect(brief).toContain("SENTINEL_LAST_GUIDANCE");
     expect(brief).toContain("bb stewards show ENG-1");
     expect(brief).toContain(STANDING_RULES[0]!);
+    expect(brief.length).toBeLessThanOrEqual(BRIEF_MAX_CHARS + 200);
   });
 
   it("keeps the newest guidance and the tail when a large playbook leaves no room (BB-425)", () => {
