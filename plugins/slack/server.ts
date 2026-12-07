@@ -241,6 +241,17 @@ export const rpcContract = defineRpcContract({
       hooks: z.object({ configured: z.boolean(), connected: z.boolean(), state: z.string() }),
     }),
   },
+  /**
+   * The hooks-service connection this server's Slack identity is bound to, or
+   * null while it is not connected. Only the stewards plugin may read it: the
+   * alert-channel history and reply endpoints (BB-419) require a connection
+   * with a current Slack identity, which only this plugin holds, and the id is
+   * handed over for that one use, never to a client.
+   */
+  hooksConnection: {
+    input: z.null(),
+    output: z.object({ connection: z.string().nullable() }),
+  },
   /** Start a "Sign in with Slack" flow and return the URL to open. */
   signinStart: {
     input: z.null(),
@@ -2194,6 +2205,10 @@ export function createSlackPlugin(deps: SlackPluginDeps): (bb: BbPluginApi) => P
 
     bb.rpc.register(rpcContract, {
       status,
+      async hooksConnection(_input, { experimental_caller: caller }) {
+        if (caller.kind !== "plugin" || caller.pluginId !== "stewards") throw new Error("only the stewards plugin reads the hooks connection");
+        return { connection: hooks.connectionId };
+      },
       async searchChannels({ query }) {
         return channelSearch(query ?? "");
       },

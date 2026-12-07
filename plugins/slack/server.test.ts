@@ -353,6 +353,19 @@ describe("Slack plugin", () => {
     await s.stop();
   });
 
+  it("hands only the stewards plugin the current hooks connection id", async () => {
+    const caller = { experimental_caller: { kind: "plugin" as const, pluginId: "stewards" } };
+    // Not connected yet: null, and a client cannot read it.
+    const idle = await setup();
+    await expect(idle.harness.callRpc("hooksConnection")).rejects.toThrow(/only the stewards plugin/u);
+    expect(await idle.harness.callRpc("hooksConnection", null, caller)).toEqual({ connection: null });
+    // Connected: the id from the hello, still only to the stewards plugin.
+    const s = await live();
+    expect(await s.harness.callRpc("hooksConnection", null, caller)).toEqual({ connection: "c_1" });
+    await expect(s.harness.callRpc("hooksConnection")).rejects.toThrow(/only the stewards plugin/u);
+    await s.stop();
+  });
+
   it("starts sign-in through the service and stores the state against the connection", async () => {
     const s = await live();
     const { url } = (await s.harness.callRpc("signinStart")) as { url: string };

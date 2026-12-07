@@ -13761,17 +13761,78 @@ describe("the Job-failure triage reply (BB-419)", () => {
 
   const roles = (evidence: string[]) => JSON.stringify({ version: 2, roles: { ops: { team: "ENG", alertmanager: { namespaces: [NAMESPACE], evidence } } }, holders: { jane: ["ops"] } });
 
-  async function watching(options: { alerts?: Array<Record<string, unknown>>; evidence?: string[]; kubectlOver?: Parameters<typeof fakeKubectl>[0] } = {}) {
+  async function watching(
+    options: {
+      alerts?: Array<Record<string, unknown>>;
+      evidence?: string[];
+      kubectlOver?: Parameters<typeof fakeKubectl>[0];
+      /** The alert channel setting; omitted leaves the Slack half off. */
+      alertChannel?: string;
+      slack?: { connection?: string | null; messages?: Array<Record<string, unknown>>; replyStatus?: number };
+    } = {},
+  ) {
     const am = fakeAlertmanager(options.alerts ?? [jobAlert()]);
     const k = fakeKubectl(options.kubectlOver);
-    const t = await setup({ fetch: am.fetchImpl, kubectl: k.kubectl, env: { ALERTMANAGER_URL: AM_URL } });
+    const slackCalls: Array<{ path: string; body: Record<string, unknown> | null }> = [];
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const u = new URL(String(url));
+      if (u.pathname.startsWith("/api/v2/")) return am.fetchImpl(url, init);
+      if (u.pathname === "/v1/slack/alert-channel/history") {
+        slackCalls.push({ path: u.pathname, body: null });
+        return Response.json({ messages: options.slack?.messages ?? [] });
+      }
+      if (u.pathname === "/v1/slack/alert-channel/reply") {
+        slackCalls.push({ path: u.pathname, body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+        const status = options.slack?.replyStatus ?? 200;
+        return new Response(status === 200 ? `{"ok":true}` : `{"error":"slack-refused"}`, { status, headers: { "content-type": "application/json" } });
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+    const t = await setup(
+      { fetch: fetchImpl, kubectl: k.kubectl, env: { ALERTMANAGER_URL: AM_URL, ...(options.alertChannel === undefined ? {} : { BB_HOOKS_URL: "http://hooks.test:8081" }) } },
+      options.alertChannel === undefined ? {} : { alertChannel: options.alertChannel },
+      undefined,
+      undefined,
+      (w) => {
+        // The first reconcile runs inside `setup`, so the Slack RPC must be
+        // answered before the plugin is built.
+        const original = w.sdk.plugins.callRpc as unknown as (args: unknown) => Promise<unknown>;
+        (w.sdk.plugins as unknown as { callRpc: unknown }).callRpc = async (args: unknown) => {
+          const call = args as { pluginId: string; method: string };
+          if (call.pluginId === "slack" && call.method === "hooksConnection") return { connection: options.slack?.connection === undefined ? "c_test" : options.slack.connection };
+          return original(args);
+        };
+      },
+    );
     t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["ENG"] } });
     t.files[ROLES_FILE] = roles(options.evidence ?? [NAMESPACE]);
     t.files[playbookPath("ops-watch")] = OPS_WATCH;
     await t.hooks.sweep();
     await t.flush();
-    return { t, am, k };
+    return { t, am, k, slackCalls };
   }
+
+  /** The Alertmanager steward's wake text, where a "no Slack reply" reason lands. */
+  const wakeText = (t: Awaited<ReturnType<typeof watching>>["t"]) => {
+    const steward = t.spawns.find((x) => String(x.title).startsWith("Alertmanager watch"));
+    return steward === undefined ? "" : [String(steward.prompt), ...t.sends.filter((x) => x.threadId === steward.id).map((x) => x.text)].join("\n");
+  };
+
+  const ALERT_CHANNEL = "C09FY8R2Y05";
+  const matchedMessage = () => ({
+    ts: "1795751111.152339",
+    text: "Firing: KubeJobFailed",
+    attachments: [
+      {
+        title: "KubeJobFailed",
+        text: "Job failed to complete",
+        fields: [
+          { title: "job_name", value: JOB },
+          { title: "namespace", value: NAMESPACE },
+        ],
+      },
+    ],
+  });
 
   it("composes the three-heading reply from the real reader and records the occurrence once", async () => {
     const { t, k } = await watching();
@@ -13814,6 +13875,54 @@ describe("the Job-failure triage reply (BB-419)", () => {
     const occ = t.hooks.store.triageOccurrence("p1", KEY)!;
     expect(occ.text).toContain("could not be read");
     expect(occ.text).toContain("What remains to check");
+  });
+
+  it("posts one reply under the matched parent and records the posted ts", async () => {
+    const { t, slackCalls } = await watching({ alertChannel: ALERT_CHANNEL, slack: { messages: [matchedMessage()] } });
+    expect(slackCalls.map((c) => c.path)).toEqual(["/v1/slack/alert-channel/history", "/v1/slack/alert-channel/reply"]);
+    const reply = slackCalls.find((c) => c.path === "/v1/slack/alert-channel/reply")!.body!;
+    expect(reply).toMatchObject({ channel: ALERT_CHANNEL, parent_ts: "1795751111.152339", request_id: "1795751111.152339" });
+    expect(String(reply.text)).toContain("**What failed?**");
+    expect(String(reply.text)).toContain("not proof of data catch-up");
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBe("1795751111.152339");
+  });
+
+  it("posts at most one reply for a repeated delivery", async () => {
+    const { t, slackCalls } = await watching({ alertChannel: ALERT_CHANNEL, slack: { messages: [matchedMessage()] } });
+    const replies = () => slackCalls.filter((c) => c.path === "/v1/slack/alert-channel/reply").length;
+    expect(replies()).toBe(1);
+    t.hooks.alertmanagerDoorbell(FP, NAMESPACE, "firing");
+    await t.flush();
+    expect(replies()).toBe(1);
+  });
+
+  it("posts nothing and notes why when the parent cannot be matched safely", async () => {
+    const { t, slackCalls } = await watching({ alertChannel: ALERT_CHANNEL, slack: { messages: [{ ts: "1.001", text: "Firing: SomeOtherAlert", attachments: [] }] } });
+    expect(wakeText(t)).toContain("No Slack reply");
+    expect(slackCalls.map((c) => c.path)).toEqual(["/v1/slack/alert-channel/history"]);
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBeNull();
+  });
+
+  it("notes a failed post, leaves the occurrence claimed and does not retry", async () => {
+    const { t, slackCalls } = await watching({ alertChannel: ALERT_CHANNEL, slack: { messages: [matchedMessage()], replyStatus: 502 } });
+    expect(wakeText(t)).toContain("No Slack reply");
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBeNull();
+    t.hooks.alertmanagerDoorbell(FP, NAMESPACE, "firing");
+    await t.flush();
+    expect(slackCalls.filter((c) => c.path === "/v1/slack/alert-channel/reply")).toHaveLength(1);
+  });
+
+  it("stays off with no alert channel configured, and touches no Slack endpoint", async () => {
+    const { t, slackCalls } = await watching({ slack: { messages: [matchedMessage()] } });
+    expect(slackCalls).toEqual([]);
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBeNull();
+  });
+
+  it("notes the missing Slack connection instead of posting when the channel is set but there is none", async () => {
+    const { t, slackCalls } = await watching({ alertChannel: ALERT_CHANNEL, slack: { connection: null } });
+    expect(wakeText(t)).toContain("no current Slack connection");
+    expect(slackCalls).toEqual([]);
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBeNull();
   });
 });
 

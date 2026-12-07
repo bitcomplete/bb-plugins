@@ -27,7 +27,7 @@ export const SUBSCRIBE_BATCH = 100;
  * before the token existed. Read at request time so a restart (or a test)
  * can change it.
  */
-function subscriberAuth(): Record<string, string> {
+export function subscriberAuth(): Record<string, string> {
   const token = (process.env[HOOKS_TOKEN_ENV] ?? "").trim();
   return token === "" ? {} : { authorization: `Bearer ${token}` };
 }
