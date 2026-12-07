@@ -14,7 +14,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Context } from "hono";
 import { z } from "zod";
-import { createHooksLoop, HOOKS_URL_ENV, HooksRequestError, REPLY_BODY_MAX_BYTES, fetchBotChannels, type IdentifyResponse, type Rejection, type ReplyResponse, type SessionEvent, type SessionFile, type SessionHistoryMessage } from "./hooks-client.js";
+import { alertChannelReply, createHooksLoop, HOOKS_URL_ENV, HooksRequestError, REPLY_BODY_MAX_BYTES, fetchBotChannels, type IdentifyResponse, type Rejection, type ReplyResponse, type SessionEvent, type SessionFile, type SessionHistoryMessage } from "./hooks-client.js";
 import { createSlackChannels, SlackTokenError, type SlackChannelList } from "./slack-channels.js";
 import { toMrkdwn } from "./mrkdwn.js";
 import {
@@ -241,6 +241,28 @@ export const rpcContract = defineRpcContract({
       hooks: z.object({ configured: z.boolean(), connected: z.boolean(), state: z.string() }),
     }),
   },
+  /**
+   * The hooks-service connection this server's Slack identity is bound to, or
+   * null while it is not connected. Only the stewards plugin may read it: the
+   * alert-channel history and reply endpoints (BB-419) require a connection
+   * with a current Slack identity, which only this plugin holds, and the id is
+   * handed over for that one use, never to a client.
+   */
+  hooksConnection: {
+    input: z.null(),
+    output: z.object({ connection: z.string().nullable() }),
+  },
+  /**
+   * Post one alert-channel thread reply (BB-419), converting the Markdown text
+   * to Slack mrkdwn first. Only the stewards plugin may call it: the endpoint
+   * requires a connection with a current Slack identity, which this plugin
+   * holds, and the Markdown conversion lives with the other Slack rendering.
+   * `ok: false` carries a short reason for the steward's finding.
+   */
+  alertChannelReply: {
+    input: z.object({ channel: z.string().min(1).max(200), parentTs: z.string().min(1).max(200), requestId: z.string().min(1).max(200), text: z.string().min(1).max(32768) }),
+    output: z.object({ ok: z.boolean(), duplicate: z.boolean().default(false), reason: z.string().nullable().default(null) }),
+  },
   /** Start a "Sign in with Slack" flow and return the URL to open. */
   signinStart: {
     input: z.null(),
@@ -355,6 +377,39 @@ function userRefusalError(error: HooksRequestError): Error {
   return candidates === ""
     ? new Error(`No Slack user matches ${name}. Check the spelling or use a Slack id; nothing was opened.`)
     : new Error(`No Slack user matches ${name}. Did you mean ${candidates}? Use a Slack id or a more specific name; nothing was opened.`);
+}
+
+/**
+ * A short, credential-free reason an alert-channel reply was refused, for the
+ * stewards plugin's finding. The hooks service never passes Slack's own text
+ * back, so there is none to leak.
+ */
+function alertChannelReplyReason(error: unknown): string {
+  if (error instanceof HooksRequestError) {
+    switch (error.code) {
+      case "parent-not-matched":
+        return "the alert message was not matched for this connection and channel";
+      case "in-flight":
+        return "a reply for this alert is already in flight";
+      case "channel-not-allowed":
+        return "the alert channel is not on the hooks service allow-list";
+      case "not-enabled":
+        return "the hooks service's alert-channel endpoints are disabled";
+      case "not-identified":
+        return "the server's Slack identity is not current";
+      case "unknown-connection":
+        return "the hooks service connection was lost";
+      case "missing-scope":
+        return "the Slack app is missing the channel-history scope";
+      case "slack-unavailable":
+        return "Slack could not be reached";
+      case "slack-refused":
+        return "Slack refused the reply";
+      default:
+        return `the hooks service answered HTTP ${error.status}${error.code === null ? "" : ` (${error.code})`}`;
+    }
+  }
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** What a refused `POST /v1/slack/conversations` means, for the agent. */
@@ -2194,6 +2249,24 @@ export function createSlackPlugin(deps: SlackPluginDeps): (bb: BbPluginApi) => P
 
     bb.rpc.register(rpcContract, {
       status,
+      async hooksConnection(_input, { experimental_caller: caller }) {
+        if (caller.kind !== "plugin" || caller.pluginId !== "stewards") throw new Error("only the stewards plugin reads the hooks connection");
+        return { connection: hooks.connectionId };
+      },
+      async alertChannelReply({ channel, parentTs, requestId, text }, { experimental_caller: caller }) {
+        if (caller.kind !== "plugin" || caller.pluginId !== "stewards") throw new Error("only the stewards plugin posts an alert-channel reply");
+        const connection = hooks.connectionId;
+        if (connection === null) return { ok: false, duplicate: false, reason: "the server has no current Slack connection to the hooks service" };
+        try {
+          const { duplicate } = await alertChannelReply(deps.fetch, hooksUrl, connection, { channel, parentTs, requestId, text: toMrkdwn(text) }, checkSignal());
+          return { ok: true, duplicate, reason: null };
+        } catch (error) {
+          // A different request_id already posted under this parent: the reply
+          // exists, so this is a success, not a refusal to post one.
+          if (error instanceof HooksRequestError && error.code === "already-replied") return { ok: true, duplicate: true, reason: null };
+          return { ok: false, duplicate: false, reason: alertChannelReplyReason(error) };
+        }
+      },
       async searchChannels({ query }) {
         return channelSearch(query ?? "");
       },

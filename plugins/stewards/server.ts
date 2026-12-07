@@ -126,6 +126,7 @@ import { EVENTS_PER_LOOK, NO_TOKEN, RECENT_PER_LOOK, SENTRY_API_URL, TOKEN_SCOPE
 import { ALERTMANAGER_URL_ENV, alertmanagerChanges, alertmanagerOccurrenceKey, alertmanagerSightings, alertmanagerSummary, createAlertmanagerReader, emptyAlertmanagerLook, resolveAlertmanagerUrl, type AlertmanagerFinding, type AlertmanagerLook, type AlertmanagerReader, type AlertmanagerRung } from "./alertmanager.js";
 import { createEvidenceReader } from "./evidence.js";
 import { prepareTriage, type TriageAlert } from "./triage.js";
+import { createSlackAlertChannel, createSlackParentFinder, createSlackReplier, slackAlertReason, type SlackAlertChannel } from "./slack-alert.js";
 import { advanced, adoptedBySource, answerDiffers, asksForOpenApproval, commentDiffersFromRecommendation, compactDue, deploymentSettled, derivedStalled, diffObserved, endingDeadline, followingThrough, gateKnownUnmet, hasLabel, IDLE_WAKE_TEXT, isCommentNews, isOwnStageChange, lifecycle, mechanicalStatus, mentionsOwnerOrUser, newHumanComments, newestCommentAt, observedStall, openUserFacingItems, ownChecksFinished, ownPullClosed, ownPullMerged, phaseAndStage, productGateOptions, newestEditComment, repinInitiativeSpecText, specDiff, specHash, specText, stuckDue, workerInFlight, workerReportedTerminal, type Change, type MechanicalEvent, type OpenUserItem } from "./reconcile.js";
 import { classifyApproval, latestProjectApprovalMarker, latestReviewMarker, prGate, reviewMarker, type ReviewMarker } from "./gate.js";
 import { approveOwnerReviewedPull, approvePrPageAction, declineOwnerReviewedPull, delegateWaitNames, deliverApproval, deliverReviewRound, fileForwardedApprovePrNeed, isDelegateWait, isProjectSteward, isUserThread, markerKey, normalizeText, specApprovedByProject, syncPullApproval, userApprovedOnEntity, userSaid, type ApprovalsContext } from "./approvals.js";
@@ -1582,6 +1583,12 @@ export const STEWARDS_SETTINGS = {
     type: "string",
     label: "Alertmanager API",
     description: "The Alertmanager v2 API root the ops stewards of alertmanager targets read. Empty falls back to the ALERTMANAGER_URL environment variable; when neither is set, an alertmanager target reports a clear error. The API takes no token.",
+  },
+  alertChannel: {
+    type: "string",
+    label: "Slack alert channel",
+    description:
+      "The Slack channel id (C…/G…) where Alertmanager posts its own alerts, for the read-only Job-failure triage reply (BB-419). The hooks service's `-slack-alert-channels` allow-list must name it and the bb bot must be a member of it. Empty (the default) turns the reply off; the pilot's `ops.alertmanager.evidence` list is the other half.",
   },
 } as const;
 
@@ -7688,16 +7695,43 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
      * `evidenceKubectlRefusal`, and compose the three-heading reply. The
      * occurrence is claimed before the read (the write-before-post record), so
      * a duplicate delivery, a retry or two deliveries landing together compose
-     * at most once. The Slack post is BB-420, so this stops at composing and
-     * records the text; nothing here calls Slack or the hooks service, and the
-     * evidence allowlist is untouched. Off when the role lists no pilot
-     * namespace.
+     * at most once.
+     *
+     * When an alert channel is configured, the original Alertmanager Slack
+     * message is matched in it and exactly one reply is posted under it
+     * (BB-420's hooks-service endpoints, through the Slack plugin's connection).
+     * If the parent cannot be matched safely, or the post fails, nothing is
+     * posted and a note saying why is queued for the steward. The whole Slack
+     * half is off until both the pilot list and the alert channel are set.
      */
+    const slackConnectionOutput = z.object({ connection: z.string().nullable() });
+    /** The alert-channel history client, or null when the Slack half is off or the Slack plugin has no connection. */
+    async function slackAlertChannel(): Promise<SlackAlertChannel | null> {
+      if (hooksUrl === "") return null;
+      try {
+        const { connection } = await rpc(SLACK_PLUGIN_ID, "hooksConnection", null, slackConnectionOutput);
+        return connection === null || connection.trim() === "" ? null : createSlackAlertChannel({ fetch: fetchImpl, baseUrl: hooksUrl, connection });
+      } catch (error) {
+        bb.log.warn(`stewards: could not read the Slack hooks connection for the Job-failure triage: ${scrubCredentials(errorMessage(error))}`);
+        return null;
+      }
+    }
+    const slackAlertReplyOutput = z.object({ ok: z.boolean(), duplicate: z.boolean().default(false), reason: z.string().nullable().default(null) });
+    /** Post the reply through the Slack plugin, which converts the Markdown to Slack mrkdwn and posts one message. */
+    async function slackAlertReply(input: { channel: string; parentTs: string; requestId: string; text: string }): Promise<{ duplicate: boolean }> {
+      const result = await rpc(SLACK_PLUGIN_ID, "alertChannelReply", input, slackAlertReplyOutput);
+      if (!result.ok) throw new Error(result.reason ?? "the Slack reply was refused");
+      return { duplicate: result.duplicate };
+    }
     async function triageJobAlerts(b: Binding, config: ProjectConfig, look: AlertmanagerLook): Promise<void> {
       const pilot = roleEvidenceNamespaces(config.role);
       if (pilot.length === 0) return;
       const reader = createEvidenceReader({ namespaces: pilot, kubectl: (args) => runKubectl(config.projectId, args) });
       const owner = filingLogin(filingTargetFor(config), config) ?? "";
+      const channel = ((await settings.get()).alertChannel ?? "").trim();
+      const slack = channel === "" ? null : await slackAlertChannel();
+      const parent = slack === null ? null : createSlackParentFinder({ client: slack, now: now() });
+      const replier = slack === null ? null : createSlackReplier((input) => slackAlertReply(input));
       for (const finding of look.findings) {
         if (finding.resolved || finding.alertname !== "KubeJobFailed" || finding.jobName === null || !pilot.includes(finding.namespace)) continue;
         const alert: TriageAlert = {
@@ -7710,6 +7744,7 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
           generatorURL: finding.generatorURL,
           occurrenceKey: finding.occurrenceKey === "" ? alertmanagerOccurrenceKey(finding) : finding.occurrenceKey,
         };
+        const label = `${finding.jobName} Job alert in ${finding.namespace}`;
         try {
           const prepared = await prepareTriage({
             enabled: true,
@@ -7720,11 +7755,27 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
             store: { claim: (key, at) => Promise.resolve(store.claimTriageOccurrence(config.projectId, b.id, key, at)) },
             now: now(),
           });
-          if (prepared.kind === "composed") {
-            store.recordTriageOccurrence(config.projectId, prepared.occurrenceKey, { composedAt: now(), text: prepared.text });
-            bb.log.info(`stewards: composed the Job-failure triage for ${prepared.occurrenceKey}`);
+          if (prepared.kind !== "composed") continue;
+          store.recordTriageOccurrence(config.projectId, prepared.occurrenceKey, { composedAt: now(), text: prepared.text });
+          bb.log.info(`stewards: composed the Job-failure triage for ${prepared.occurrenceKey}`);
+          // The pilot composes and records with no alert channel configured;
+          // the Slack half stays off until one is set.
+          if (channel === "") continue;
+          if (parent === null || replier === null) {
+            store.note(b.id, `No Slack reply for the ${label}: the server has no current Slack connection to the hooks service.`, true);
+            continue;
           }
+          const found = await parent.find({ channel, alert });
+          if ("reason" in found) {
+            store.note(b.id, `No Slack reply for the ${label}: ${found.reason}.`, true);
+            bb.log.warn(`stewards: no Slack parent matched for ${prepared.occurrenceKey}: ${found.reason}`);
+            continue;
+          }
+          const { ts } = await replier.reply({ channel, threadTs: found.ts, text: prepared.text });
+          store.recordTriageOccurrence(config.projectId, prepared.occurrenceKey, { postedTs: ts });
+          bb.log.info(`stewards: posted the Job-failure triage for ${prepared.occurrenceKey}`);
         } catch (error) {
+          store.note(b.id, `No Slack reply for the ${label}: ${slackAlertReason(error)}.`, true);
           bb.log.warn(`stewards: the Job-failure triage for ${finding.occurrenceKey || finding.fingerprint} failed: ${scrubCredentials(errorMessage(error))}`);
         }
       }
@@ -7741,10 +7792,12 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       const look = await lookAtAlertmanager(b, config, target, playbook);
       const requeueCame = b.requeueAt !== null && b.requeueAt <= now();
       const requeueAt = requeueCame || b.requeueAt === null ? now() + playbook.requeueDefaultMs : b.requeueAt;
+      // The triage queues its "no Slack reply" notes on the binding; run it
+      // before the look is stored so the same wake carries them.
+      if (look.error === null) await triageJobAlerts(b, config, look);
       b = store.patch(b.id, { alertmanagerLook: look, requeueAt });
       if (look.error !== null && before?.error !== look.error) bb.log.warn(`stewards: cannot read ${b.entityKey}: ${look.error}`);
       if (look.error !== null) return;
-      await triageJobAlerts(b, config, look);
 
       const changes = alertmanagerChanges(before, look, playbook.requeueDefaultMs);
       if (requeueCame) changes.push({ text: look.findings.length > 0 ? "Requeue time came, with alerts to act on" : "Requeue time came: a scheduled look", actionable: true });

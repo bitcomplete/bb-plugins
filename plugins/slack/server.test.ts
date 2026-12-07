@@ -29,6 +29,7 @@ function fakeHooks() {
   const responses: Array<{ url: string; body: Record<string, unknown> }> = [];
   const joins: Array<{ connection: string; channel: string }> = [];
   const conversations: Array<{ connection: string; text: string; users?: string[]; channel?: string }> = [];
+  const alertReplies: Array<{ connection: string; channel: string; parent_ts: string; request_id: string; text: string }> = [];
   const fileFetches: Array<{ session: string; id: string; connection: string }> = [];
   const subscribes: Array<{ connection: string; source: string; watches: Array<{ kind: string; id: string; capability?: string }> }> = [];
   let botChannelRequests = 0;
@@ -99,6 +100,10 @@ function fakeHooks() {
       conversations.push(JSON.parse(String(init?.body)) as (typeof conversations)[number]);
       return state.conversation();
     }
+    if (u === `${HOOKS_URL}/v1/slack/alert-channel/reply`) {
+      alertReplies.push(JSON.parse(String(init?.body)) as (typeof alertReplies)[number]);
+      return Response.json({ ok: true });
+    }
     if (u === `${HOOKS_URL}/v1/slack/ephemeral`) {
       ephemerals.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
       return Response.json({ ok: true });
@@ -142,6 +147,7 @@ function fakeHooks() {
     responses,
     joins,
     conversations,
+    alertReplies,
     subscribes,
     fileFetches,
     state,
@@ -350,6 +356,34 @@ describe("Slack plugin", () => {
       channels: [],
       hooks: { configured: true, connected: true, state: "connected" },
     });
+    await s.stop();
+  });
+
+  it("hands only the stewards plugin the current hooks connection id", async () => {
+    const caller = { experimental_caller: { kind: "plugin" as const, pluginId: "stewards" } };
+    // Not connected yet: null, and a client cannot read it.
+    const idle = await setup();
+    await expect(idle.harness.callRpc("hooksConnection")).rejects.toThrow(/only the stewards plugin/u);
+    expect(await idle.harness.callRpc("hooksConnection", null, caller)).toEqual({ connection: null });
+    // Connected: the id from the hello, still only to the stewards plugin.
+    const s = await live();
+    expect(await s.harness.callRpc("hooksConnection", null, caller)).toEqual({ connection: "c_1" });
+    await expect(s.harness.callRpc("hooksConnection")).rejects.toThrow(/only the stewards plugin/u);
+    await s.stop();
+  });
+
+  it("converts Markdown to mrkdwn and posts one alert-channel reply, for the stewards plugin only", async () => {
+    const caller = { experimental_caller: { kind: "plugin" as const, pluginId: "stewards" } };
+    // Not connected: a refusal with a reason, no Slack call.
+    const idle = await setup();
+    expect(await idle.harness.callRpc("alertChannelReply", { channel: "C09", parentTs: "1.001", requestId: "1.001", text: "hi" }, caller)).toEqual({ ok: false, duplicate: false, reason: "the server has no current Slack connection to the hooks service" });
+    expect(idle.hooks.alertReplies).toEqual([]);
+    // Connected: the Markdown is converted to mrkdwn before the post, and a client is refused.
+    const s = await live();
+    await expect(s.harness.callRpc("alertChannelReply", { channel: "C09", parentTs: "1.001", requestId: "1.001", text: "hi" })).rejects.toThrow(/only the stewards plugin/u);
+    const result = await s.harness.callRpc("alertChannelReply", { channel: "C09", parentTs: "1.001", requestId: "1.001", text: "**What failed?**\n[Job status](https://grafana.example/d/job?var-namespace=bithub)" }, caller);
+    expect(result).toEqual({ ok: true, duplicate: false, reason: null });
+    expect(s.hooks.alertReplies).toEqual([{ connection: "c_1", channel: "C09", parent_ts: "1.001", request_id: "1.001", text: "*What failed?*\n<https://grafana.example/d/job?var-namespace=bithub|Job status>" }]);
     await s.stop();
   });
 
