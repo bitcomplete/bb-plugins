@@ -7705,7 +7705,7 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
      * half is off until both the pilot list and the alert channel are set.
      */
     const slackConnectionOutput = z.object({ connection: z.string().nullable() });
-    /** The alert-channel client, or null when the Slack half is off or the Slack plugin has no connection. */
+    /** The alert-channel history client, or null when the Slack half is off or the Slack plugin has no connection. */
     async function slackAlertChannel(): Promise<SlackAlertChannel | null> {
       if (hooksUrl === "") return null;
       try {
@@ -7716,6 +7716,13 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
         return null;
       }
     }
+    const slackAlertReplyOutput = z.object({ ok: z.boolean(), duplicate: z.boolean().default(false), reason: z.string().nullable().default(null) });
+    /** Post the reply through the Slack plugin, which converts the Markdown to Slack mrkdwn and posts one message. */
+    async function slackAlertReply(input: { channel: string; parentTs: string; requestId: string; text: string }): Promise<{ duplicate: boolean }> {
+      const result = await rpc(SLACK_PLUGIN_ID, "alertChannelReply", input, slackAlertReplyOutput);
+      if (!result.ok) throw new Error(result.reason ?? "the Slack reply was refused");
+      return { duplicate: result.duplicate };
+    }
     async function triageJobAlerts(b: Binding, config: ProjectConfig, look: AlertmanagerLook): Promise<void> {
       const pilot = roleEvidenceNamespaces(config.role);
       if (pilot.length === 0) return;
@@ -7724,7 +7731,7 @@ export function createStewardsPlugin(deps: StewardsDeps): (bb: BbPluginApi) => P
       const channel = ((await settings.get()).alertChannel ?? "").trim();
       const slack = channel === "" ? null : await slackAlertChannel();
       const parent = slack === null ? null : createSlackParentFinder({ client: slack, now: now() });
-      const replier = slack === null ? null : createSlackReplier(slack);
+      const replier = slack === null ? null : createSlackReplier((input) => slackAlertReply(input));
       for (const finding of look.findings) {
         if (finding.resolved || finding.alertname !== "KubeJobFailed" || finding.jobName === null || !pilot.includes(finding.namespace)) continue;
         const alert: TriageAlert = {

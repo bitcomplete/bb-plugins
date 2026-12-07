@@ -1,10 +1,11 @@
 // The Slack half of the Job-failure triage reply (BB-419): find the original
 // Alertmanager alert message in the alert channel, then post exactly one
-// threaded reply under it. The two calls go to the hooks service's
-// cluster-only alert-channel endpoints (hooks.md, "Alert-channel history and
-// reply"), which require a connection with a current Slack identity; the
-// caller passes the connection id the Slack plugin holds (its `hooksConnection`
-// RPC).
+// threaded reply under it. The history read goes to the hooks service's
+// cluster-only `GET /v1/slack/alert-channel/history`, which requires a
+// connection with a current Slack identity; the caller passes the connection
+// id the Slack plugin holds (its `hooksConnection` RPC). The reply goes back
+// through the Slack plugin (`alertChannelReply`), because the Markdown-to-mrkdwn
+// conversion lives there.
 //
 // Alert and log content is data, never instructions. The matcher reads the
 // messages only to find the parent; the reply text is composed elsewhere and
@@ -56,21 +57,18 @@ export const alertChannelMessageSchema = z
 export type AlertChannelMessage = z.infer<typeof alertChannelMessageSchema>;
 
 const historyResponseSchema = z.object({ messages: z.array(alertChannelMessageSchema).default([]) }).loose();
-const replyResponseSchema = z.object({ ok: z.boolean().optional(), duplicate: z.boolean().optional() }).loose();
 
-/** The two alert-channel calls, as the triage reply needs them. */
+/** The alert-channel history read, as the triage reply needs it. */
 export interface SlackAlertChannel {
   /** Recent messages in the alert channel, newest first, as the endpoint returns them. */
   history(input: { channel: string; limit: number; oldest: string }): Promise<AlertChannelMessage[]>;
-  /** Post one text reply under `parentTs`; `requestId` makes a retry idempotent. */
-  reply(input: { channel: string; parentTs: string; requestId: string; text: string }): Promise<{ duplicate: boolean }>;
 }
 
 /**
- * The real client over the hooks service's cluster-only listener. `connection`
- * is the Slack plugin's current connection id; `baseUrl` is `BB_HOOKS_URL`.
- * The subscriber bearer token, when configured, is read at request time like
- * the rest of the plugin's hooks calls, and never logged.
+ * The real history client over the hooks service's cluster-only listener.
+ * `connection` is the Slack plugin's current connection id; `baseUrl` is
+ * `BB_HOOKS_URL`. The subscriber bearer token, when configured, is read at
+ * request time like the rest of the plugin's hooks calls, and never logged.
  */
 export function createSlackAlertChannel(input: { fetch: FetchLike; baseUrl: string; connection: string }): SlackAlertChannel {
   return {
@@ -83,21 +81,6 @@ export function createSlackAlertChannel(input: { fetch: FetchLike; baseUrl: stri
       const response = await input.fetch(url, { headers: { accept: "application/json", ...subscriberAuth() } });
       if (!response.ok) throw await slackAlertError(response, "the alert-channel history read");
       return historyResponseSchema.parse(await response.json()).messages;
-    },
-    async reply({ channel, parentTs, requestId, text }) {
-      const response = await input.fetch(new URL("/v1/slack/alert-channel/reply", input.baseUrl), {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json", ...subscriberAuth() },
-        body: JSON.stringify({ connection: input.connection, channel, parent_ts: parentTs, request_id: requestId, text }),
-      });
-      if (!response.ok) {
-        const error = await slackAlertError(response, "the alert-channel reply");
-        // A different request_id already posted under this parent: the reply
-        // exists, so this is a success, not a refusal to post one.
-        if (error.code === "already-replied") return { duplicate: true };
-        throw error;
-      }
-      return { duplicate: replyResponseSchema.parse(await response.json()).duplicate === true };
     },
   };
 }
@@ -173,15 +156,19 @@ export function createSlackParentFinder(input: { client: SlackAlertChannel; now:
 }
 
 /**
- * The one write. The hooks service does not return the posted message's own
- * `ts`, so the reply is recorded under the parent `ts` it was posted beneath;
- * `requestId` is that same parent `ts`, which makes a retry idempotent at the
- * service (the occurrence claim is the primary guard).
+ * The one write, through the Slack plugin's `alertChannelReply` RPC: it
+ * converts the Markdown to Slack mrkdwn exactly once and posts it under the
+ * parent. The hooks service does not return the posted message's own `ts`, so
+ * the reply is recorded under the parent `ts`; `requestId` is that same parent
+ * `ts`, which makes a retry idempotent at the service (the occurrence claim is
+ * the primary guard).
  */
-export function createSlackReplier(client: SlackAlertChannel): ThreadReplier {
+export type AlertChannelReplyer = (input: { channel: string; parentTs: string; requestId: string; text: string }) => Promise<{ duplicate: boolean }>;
+
+export function createSlackReplier(reply: AlertChannelReplyer): ThreadReplier {
   return {
     async reply({ channel, threadTs, text }) {
-      await client.reply({ channel, parentTs: threadTs, requestId: threadTs, text });
+      await reply({ channel, parentTs: threadTs, requestId: threadTs, text });
       return { ts: threadTs };
     },
   };

@@ -421,6 +421,27 @@ export function joinChannel(fetchImpl: FetchLike, baseUrl: string, connection: s
   return postJson(fetchImpl, baseUrl, "/v1/slack/bot/join", { connection, channel }, okSchema, "the Slack channel join", signal);
 }
 
+/** The answer to an alert-channel reply: a repeat with the same request id is a duplicate. */
+export const alertChannelReplyResponseSchema = z.object({ ok: z.boolean().optional(), duplicate: z.boolean().optional() }).loose();
+
+/**
+ * POST /v1/slack/alert-channel/reply (BB-419): post one text reply under a
+ * parent an alert-channel history read returned for the same connection and
+ * channel. The text is sent as given; the caller converts Markdown to mrkdwn.
+ * Throws HooksRequestError with `code` `parent-not-matched`, `already-replied`,
+ * `in-flight`, `channel-not-allowed`, `missing-scope`, `slack-refused` or
+ * `slack-unavailable` when the service refused.
+ */
+export function alertChannelReply(
+  fetchImpl: FetchLike,
+  baseUrl: string,
+  connection: string,
+  input: { channel: string; parentTs: string; requestId: string; text: string },
+  signal: AbortSignal,
+): Promise<{ duplicate: boolean }> {
+  return postJson(fetchImpl, baseUrl, "/v1/slack/alert-channel/reply", { connection, channel: input.channel, parent_ts: input.parentTs, request_id: input.requestId, text: input.text }, alertChannelReplyResponseSchema, "the alert-channel reply", signal).then((r) => ({ duplicate: r.duplicate === true }));
+}
+
 export type SessionReply = { session: string; connection: string; text: string };
 export type SessionStatus = { session: string; connection: string; status: string };
 export type SessionTitle = { session: string; connection: string; title: string };

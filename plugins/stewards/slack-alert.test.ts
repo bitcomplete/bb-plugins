@@ -90,28 +90,10 @@ describe("the alert-channel client", () => {
     expect(url.searchParams.get("oldest")).toBe("1795740000.000000");
   });
 
-  it("posts one reply with the parent, request id and text, and reads duplicate", async () => {
-    const bodies: unknown[] = [];
-    const fetchImpl = (async (_url: string | URL, init?: RequestInit) => {
-      bodies.push(JSON.parse(String(init?.body)));
-      return json({ ok: true, duplicate: true });
-    }) as typeof fetch;
-    const client = createSlackAlertChannel({ fetch: fetchImpl, baseUrl: "http://hooks.test:8081", connection: "c_1" });
-    const result = await client.reply({ channel: "C09FY8R2Y05", parentTs: "1.001", requestId: "1.001", text: "on it" });
-    expect(result).toEqual({ duplicate: true });
-    expect(bodies[0]).toEqual({ connection: "c_1", channel: "C09FY8R2Y05", parent_ts: "1.001", request_id: "1.001", text: "on it" });
-  });
-
   it("carries the endpoint's status and error code, and never the body's text", async () => {
     const fetchImpl = (async () => json({ error: "channel-not-allowed" }, 403)) as typeof fetch;
     const client = createSlackAlertChannel({ fetch: fetchImpl, baseUrl: "http://hooks.test:8081", connection: "c_1" });
     await expect(client.history({ channel: "C1", limit: 20, oldest: "" })).rejects.toMatchObject({ name: "SlackAlertError", status: 403, code: "channel-not-allowed" });
-  });
-
-  it("treats an already-replied parent as posted, not as a refusal", async () => {
-    const fetchImpl = (async () => json({ error: "already-replied" }, 409)) as typeof fetch;
-    const client = createSlackAlertChannel({ fetch: fetchImpl, baseUrl: "http://hooks.test:8081", connection: "c_1" });
-    await expect(client.reply({ channel: "C1", parentTs: "1.001", requestId: "1.001", text: "on it" })).resolves.toEqual({ duplicate: true });
   });
 });
 
@@ -123,23 +105,18 @@ describe("the parent finder and replier", () => {
         seen.push(input);
         return [message()];
       },
-      reply: async () => ({ duplicate: false }),
     };
     const finder = createSlackParentFinder({ client, now: Date.parse("2026-11-27T22:05:00Z") });
     expect(await finder.find({ channel: "C09FY8R2Y05", alert: alert() })).toEqual({ ts: "1795751111.152339" });
     expect(seen[0]).toEqual({ channel: "C09FY8R2Y05", limit: ALERT_PARENT_HISTORY_LIMIT, oldest: alertOldest("2026-11-27T22:00:00Z", Date.parse("2026-11-27T22:05:00Z")) });
   });
 
-  it("posts under the parent and records the parent ts as the posted ts", async () => {
+  it("posts under the parent through the Slack plugin and records the parent ts as the posted ts", async () => {
     const calls: Array<{ channel: string; parentTs: string; requestId: string; text: string }> = [];
-    const client = {
-      history: async () => [],
-      reply: async (input: { channel: string; parentTs: string; requestId: string; text: string }) => {
-        calls.push(input);
-        return { duplicate: false };
-      },
-    };
-    const replier = createSlackReplier(client);
+    const replier = createSlackReplier(async (input) => {
+      calls.push(input);
+      return { duplicate: false };
+    });
     expect(await replier.reply({ channel: "C09FY8R2Y05", threadTs: "1.001", text: "the reply" })).toEqual({ ts: "1.001" });
     expect(calls).toEqual([{ channel: "C09FY8R2Y05", parentTs: "1.001", requestId: "1.001", text: "the reply" }]);
   });
