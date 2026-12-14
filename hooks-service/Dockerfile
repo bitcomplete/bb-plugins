@@ -3,7 +3,7 @@
 # The hooks service is a single static Go binary. Build it with the pinned
 # toolchain, then ship only the binary on a distroless base: no shell, no
 # package manager, nothing to write to disk.
-FROM golang:1.25.1-bookworm AS build
+FROM golang:1.26.0-bookworm AS build
 
 WORKDIR /src
 
