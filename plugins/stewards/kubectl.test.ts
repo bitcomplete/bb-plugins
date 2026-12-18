@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { crashingPod } from "./fixtures.js";
 import { runKubectlHere } from "./host.js";
-import { createKubectlReader, kubectlError, kubectlRefusal, type KubectlResult } from "./kubectl.js";
+import { createKubectlReader, evidenceKubectlRefusal, kubectlError, kubectlRefusal, type KubectlResult } from "./kubectl.js";
 
 const target = { kind: "k8s-namespace", name: "tools-production" } as const;
 const now = Date.parse("2026-10-14T15:00:00Z");
@@ -28,6 +28,63 @@ describe("the kubectl gate", () => {
     for (const raw of [["get", "--raw", "/api/v1/namespaces/x/secrets"], ["get", "--raw=/api/v1/namespaces/x/secrets"], ["get", "pods", "--raw", "/healthz"]]) {
       expect(kubectlRefusal(raw), raw.join(" ")).toMatch(/kubectl --raw is not allowed/u);
     }
+  });
+});
+
+describe("the evidence gate", () => {
+  const NS = ["bithub"];
+
+  it("admits only the reads the evidence reader makes", () => {
+    for (const ok of [
+      ["get", "jobs", "-n", "bithub", "-o", "json"],
+      ["get", "pods", "-n", "bithub", "-l", "job-name=sync-1", "-o", "json"],
+      ["get", "events", "-n", "bithub", "-o", "json"],
+      ["logs", "pod-1", "-n", "bithub", "-c", "sync", "--tail=50"],
+    ])
+      expect(evidenceKubectlRefusal(ok, NS), ok.join(" ")).toBeNull();
+  });
+
+  it("refuses secrets and configmaps", () => {
+    for (const resource of ["secrets", "configmaps"]) expect(evidenceKubectlRefusal(["get", resource, "-n", "bithub", "-o", "json"], NS), resource).toMatch(/evidence reads only jobs, pods, events/u);
+  });
+
+  it("refuses every write, exec, proxy and other verb", () => {
+    for (const bad of [
+      ["delete", "pods", "-n", "bithub"],
+      ["apply", "-f", "x.yaml"],
+      ["edit", "deploy/x"],
+      ["patch", "deploy/x"],
+      ["exec", "pod-1", "--", "sh"],
+      ["port-forward", "pod-1", "8080"],
+      ["proxy"],
+      ["create", "job", "x"],
+      ["replace", "-f", "x"],
+      ["scale", "deploy/x", "--replicas=0"],
+      ["rollout", "restart", "deploy/x"],
+      ["auth", "can-i", "get", "pods/log", "-n", "bithub"],
+    ])
+      expect(evidenceKubectlRefusal(bad, NS), bad.join(" ")).not.toBeNull();
+  });
+
+  it("refuses --all-namespaces, a missing namespace and a namespace outside the pilot list", () => {
+    expect(evidenceKubectlRefusal(["get", "pods", "--all-namespaces", "-o", "json"], NS)).toMatch(/one configured namespace/u);
+    expect(evidenceKubectlRefusal(["get", "pods", "-A", "-o", "json"], NS)).toMatch(/one configured namespace/u);
+    expect(evidenceKubectlRefusal(["get", "pods", "-o", "json"], NS)).toMatch(/exactly one namespace/u);
+    expect(evidenceKubectlRefusal(["get", "pods", "-n", "other", "-o", "json"], NS)).toMatch(/not configured for namespace other/u);
+    expect(evidenceKubectlRefusal(["get", "pods", "-n", "bithub", "-o", "json"], [])).toMatch(/not configured for namespace bithub/u);
+  });
+
+  it("refuses an output format other than json", () => {
+    for (const format of ["yaml", "jsonpath={.data}", "go-template={{.data}}", "custom-columns=SECRET:.data"]) expect(evidenceKubectlRefusal(["get", "pods", "-n", "bithub", "-o", format], NS), format).toMatch(/evidence reads -o json only/u);
+  });
+
+  it("still refuses a credential, identity or --raw flag through the ops gate", () => {
+    for (const flag of ["--kubeconfig=/tmp/admin", "--token=abc", "--as=system:admin", "--raw"]) expect(evidenceKubectlRefusal(["get", "pods", "-n", "bithub", "-o", "json", flag], NS), flag).not.toBeNull();
+  });
+
+  it("refuses a logs read with no container or a non-numeric tail", () => {
+    expect(evidenceKubectlRefusal(["logs", "pod-1", "-n", "bithub", "--tail=50"], NS)).toMatch(/exactly one container/u);
+    expect(evidenceKubectlRefusal(["logs", "pod-1", "-n", "bithub", "-c", "sync", "--tail=all"], NS)).toMatch(/bounded numeric tail/u);
   });
 });
 

@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_LOCAL_PREFIX,
   DEFAULT_WAIT_BUDGETS,
   DEPENDENCY_BOTS,
   depsTargets,
+  filingTargetOf,
   githubStateLabels,
   isTerminal,
   k8sTargets,
@@ -46,8 +48,9 @@ import {
   watchProblems,
 } from "./roles.js";
 import { opsTargetKey, parseOpsTargetKey } from "./ops.js";
-import { DEPS_ALERTS, DEPS_PRS, GITHUB_ISSUES, GITHUB_PRS, GITHUB_REVIEWS, LINEAR_TICKETS, OPS_WATCH, PLAYBOOK_TEMPLATES, projectFileTemplate, stampedTemplate, templateHashes } from "./templates.js";
+import { DEPS_ALERTS, DEPS_PRS, GITHUB_ISSUES, GITHUB_PRS, GITHUB_REVIEWS, INITIATIVE, LINEAR_TICKETS, LOCAL_TICKETS, OPS_WATCH, PLAYBOOK_TEMPLATES, projectFileTemplate, stampedTemplate, templateHashes } from "./templates.js";
 import { parseTemplateStamp, templateHash, templateWarnings } from "./template-stamp.js";
+import { LOCAL_STATES } from "./local-source.js";
 
 describe("the project file", () => {
   it("parses the template with defaults filled in", () => {
@@ -127,32 +130,47 @@ describe("the project file", () => {
     else expect.fail("a URL is not owner/repo");
   });
 
-  it("parses the optional backlog block with its defaults, and refuses unknown keys, non-positive numbers and a bad team (BB-334)", () => {
+  it("parses the optional backlog block with its defaults, and refuses unknown keys, non-positive numbers and a bad team (BB-334, BB-395)", () => {
     const absent = parseProjectFile(JSON.stringify({ version: 1 }));
     if (!absent.ok) throw new Error(absent.error);
     expect(absent.value.backlog).toBeUndefined();
 
-    const explicit = parseProjectFile(JSON.stringify({ version: 1, backlog: { team: " bb ", wipLimit: 3, staleDays: 21, commentsPerWeek: 2, triage: true } }));
+    const explicit = parseProjectFile(JSON.stringify({ version: 1, backlog: { team: " bb ", wipLimit: 3, staleDays: 21, commentsPerWeek: 2, triage: true, promote: true } }));
     if (!explicit.ok) throw new Error(explicit.error);
-    expect(explicit.value.backlog).toEqual({ team: "BB", wipLimit: 3, staleDays: 21, commentsPerWeek: 2, triage: true });
+    expect(explicit.value.backlog).toEqual({ team: "BB", wipLimit: 3, staleDays: 21, commentsPerWeek: 2, triage: true, promote: true });
 
     const defaults = parseProjectFile(JSON.stringify({ version: 1, backlog: {} }));
     if (!defaults.ok) throw new Error(defaults.error);
-    expect(defaults.value.backlog).toEqual({ wipLimit: 5, staleDays: 14, commentsPerWeek: 1, triage: false });
+    expect(defaults.value.backlog).toEqual({ wipLimit: 5, staleDays: 14, commentsPerWeek: 1, triage: false, promote: false });
+
+    // BB-395: GitHub repos sit beside team, and both may be named in one block.
+    const repos = parseProjectFile(JSON.stringify({ version: 1, backlog: { team: "BB", repos: ["acme/web", "acme/api"] } }));
+    if (!repos.ok) throw new Error(repos.error);
+    expect(repos.value.backlog).toEqual({ team: "BB", repos: ["acme/web", "acme/api"], wipLimit: 5, staleDays: 14, commentsPerWeek: 1, triage: false, promote: false });
+    expect(parseProjectFile(JSON.stringify({ version: 1, backlog: { repos: ["not a repo"] } }))).toMatchObject({ ok: false });
 
     expect(parseProjectFile(JSON.stringify({ version: 1, backlog: { bogus: true } }))).toMatchObject({ ok: false });
+    expect(parseProjectFile(JSON.stringify({ version: 1, backlog: { promote: "yes" } }))).toMatchObject({ ok: false });
     expect(parseProjectFile(JSON.stringify({ version: 1, backlog: { wipLimit: 0 } }))).toMatchObject({ ok: false });
     expect(parseProjectFile(JSON.stringify({ version: 1, backlog: { staleDays: -1 } }))).toMatchObject({ ok: false });
     expect(parseProjectFile(JSON.stringify({ version: 1, backlog: { commentsPerWeek: 0 } }))).toMatchObject({ ok: false });
     expect(parseProjectFile(JSON.stringify({ version: 1, backlog: { team: "bad key" } }))).toMatchObject({ ok: false });
   });
 
-  it("reads a role's backlog team as a target, and round-trips its key (BB-334)", () => {
-    expect(roleBacklogTargets({ ops: { backlog: { team: "BB" } } })).toEqual([{ kind: "backlog", team: "BB" }]);
+  it("reads a role's backlog team and repos as targets, and round-trips their keys (BB-334, BB-395)", () => {
+    expect(roleBacklogTargets({ ops: { backlog: { team: "BB" } } })).toEqual([{ kind: "backlog", source: "linear", unit: "BB" }]);
+    expect(roleBacklogTargets({ ops: { backlog: { repos: ["acme/web", "acme/api"] } } })).toEqual([
+      { kind: "backlog", source: "github", unit: "acme/web" },
+      { kind: "backlog", source: "github", unit: "acme/api" },
+    ]);
     expect(roleBacklogTargets({ ops: {} })).toEqual([]);
     expect(roleBacklogTargets(null)).toEqual([]);
-    expect(opsTargetKey({ kind: "backlog", team: "BB" })).toBe("backlog/BB");
-    expect(parseOpsTargetKey("backlog/BB")).toEqual({ kind: "backlog", team: "BB" });
+    expect(opsTargetKey({ kind: "backlog", source: "linear", unit: "BB" })).toBe("backlog/BB");
+    expect(parseOpsTargetKey("backlog/BB")).toEqual({ kind: "backlog", source: "linear", unit: "BB" });
+    expect(opsTargetKey({ kind: "backlog", source: "github", unit: "acme/web" })).toBe("backlog/github/acme/web");
+    expect(parseOpsTargetKey("backlog/github/acme/web")).toEqual({ kind: "backlog", source: "github", unit: "acme/web" });
+    // A team key is still folded on parse, byte for byte for the existing binding.
+    expect(parseOpsTargetKey("backlog/bb")).toEqual({ kind: "backlog", source: "linear", unit: "BB" });
   });
 
   it("fills the dependency watch's SLA, batch and autoAdopt defaults, and takes explicit values", () => {
@@ -299,7 +317,7 @@ describe("ops in the project file", () => {
     expect(error({ targets: [{ kind: "pod", name: "prod" }] })).toMatch(/ops\.targets\.0\.kind/u);
     expect(error({ targets: [{ kind: "k8s-namespace", name: "prod" }, { kind: "k8s-namespace", name: "prod" }] })).toMatch(/ops\.targets\.1: k8s-namespace\/prod is listed twice/u);
     expect(error({ targets: [{ kind: "k8s-namespace", name: "prod" }], team: "SALES" })).toMatch(/ops\.team: SALES is not one of linear\.teams/u);
-    expect(error({ targets: [{ kind: "k8s-namespace", name: "prod" }] }, [])).toMatch(/ops needs a Linear team/u);
+    expect(error({ targets: [{ kind: "k8s-namespace", name: "prod" }] }, [])).toMatch(/ops needs a filing target to file tickets in: set ops\.team to a Linear team key, a GitHub owner\/repo, or a local unit/u);
     expect(error({ targets: [], autoAdopt: ["critical"] })).toMatch(/ops\.autoAdopt\.0/u);
     expect(error({ targets: [], watch: true })).toMatch(/ops/u);
     // No targets, no team needed.
@@ -324,6 +342,61 @@ describe("ops in the project file", () => {
     const roleTeam = parseRolesFile(JSON.stringify({ version: 2, roles: { ops: { team: "OPS" } }, holders: { jane: ["ops"] } }));
     if (!roleTeam.ok) throw new Error(roleTeam.error);
     expect(filingTargetProblems(r.value, roleTeam.value, ["acme/web"])).toEqual([expect.stringMatching(/roles\.json jane's ops\.team: OPS is not one of linear\.teams/u)]);
+  });
+});
+
+describe("the local filing target (BB-367)", () => {
+  const file = (over: Record<string, unknown>) => parseProjectFile(JSON.stringify({ version: 1, ...over }));
+
+  it("resolves a target by its shape and the project's local prefix", () => {
+    // The regression: a Linear team key and a GitHub repo resolve as before.
+    expect(filingTargetOf("ENG")).toEqual({ target: "ENG", source: "linear" });
+    expect(filingTargetOf("acme/web")).toEqual({ target: "acme/web", source: "github" });
+    // The local prefix, matched case-insensitively; the default is LOCAL.
+    expect(DEFAULT_LOCAL_PREFIX).toBe("LOCAL");
+    expect(filingTargetOf("LOCAL")).toEqual({ target: "LOCAL", source: "local" });
+    expect(filingTargetOf("local")).toEqual({ target: "local", source: "local" });
+    expect(filingTargetOf("TICKET", "TICKET")).toEqual({ target: "TICKET", source: "local" });
+    // A team key that is not the prefix is still Linear.
+    expect(filingTargetOf("LOCAL", "TICKET")).toEqual({ target: "LOCAL", source: "linear" });
+  });
+
+  it("accepts the local prefix as ops.team with no linear.teams, and still checks a non-local key", () => {
+    const local = file({ linear: { teams: [] }, ops: { targets: [{ kind: "k8s-namespace", name: "prod" }], team: "LOCAL" } });
+    if (!local.ok) throw new Error(local.error);
+    expect(local.value.ops.team).toBe("LOCAL");
+    expect(opsTeam(local.value)).toEqual({ target: "LOCAL", source: "local" });
+    // A custom prefix is accepted, and `opsTeam` reads it.
+    const custom = file({ linear: { teams: [] }, localPrefix: "ticket", ops: { targets: [{ kind: "k8s-namespace", name: "prod" }], team: "TICKET" } });
+    if (!custom.ok) throw new Error(custom.error);
+    expect(opsTeam(custom.value)).toEqual({ target: "TICKET", source: "local" });
+    // A non-local key still must be in linear.teams.
+    expect(file({ linear: { teams: ["ENG"] }, ops: { targets: [{ kind: "k8s-namespace", name: "prod" }], team: "SALES" } })).toMatchObject({ ok: false });
+    // With no linear.teams and no ops.team, the "needs a filing target" error stands.
+    expect(file({ linear: { teams: [] }, ops: { targets: [{ kind: "k8s-namespace", name: "prod" }] } })).toMatchObject({ ok: false });
+  });
+
+  it("accepts the local prefix for a project and a role, and still checks a non-local role key", () => {
+    const project = file({ linear: { teams: [] }, ops: { targets: [{ kind: "k8s-namespace", name: "prod" }], team: "LOCAL" } });
+    if (!project.ok) throw new Error(project.error);
+    const roleLocal = parseRolesFile(JSON.stringify({ version: 2, roles: { ops: { team: "LOCAL" } }, holders: { jane: ["ops"] } }));
+    if (!roleLocal.ok) throw new Error(roleLocal.error);
+    expect(roleOpsTeam(roleLocal.value.roles["jane"]!, project.value)).toEqual({ target: "LOCAL", source: "local" });
+    expect(filingTargetProblems(project.value, roleLocal.value, [])).toEqual([]);
+    const roleLinear = parseRolesFile(JSON.stringify({ version: 2, roles: { ops: { team: "OPS" } }, holders: { jane: ["ops"] } }));
+    if (!roleLinear.ok) throw new Error(roleLinear.error);
+    expect(filingTargetProblems(project.value, roleLinear.value, [])).toEqual([expect.stringMatching(/roles\.json jane's ops\.team: OPS is not one of linear\.teams/u)]);
+  });
+
+  it("keeps a Linear team key and a GitHub repo resolving as before", () => {
+    const linear = file({ linear: { teams: ["ENG"] }, ops: { targets: [{ kind: "k8s-namespace", name: "prod" }], team: "ENG" } });
+    if (!linear.ok) throw new Error(linear.error);
+    expect(opsTeam(linear.value)).toEqual({ target: "ENG", source: "linear" });
+    const github = file({ linear: { teams: [] }, ops: { targets: [{ kind: "k8s-namespace", name: "prod" }], team: "acme/web" } });
+    if (!github.ok) throw new Error(github.error);
+    expect(opsTeam(github.value)).toEqual({ target: "acme/web", source: "github" });
+    expect(filingTargetProblems(github.value, null, ["acme/web"])).toEqual([]);
+    expect(filingTargetProblems(github.value, null, ["acme/other"])).toEqual([expect.stringMatching(/ops\.team: acme\/web is not in repos\.json/u)]);
   });
 });
 
@@ -358,10 +431,14 @@ describe("playbooks", () => {
     expect(phaseInstructions(linear.value, "In Progress")).toMatch(/writeEnv/u);
     expect(phaseInstructions(linear.value, "In Progress")).toMatch(/changes what the ticket needs/u);
     expect(phaseInstructions(linear.value, "In Progress")).toMatch(/escalated as a `decision`/u);
-    // BB-267: a by-hand configure step outside the repos is an escalation too.
-    expect(phaseInstructions(linear.value, "In Progress")).toMatch(/a `configure` escalation raised in the spec turn/u);
+    // BB-267 / BB-368: a by-hand configure step outside the repos is an
+    // escalation, named in the spec with its trigger and raised when it happens.
+    expect(phaseInstructions(linear.value, "In Progress")).toMatch(/a `configure` escalation/u);
     expect(phaseInstructions(linear.value, "In Progress")).toMatch(/kind: "decision"/u);
     expect(phaseInstructions(linear.value, "In Progress")).toMatch(/resolution: "done"/u);
+    expect(phaseInstructions(linear.value, "In Progress")).toMatch(/Name it in the spec turn with the trigger that makes it doable/u);
+    expect(phaseInstructions(linear.value, "In Progress")).toMatch(/a pull request opening, a merge, a deploy/u);
+    expect(phaseInstructions(linear.value, "In Progress")).toMatch(/raise the escalation when that trigger has happened/u);
     expect(phaseInstructions(linear.value, "In Progress")).toMatch(/never a README line or a closing-comment follow-up/u);
     expect(phaseInstructions(linear.value, "In Progress")).toMatch(/raise that step again/u);
     expect(phaseInstructions(linear.value, "In Progress")).toMatch(/the user's to grant/u);
@@ -403,6 +480,36 @@ describe("playbooks", () => {
     const linear = parsePlaybook(LINEAR_TICKETS, "linear-tickets");
     if (!linear.ok) throw new Error(linear.error);
     expect(phaseInstructions(linear.value, "In Progress")).toMatch(/bb stewards escalate/u);
+  });
+
+  // BB-391: a ticket playbook's worker task must not stop at green checks. It
+  // runs the build-tickets review round and merges by the lane gate, and the
+  // review stage says a "no reviewer round yet" gate with no worker means
+  // start a worker to run the round, never wait for the plugin to merge.
+  it("ends each ticket worker task at merge and covers a missing reviewer round (BB-391)", () => {
+    const ticketTemplates: [string, string][] = [
+      ["linear-tickets", LINEAR_TICKETS],
+      ["local-tickets", LOCAL_TICKETS],
+      ["github-issues", GITHUB_ISSUES],
+    ];
+    const flat = (text: string) => text.replace(/\s+/gu, " ");
+    for (const [name, text] of ticketTemplates) {
+      const t = flat(text);
+      // No template tells the worker to stop when checks pass.
+      expect(t, name).not.toMatch(/stop when checks pass/u);
+      // The worker task runs the reviewer round and merges by the lane gate.
+      expect(t, name).toContain("follows the `build-tickets` skill");
+      expect(t, name).toContain("run the independent reviewer round");
+      expect(t, name).toContain("merge by the lane gate");
+      expect(t, name).toContain("Give the task as written");
+      expect(t, name).toContain('never add "do not merge"');
+      // A no-reviewer-round gate with no worker is a worker task, not a wait.
+      expect(t, name).toContain('reads "no reviewer round yet"');
+      expect(t, name).toContain("start a worker to run the review round on the current head");
+      expect(t, name).toContain("not waiting for the plugin to merge");
+      // A follow-up worker task leaves a reviewer round on the new head.
+      expect(t, name).toContain("a follow-up worker task on an open pull request (a rebase, a CI fix) must leave the pull request with a reviewer round on its new head");
+    }
   });
 
   it("tells the PR playbooks that an approval survives small follow-ups and when a human must approve", () => {
@@ -938,7 +1045,7 @@ describe("roles.json version 2 (BB-163)", () => {
   });
 });
 
-describe("roles.json backlog role (BB-332)", () => {
+describe("roles.json backlog role (BB-332, BB-395)", () => {
   const backlog = (role: Record<string, unknown>) => parseRolesFile(JSON.stringify({ version: 2, roles: { backlog: role }, holders: { trotterdylan: ["backlog"] } }));
 
   it("parses a backlog role's team, folded to upper case, on the definition and the effective role", () => {
@@ -952,18 +1059,51 @@ describe("roles.json backlog role (BB-332)", () => {
     expect(example.value.roles["trotterdylan"]!.ops?.backlog).toEqual({ team: "BB" });
   });
 
-  it("rejects an empty backlog, a missing or bad team, and an unknown key inside it", () => {
-    expect(backlog({ backlog: {} })).toMatchObject({ ok: false, error: expect.stringMatching(/roles\.backlog\.backlog\.team/u) });
+  it("parses a backlog role's repos, kept as GitHub spells them, and emits one GitHub target per repo", () => {
+    const parsed = backlog({ backlog: { repos: ["Acme/Web", "acme/api"] } });
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.value.definitions.backlog).toMatchObject({ backlog: { repos: ["Acme/Web", "acme/api"] } });
+    expect(parsed.value.roles["trotterdylan"]!.ops?.backlog).toEqual({ repos: ["Acme/Web", "acme/api"] });
+    expect(roleBacklogTargets(parsed.value.roles["trotterdylan"]!)).toEqual([
+      { kind: "backlog", source: "github", unit: "Acme/Web" },
+      { kind: "backlog", source: "github", unit: "acme/api" },
+    ]);
+  });
+
+  it("rejects an empty backlog, a bad team or repo, both team and repos, and an unknown key inside it", () => {
+    expect(backlog({ backlog: {} })).toMatchObject({ ok: false });
     expect(backlog({ backlog: { team: "" } })).toMatchObject({ ok: false });
     expect(backlog({ backlog: { team: "Bad Key" } })).toMatchObject({ ok: false });
     expect(backlog({ backlog: { team: "BB", bogus: true } })).toMatchObject({ ok: false });
+    expect(backlog({ backlog: { repos: [] } })).toMatchObject({ ok: false });
+    expect(backlog({ backlog: { repos: ["not a repo"] } })).toMatchObject({ ok: false });
+    // Exactly one of team and repos: both and neither are refused.
+    expect(backlog({ backlog: { team: "BB", repos: ["acme/web"] } })).toMatchObject({ ok: false });
+    expect(backlog({ backlog: { repos: ["acme/web"], bogus: true } })).toMatchObject({ ok: false });
   });
 
   it("leaves a role without backlog exactly as before", () => {
     const parsed = backlog({ k8sNamespaces: ["prod"] });
     if (!parsed.ok) throw new Error(parsed.error);
-    expect(parsed.value.definitions.backlog).toStrictEqual({ k8sNamespaces: ["prod"], autoAdopt: [], sentry: { projects: [], resolveOnDone: false }, alertmanager: { namespaces: [] }, pulls: [] });
-    expect(parsed.value.roles["trotterdylan"]!.ops).toStrictEqual({ k8sNamespaces: ["prod"], autoAdopt: [], sentry: { projects: [], resolveOnDone: false }, alertmanager: { namespaces: [] }, pulls: [] });
+    expect(parsed.value.definitions.backlog).toStrictEqual({ k8sNamespaces: ["prod"], autoAdopt: [], sentry: { projects: [], resolveOnDone: false }, alertmanager: { namespaces: [], evidence: [] }, pulls: [] });
+    expect(parsed.value.roles["trotterdylan"]!.ops).toStrictEqual({ k8sNamespaces: ["prod"], autoAdopt: [], sentry: { projects: [], resolveOnDone: false }, alertmanager: { namespaces: [], evidence: [] }, pulls: [] });
+  });
+});
+
+describe("the evidence pilot role (BB-419)", () => {
+  const parse = (alertmanager: Record<string, unknown>) => parseRolesFile(JSON.stringify({ version: 2, roles: { ops: { alertmanager } }, holders: { jane: ["ops"] } }));
+
+  it("parses the pilot namespaces on the definition and the effective role", () => {
+    const parsed = parse({ namespaces: ["bithub2-production"], evidence: ["bithub2-production"] });
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.value.roles["jane"]!.ops?.alertmanager).toEqual({ namespaces: ["bithub2-production"], evidence: ["bithub2-production"] });
+  });
+
+  it("is off when the role lists none, and refuses a bad namespace", () => {
+    const off = parse({ namespaces: ["bithub2-production"] });
+    if (!off.ok) throw new Error(off.error);
+    expect(off.value.roles["jane"]!.ops?.alertmanager.evidence).toEqual([]);
+    expect(parse({ evidence: ["Not A Namespace"] })).toMatchObject({ ok: false });
   });
 });
 
@@ -1149,5 +1289,75 @@ describe("template stamps (BB-328)", () => {
     const hashes = templateHashes();
     expect([...hashes.keys()].sort()).toEqual(Object.keys(PLAYBOOK_TEMPLATES).sort());
     for (const [name, hash] of hashes) expect(parseTemplateStamp(`${name}@${hash}`)).toEqual({ name, hash });
+  });
+});
+
+// BB-362: the project file and the shipped templates a no-Linear project
+// reads must not assume Linear.
+describe("no-Linear project content (BB-362)", () => {
+  it("omits the default label from a project file with no Linear team, and keeps it when one is named", () => {
+    expect(projectFileTemplate(["ENG"])).toContain('"label": "bb-managed"');
+    expect(projectFileTemplate([])).not.toContain("bb-managed");
+    // The parsed value still takes the default, so a label-based source works.
+    const parsed = parseProjectFile(projectFileTemplate([]));
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.value.label).toBe("bb-managed");
+  });
+
+  it("names no source-specific tool in a shipped playbook template", () => {
+    for (const [name, text] of Object.entries(PLAYBOOK_TEMPLATES)) {
+      expect(text, name).not.toMatch(/linear_[a-z_]+/u);
+      expect(text, name).not.toMatch(/gh issue create/u);
+    }
+  });
+});
+
+// BB-405: the initiative template carries the keep-work-moving rules, so a
+// project that runs `bb stewards init` gets them from a playbook.
+describe("the initiative playbook template (BB-405)", () => {
+  it("parses under the strict parser with phases, ready checklist, approval and models", () => {
+    const parsed = parsePlaybook(INITIATIVE, "initiative");
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.value.kind).toBe("ticket");
+    expect(parsed.value.source).toBe("linear");
+    expect(parsed.value.ready?.approval).toBe("user");
+    expect(parsed.value.ready?.checklist).toContain("No criterion or working rule waits on calendar time; each wait names what triggers it");
+    expect(parsed.value.models.steward).toMatchObject({ providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "medium" });
+    expect(Object.keys(parsed.value.phases)).toEqual(["Backlog", "Todo", "Ready", "In Progress", "In Review", "label:initiative:awaiting-outcome"]);
+  });
+
+  it("carries the keep-work-moving rules and the description headings", () => {
+    const parsed = parsePlaybook(INITIATIVE, "initiative");
+    if (!parsed.ok) throw new Error(parsed.error);
+    const inProgress = parsed.value.sections["In Progress"] ?? "";
+    expect(inProgress).toMatch(/A soak is not assumed/u);
+    expect(inProgress).toMatch(/Pipeline: a deploy gates a merge, never filing/u);
+    expect(inProgress).toMatch(/Nothing\s+actionable/u);
+    expect(inProgress).toMatch(/File a child meant to start now in Todo/u);
+    expect(inProgress).toMatch(/Prefer a trigger over a date/u);
+    expect(inProgress).toMatch(/A restart needed is an escalation to the owner/u);
+    expect(inProgress).toMatch(/A wait on an outcome names its producer and checks it/u);
+    expect(inProgress).toMatch(/An owner-judged stage does not block the next stage/u);
+    expect(inProgress).toMatch(/Owed items are done on the wake they become possible/u);
+    expect(INITIATIVE).toContain("`## Outcome`");
+    expect(INITIATIVE).toContain("`## Criteria`");
+  });
+
+  it("covers every local state a ticket can be handed over in, so a local initiative has a phase", () => {
+    const parsed = parsePlaybook(INITIATIVE, "initiative");
+    if (!parsed.ok) throw new Error(parsed.error);
+    // A local ticket is adopted at Ready, In Progress or In Review; Backlog is
+    // parked and Done/Canceled are terminal. Each needs a phase or a section.
+    for (const state of LOCAL_STATES) {
+      const terminal = isTerminal(parsed.value, state);
+      expect(phaseOf(parsed.value, state) !== null || terminal, state).toBe(true);
+      if (state !== "Backlog" && !terminal) expect(parsed.value.sections[state], state).toBeDefined();
+    }
+  });
+
+  it("names no project-specific restart detail in any shipped template", () => {
+    for (const [name, text] of Object.entries(PLAYBOOK_TEMPLATES)) {
+      expect(text, name).not.toMatch(/bb-gate|_bb-gate|\/opt\/bb-plugins-commit|quiet window/u);
+    }
   });
 });

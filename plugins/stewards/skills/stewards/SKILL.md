@@ -6,14 +6,16 @@ description: Work as a steward (a long-lived thread bound to a Linear ticket or 
 # Stewards
 
 The `stewards` plugin binds a long-lived thread, a **steward**, to a Linear
-ticket or a GitHub pull request. The steward manages it until it is done, as
-the user, by a **playbook** kept in the project's `.bb`. One **project
-steward** per project sits above all of them.
+ticket, a GitHub pull request or a **local ticket**, or an ops target. The
+steward manages it until it is done, as the user, by a **playbook** kept in
+the project's `.bb`. One **project steward** per project sits above all of
+them.
 
 | Binding | Made when | Playbook |
 |---|---|---|
 | `ticket` | the label (default `bb-managed`) is on a Linear issue in a listed team and this server's Linear login is an assignee, or on a GitHub issue in a listed repo and this server's GitHub login is an assignee | `linear-tickets` on Linear, `github-issues` on GitHub |
 | `ticket` (watch) | an issue carrying the adoption label and assigned to this server matches a `tickets` watch in `project.json` | the watch's playbook |
+| `ticket` (local) | a local ticket in the project's store is Ready or later and not terminal | `local-tickets`, or the playbook the ticket named at filing (`initiative`) |
 | `pr` | the label is on a pull request in one of the project's repos and this server's GitHub login is its author | `github-prs` |
 | `pr` (watch) | a pull request matches a `pulls` watch on this server's `roles.json` role, with no label needed (BB-164) | the watch's playbook |
 | `review` | a teammate opens, or marks ready, a pull request in one of the project's repos and this server's GitHub login is a requested reviewer (checked once, at adoption) | `github-reviews` |
@@ -27,6 +29,19 @@ unassigning an adopted ticket releases the old server with one stop turn and
 stops its workers; the new assignee's server adopts it. The rule is the same
 with or without a `roles.json` project steward, and a login that cannot be
 read adopts nothing and shows one problem line.
+
+**Local tickets.** A third source, `local`, keeps a ticket in the stewards
+store instead of Linear or GitHub. `ticket_file { unit: "local" }` files one
+(the prefix is `LOCAL`, or the project's `localPrefix`), and it is adopted by
+state rather than by label: Backlog is parked, Ready or later non-terminal is
+adopted, and `bb stewards detach <key>` sets it back to Backlog (Ready again
+resumes the same binding and thread). A local ticket has no labels and no
+priority, and its children are local tickets. A pull request's body cites its
+key (`LOCAL-1`) so the merge gate resolves the local spec's approval exactly
+as it does a Linear key. The owner's comments entered on the Stewards page and
+the owner's description edits form the spec; a `ticket_comment` or
+`bb stewards tickets comment` is agent-written and never counts as the owner's
+word.
 
 ## If you are a steward
 
@@ -143,18 +158,24 @@ Two tools are yours; everything else you do with the tools every thread has.
   it by hand; such spec wording is corrected at spec approval, never
   followed. A by-hand step outside the repos the feature needs to work — an
   app scope, a webhook, a registry entry, a firewall rule — is a `configure`
-  escalation raised in the spec turn (`steward_report { escalate: { kind:
-  "decision", … } }`, which the project steward forwards with `resolution:
-  "done"`), never a README line or a closing-comment follow-up; at wrap-up a
-  step still open keeps the binding open with `followThrough`, and a
-  provide-secret whose form answer is "unchanged" has not provided the
-  value: raise that step again with `steward_report { escalate: { kind:
-  "decision", … } }` rather than settling it. A step that adds or
-  widens an app scope, a token or a firewall rule is the user's to grant: the
-  project steward forwards it under the "Granting a new credential, token or
-  cluster access to any server or agent, or widening what an existing one
-  can reach" decision, and never decides it itself. Never paste a secret, and
-  never route the user to a script to run.
+  escalation (`steward_report { escalate: { kind: "decision", … } }`, which
+  the project steward forwards with `resolution: "done"`), never a README
+  line or a closing-comment follow-up. Name it in the spec turn with the
+  trigger that makes it doable — a pull request opening, a merge, a deploy —
+  and raise the escalation when that trigger has happened; naming it with its
+  trigger satisfies checklist item 5, and the project steward does not
+  decline a spec for deferring the escalation to its trigger, nor instruct a
+  ticket steward to raise it early. A ticket steward that reaches wrap-up
+  with the step still undone raises it then (the `followThrough` path), so
+  deferral cannot become forgetting. A provide-secret whose form answer is
+  "unchanged" has not provided the value: raise that step again with
+  `steward_report { escalate: { kind: "decision", … } }` rather than
+  settling it. A step that adds or widens an app scope, a token or a
+  firewall rule is the user's to grant: the project steward forwards it under
+  the "Granting a new credential, token or cluster access to any server or
+  agent, or widening what an existing one can reach" decision, and never
+  decides it itself. Never paste a secret, and never route the user to a
+  script to run.
 - **Cleanup a change leaves behind is scoped at spec time and filed, never
   a comment line** (default; the project's guidance overrides it). "Cleanup"
   is anything the change leaves temporary, deprecated or dead: a field kept
@@ -235,6 +256,17 @@ Two tools are yours; everything else you do with the tools every thread has.
   label with `ticket_update { key, labels: [name] }`. github-watcher's
   synthesised `status:*` state is unchanged, so a GitHub playbook may key on
   either form.
+- **A ticket the backlog steward promoted.** A ticket may arrive already
+  promoted: the backlog steward moved it from Backlog to Todo (`status:todo`
+  on GitHub), added the project's adoption label (default `bb-managed`) and
+  assigned it to this server, so this server adopts it as an ordinary
+  labelled ticket and you specify it the usual way. The backlog steward may
+  also have triaged it
+  first — kind, `repo:` and `size:` labels, `duplicate`/`blockedBy`/`related`
+  relations, or a priority, and signed comments within the project's comment
+  budget (a question, or a stale-cancel proposal) — and it touches
+  the ticket no more once the ticket is adopted. Treat that as input, not as
+  work to redo, and do not wait for the backlog steward to act again.
 - **Comments, not description edits.** Start a spec comment with
   `**Spec:**`. Edit a ticket's description only once a scope change is
   settled, then comment what changed and why. A substantial ticket's spec is
@@ -313,7 +345,14 @@ Two tools are yours; everything else you do with the tools every thread has.
   same turn — a binding to hold behind (`steward_update { hold, behind }`), a
   typed `wait`, or a dated `until` — not at the next wake. A `pull` or
   `review` wait is leased beside the ticket's linked pulls and read on each
-  look; a change on it wakes the binding. If the free text names an open
+  look; a change on it wakes the binding. A `binding` wait is delivered on
+  the same edges a `behind` hold lifts: when the waited binding merges all
+  its pull requests or ends, the plugin wakes you with a change line and
+  clears the stale wait, so the next look cannot re-derive it live (BB-410).
+  A `person` wait is delivered when the page item it names closes, and a
+  `deployment` wait when its watch settles, each with a change line and the
+  stale wait cleared (BB-411).
+  If the free text names an open
   binding in the same project, the reply names it and the exact `hold,
   behind` call. Clear the mark by adding a real source or clearing the wait.
   If you wake by `requeue` twice in a row with the same wait and no source,
@@ -321,6 +360,29 @@ Two tools are yours; everything else you do with the tools every thread has.
   binding, the wait, when you first reported it and the wake count. A wake
   for another reason, a changed wait or a new source resets the count, and a
   stall already open is not raised again.
+- **Prefer a trigger over a date (BB-404).** Every wait names a kind with a
+  live source: a pull request, a review, a deployment, a worker, a binding (a
+  child or another ticket), or a person (an open page item). "Is it live" is a
+  `deployment` wait. A `date` wait is allowed only when no trigger fits, and
+  the report says why none does.
+- **A restart needed is an escalation to the owner, not a date wait (BB-404).**
+  When the next step needs new plugin code running on the owner's server — a
+  hand check of new behaviour in production, or a `.bb` opt-in using a key or
+  value only the new image parses — wait on the deployment first; nothing is
+  asked before the image is staged. Once it is staged, check whether the
+  restart that carries the change has happened, and proceed if the merge is
+  already running. Otherwise raise one escalation for the owner, `Restart
+  needed for <key>`, with the merge, the staged deployment and what the
+  restart unblocks in the context, and wait `person` on that item, never a
+  date. The owner presses Restart now and closes the item, which wakes you, so
+  recheck before proceeding; if the image is still old, reopen the ask. One
+  open restart ask per binding: when another binding already has one open for
+  the same or a later image, raise your own and name that ask in its context,
+  so the owner restarts once and closes both, but do not wait on another
+  binding's item — the plugin's `person` wait and its close-delivery are
+  binding-scoped. The escalation is forwarded to the owner, never decided or
+  held by a parent steward or the project steward: only the owner can press
+  Restart now.
 - **A wait with a known end is a dated wait (BB-247).** When the wait has a
   date — a tax year closing, a deployment window, a pilot cycle finishing, a
   decision promised for Monday — report it as `steward_report { waitingOn,
@@ -557,6 +619,44 @@ and `ticket_comment` sign for you; add no signature to what you pass them.
 - **No logs** (the wake says so): diagnose from status and events, and say
   in the ticket that logs were not available.
 
+## If you are a backlog steward
+
+The backlog role reads a whole target's open backlog through `sourceBacklog`:
+a Linear team's (`backlog.team`, one of the project's `linear.teams`) or a
+GitHub repository's (`backlog.repos`). Both the linear and the github source
+serve the read. A project with no `linear.teams` cannot run a Linear backlog,
+and `bb stewards check` reports "backlog needs a Linear team; the backlog
+role is Linear-only" for a Linear backlog with no Linear team; a GitHub-only
+backlog does not trigger it. The read is read-only
+unless `backlog.triage` is on, in which case `backlog_triage` adds labels,
+relations, a priority or one signed comment (GitHub issues have no priority
+and no relations, so those two writes are refused on a GitHub backlog), and
+unless `backlog.promote` is on, in which case `backlog_promote { key }` moves
+one ticket forward. Both are gated, both are re-read on every call, and the
+plugin — not the playbook and not the model — enforces the limits.
+
+**Promotion (Stage 3, `backlog.promote`).** While the target's WIP is under
+`backlog.wipLimit` — Todo plus In Progress on Linear, `status:todo` plus
+`status:in-progress` (and any open issue already adopted) on GitHub —
+`backlog_promote` moves at most one ticket per pass to Todo, adds the
+adoption label and assigns it to this server's login, so the ordinary ticket
+steward adopts and specifies it with no hand step. On a GitHub backlog the
+move sets `status:todo` instead of a workflow state. The plugin picks the
+ticket: the top-ordered ready-looking un-adopted ticket, ordered by the
+owner's priority (urgent, high, medium, low, then none) and then oldest
+`createdAt` first, with the key as a final tiebreak (GitHub has no priority,
+so a GitHub backlog is oldest first), so it never ranks a ticket above what
+the owner set by hand. It ignores a `key` that is not that ticket. It never
+promotes a ticket that already carries an adoption label, has any assignee or
+is an initiative; on Linear one in a non-Backlog state; on GitHub one that
+is not an open issue with no status label; one with an open `blockedBy`; or
+one whose title or description is empty. It never edits a description,
+cancels or closes, and never changes a priority. Each accepted promotion and
+each refusal is written to the ledger and shown in the digest's Backlog
+section; a WIP-full or no-candidate refusal repeated for an unchanged reason
+collapses to one line. Once promoted, the ticket is adopted, so triage and
+promotion both refuse it: the backlog steward touches it no more.
+
 ## If you are an initiative steward
 
 You own an **initiative**: an outcome with acceptance criteria and no fixed
@@ -575,9 +675,15 @@ headings: `## Outcome` (one paragraph: what is true when this is done),
 who says it is met — `(owner)`, a named person, or `(check: <command or
 path>)`), `## Signals` (what you read for change: method and progress sources,
 who gives feedback and where, validators, the calendar, external events), and
-`## Calendar` (the deadline and the dates criteria depend on). Never tick a
-criterion in the description: progress is counted from `Met:` comments, not
-from ticked boxes.
+`## Calendar` (the deadline and the dates criteria depend on). Keep records
+out of the description: baselines, measurements, intended differences and
+design summaries go in comments (`**Note:**`), linked from the description at
+most once, and the description is edited only to change Outcome, Criteria,
+Signals or Calendar. No criterion or working rule waits on calendar time, and
+each wait names what triggers it. A criterion written as calendar time ("a
+week of digests") is rewritten as the evidence it stands for, or marked as not
+blocking any other criterion. Never tick a criterion in the description:
+progress is counted from `Met:` comments, not from ticked boxes.
 
 **Comment prefixes.** Every comment you write on the initiative starts with
 one of these, so the history reads as a record:
@@ -598,28 +704,80 @@ it. The edit voids the approval, so the plugin asks the owner again and you
 wait; a decline is a comment saying what to change. There is only ever one
 open revision. You may propose any change but approve none: clarifying
 wording is still an edit and still re-approved, so keep edits few and
-batched. File a child only against an approved criterion; when a criterion is
-dropped or reshaped, close or re-home its open children with a `**Child:**`
-comment. Comments from anyone other than the owner are information until the
-owner confirms them: mention people to ask them, and fold their input into
-the next revision rather than acting on it.
+batched. File a child only against an approved criterion, and while a revision
+is open keep filing children for the criteria it does not touch; when a
+criterion is dropped or reshaped, close or re-home its open children with a
+`**Child:**` comment. Comments from anyone other than the owner are
+information until the owner confirms them: mention people to ask them, and
+fold their input into the next revision rather than acting on it.
 
 **You drive.** On every wake, reread the initiative, its signals and its
-children (listed in the wake). File the next child for the first unmet,
-approved criterion that has no open child: an ordinary labelled sub-issue,
-with a `**Child:**` comment on the initiative naming the criterion it
-serves. One child per step, in dependency order, one layer ahead of what has
-merged; at most two or three open at a time; never a child for an unapproved
-criterion. When you cannot derive the next step, the ticket steward's rules
-apply: escalate only what the guidance does not settle, one question per
-reply, record each
-ask, never repeat an open one. Where a wrong answer is reversible, record
-an assumption with `steward_update { assume: { text, context } }` and
-proceed, letting the next revision confirm it; ask only when the wrong
-answer is irreversible or blocks everything. A `(check: …)` criterion is judged by you from a child's output,
-not run by the plugin. Once the remaining criteria wait on an outcome (a
-filed claim, a cycle run), add the `initiative:awaiting-outcome` label and
-report the wait; the label phase is what parks you, not a state change.
+children (listed in the wake), the scheduled look included. File children now
+for the unmet, approved criteria that have no open child and no named blocker,
+filling up to the two-or-three limit: an ordinary labelled sub-issue, with a
+`**Child:**` comment on the initiative naming the criterion it serves. File a
+child meant to start now in Todo; only a child for later work goes in Backlog.
+Independent criteria run in parallel up to that limit; never a child for an
+unapproved criterion. "Nothing actionable" is a valid report only when every
+unmet criterion has an open child, a named blocker, or waits for a slot under
+the limit, and the report names each.
+
+**A soak is not assumed.** A slice is verified by its tests and, once it is
+live, by you exercising it by hand in production and recording what you ran
+and saw in a `**Note:**`. That check is enough to file and merge what
+follows. A soak is allowed only when all of these hold, and you say so in a
+`**Note:**` before it starts:
+
+- The defect it guards against cannot be exercised by a test or a hand check
+  after deploy, because it depends on real event volume or a state that only
+  arises over time.
+- What it gates is a behaviour change that would fail silently or is hard to
+  reverse. A refactor, a test-only child, a shadow or anything additive never
+  soaks.
+- It is stated as evidence (for example "no unexplained divergence over N
+  reconciles across M bindings"), with a calendar ceiling of one day as the
+  fallback. Never "several days" or "a week".
+
+**Pipeline: a deploy gates a merge, never filing; only a hand check or soak
+that a child depends on gates filing that child.** While one slice deploys,
+file the next slice and let its worker build and take review; stack it on the
+earlier pull request when it edits the same files. Only the change that
+depends on the earlier slice's deploy has its merge held, and the hold is
+named in that child's spec: "do not merge before <key>'s pull requests merge",
+which its ticket steward reports as `steward_report { mergeBehind: [<key>] }`.
+The hold lifts at the earlier child's merge, not at its deploy, and that is
+enough: a later merge ships in the same or a later image. A hand check or a
+soak that a child depends on has no binding to hold a merge behind, so there
+the hold is on filing: file that one child once you have recorded the check or
+the soak in a `**Note:**`.
+
+**An owner-judged stage does not block the next stage.** While the owner
+judges a criterion, build the next stage behind its default-off opt-in;
+reviewing the opt-in pull request is the judgement, so the owner's call does
+not idle the initiative.
+
+**Owed items are done on the wake they become possible.** A `**Revision:**`
+you owe, or a `**Met:**` check whose evidence now exists, is posted on that
+wake and not deferred to a later one.
+
+**A wait on an outcome names its producer and checks it.** The report names
+what will deliver the outcome (a binding, a thread, a workflow, a person).
+Each look checks the producer exists and is running before waiting again; if
+it is not, that is the finding, and you file the fix or escalate on that look.
+
+When you cannot derive the next step, the ticket steward's rules apply:
+escalate only what the guidance does not settle, one question per reply,
+record each ask, never repeat an open one. Where a wrong answer is reversible,
+record an assumption with `steward_update { assume: { text, context } }` and
+proceed, letting the next revision confirm it; ask only when the wrong answer
+is irreversible or blocks everything. A `(check: …)` criterion is judged by
+you from a child's output, not run by the plugin. Once the remaining criteria
+wait on an outcome (a filed claim, a cycle run), add the
+`initiative:awaiting-outcome` label and report the wait, naming what will
+deliver it (a binding, a thread, a workflow, a person) and checking on every
+wake that the producer exists and is running, and file children only for
+criteria the wait does not block; the label phase is what parks you, not a
+state change.
 
 **Three endings.** The binding ends when the initiative closes, never on a
 merge of a child.
@@ -658,16 +816,20 @@ transcripts. Turn the user's focus ("hold everything touching billing") into
 `steward_update` calls. A substantial spec whose checklist is met reaches
 you as an `approval` escalation the plugin files: approve it with
 `steward_update { binding, approve: true }`, which closes it, or decline
-with `guidance` + `resolve` saying what must change. Fail checklist item 5
-when the spec leaves a by-hand step outside the repos the feature needs —
-an app scope, a webhook, a registry entry, a firewall rule — as a README line
-or a follow-up rather than a `configure` escalation raised in the spec
-turn, and decline until it is one; a provide-secret whose form answer is
-"unchanged" has not provided the value, so the step must be raised again
-rather than settling. When that step adds or widens an app scope, a token or a firewall
-rule, forward it to the user under the "Granting a new credential, token or
-cluster access to any server or agent, or widening what an existing one can
-reach" decision; never decide it yourself. Your approval wake
+with `guidance` + `resolve` saying what must change. Checklist item 5 is met
+when the spec names a by-hand step outside the repos the feature needs — an
+app scope, a webhook, a registry entry, a firewall rule — with the trigger
+that makes it doable (a pull request opening, a merge, a deploy): the
+escalation is raised when that trigger has happened, and you do not decline a
+spec for deferring it to its trigger, nor instruct the ticket steward to
+raise it early. Fail item 5 when the spec leaves such a step as a README line
+or a follow-up with no named trigger and no `configure` escalation. A
+provide-secret whose form answer is "unchanged" has not provided the value,
+so the step must be raised again rather than settling. When that step adds or
+widens an app scope, a token or a firewall rule, forward it to the user under
+the "Granting a new credential, token or cluster access to any server or
+agent, or widening what an existing one can reach" decision; never decide it
+yourself. Your approval wake
 shows the project's `standingRules` from `.bb/stewards/project.json`; add
 only the limits the change needs that they do not cover, in at most three
 points, or approve with none. A decline's objections go to the ticket
@@ -833,7 +995,10 @@ when asked to "set up stewards".
 
    `roles` holds today's ops-style definition once per name (`k8sNamespaces`,
    `context?`, `team?`, `autoAdopt?`, `sentry`, `alertmanager`, `dependabot?`,
-   `pulls?`);
+   `pulls?`); `alertmanager` holds the watched `namespaces` and, off by
+   default, the pilot `evidence` namespaces whose failed-Job alerts get the
+   read-only triage reply (BB-419), which are also the only namespaces that
+   reply reads; an empty or absent `evidence` leaves it off;
    `holders` maps a GitHub login to the role names it holds. `pulls` declares
    pull requests the holder's server adopts by shape (`title`, `branch`,
    `author` and `paths`, each an optional `*`/`**` glob, every one given must

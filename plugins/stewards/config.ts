@@ -7,6 +7,7 @@
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
+import { UNIT_MS } from "./duration.js";
 import { decideEntrySchema, defaultDecideList, globError } from "./decisions.js";
 import { ALERTMANAGER_NAMESPACE, SENTRY_SLUG, type AlertmanagerTarget, type BacklogTarget, type DependabotTarget, type K8sTarget, type OpsTarget, type SentryTarget } from "./ops.js";
 import { DEPENDABOT_SEVERITIES, REPO_NAME } from "./source-contract.js";
@@ -39,7 +40,6 @@ export const DEPENDENCY_BOTS = new Set(["dependabot", "dependabot[bot]"]);
 // ---- durations ------------------------------------------------------------------
 
 const DURATION = /^(\d+(?:\.\d+)?)\s*(m|min|h|d|w)$/u;
-const UNIT_MS: Record<string, number> = { m: 60_000, min: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 
 /** "45m", "3h", "2d", "1w", or { days, hours, minutes }. */
 export const durationSchema = z
@@ -56,11 +56,7 @@ export const durationSchema = z
   })
   .refine((ms) => ms >= 60_000, "at least one minute");
 
-export function formatDuration(ms: number): string {
-  if (ms % UNIT_MS.d! === 0) return `${ms / UNIT_MS.d!}d`;
-  if (ms % UNIT_MS.h! === 0) return `${ms / UNIT_MS.h!}h`;
-  return `${Math.round(ms / UNIT_MS.m!)}m`;
-}
+export { formatDuration } from "./duration.js";
 
 /**
  * BB-247: how far out a dated wait may be before the project steward is told
@@ -167,6 +163,23 @@ export const DEFAULT_PLAYBOOKS: Record<BindingKind, string> = { ticket: "linear-
 /** The ticket playbook a GitHub-tracked project carries; the default for a project with no Linear teams. */
 export const DEFAULT_GITHUB_TICKET_PLAYBOOK = "github-issues";
 
+/**
+ * BB-361: the built-in playbook a local ticket runs unless it names another,
+ * and the two names `ticket_file` accepts at filing. A local ticket stores the
+ * resolved playbook name in its `playbook` column and the snapshot's optional
+ * `playbook` field carries it.
+ */
+export const LOCAL_TICKETS_PLAYBOOK = "local-tickets";
+export const LOCAL_PLAYBOOK_CHOICES: Record<string, string> = { ticket: LOCAL_TICKETS_PLAYBOOK, initiative: "initiative" };
+
+/**
+ * BB-361: a local ticket's key prefix. It defaults to `LOCAL`; a project may
+ * override it with `localPrefix` in project.json, and a prefix equal to one of
+ * the project's Linear team keys is refused (the two key shapes would collide).
+ */
+export const DEFAULT_LOCAL_PREFIX = "LOCAL";
+export const localPrefix = z.string().trim().regex(/^[A-Za-z][A-Za-z0-9]*$/u, "a prefix such as LOCAL").transform((s) => s.toUpperCase());
+
 /** The label a GitHub issue carries to mean "todo", the phase a filed autoAdopt issue starts in (BB-234, BB-235). */
 export const GITHUB_TODO_LABEL = "status:todo";
 
@@ -174,9 +187,13 @@ export const GITHUB_TODO_LABEL = "status:todo";
 export const DEPS_ALERTS_PLAYBOOK = "deps-alerts";
 export const DEPS_PRS_PLAYBOOK = "deps-prs";
 
+/** The backlog watch's playbook (BB-378): its own file, so the Stage 2 triage rules load separately from the ops watch. */
+export const BACKLOG_PLAYBOOK = "backlog";
+
 export const playbookName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/u, "a playbook name: lowercase letters, digits and dashes");
 
-function validTimezone(tz: string): boolean {
+/** Whether a string is an IANA time zone the runtime accepts (BB-364: `init` validates the interview's answer before writing it). */
+export function validTimezone(tz: string): boolean {
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: tz });
     return true;
@@ -188,12 +205,14 @@ function validTimezone(tz: string): boolean {
 export const teamKey = z.string().trim().regex(/^[A-Za-z][A-Za-z0-9]*$/u, "a team key such as ENG").transform((s) => s.toUpperCase());
 
 /**
- * A filing target (BB-235): where an ops or dependency watch files its
- * tickets, either a Linear team key or a GitHub `owner/repo`. A repo is kept
- * as GitHub spells it; a team key is folded to upper case. The source is read
- * from the shape; membership in `linear.teams` (checked here) or in the repo
- * set (`filingTargetProblems`, where the repo set is known) is a separate
- * question. This is what `ops.team` and a role's `ops.team` accept.
+ * A filing target (BB-235, BB-367): where an ops or dependency watch files
+ * its tickets — a Linear team key, a GitHub `owner/repo`, or the project's
+ * local prefix. A repo is kept as GitHub spells it; a team key is folded to
+ * upper case. The source is read from the shape and the project's
+ * `localPrefix`; membership in `linear.teams` (checked here, except for the
+ * local prefix) or in the repo set (`filingTargetProblems`, where the repo
+ * set is known) is a separate question. This is what `ops.team` and a role's
+ * `ops.team` accept.
  */
 export const filingTargetSchema = z
   .string()
@@ -207,12 +226,16 @@ export const filingTargetSchema = z
     return z.NEVER;
   });
 
-/** Where a filing target lives: a Linear team or a GitHub repo. */
-export type FilingTargetSource = "linear" | "github";
+/** Where a filing target lives: a Linear team, a GitHub repo, or this project's local source. */
+export type FilingTargetSource = "linear" | "github" | "local";
 export type FilingTarget = { target: string; source: FilingTargetSource };
 
-/** The source of a filing target from its shape: a repo has a slash, a team key does not. */
-export const filingTargetOf = (target: string): FilingTarget => ({ target, source: REPO_NAME.test(target) ? "github" : "linear" });
+/**
+ * The source of a filing target from its shape and the project's local prefix
+ * (BB-367): the prefix is the local source, a repo has a slash, anything else
+ * is a Linear team key.
+ */
+export const filingTargetOf = (target: string, prefix: string = DEFAULT_LOCAL_PREFIX): FilingTarget => ({ target, source: REPO_NAME.test(target) ? "github" : target.toUpperCase() === prefix.toUpperCase() ? "local" : "linear" });
 
 /** Linear's priorities, as `ops.autoAdopt` names them. */
 export const LINEAR_PRIORITIES = ["urgent", "high", "medium", "low"] as const;
@@ -244,8 +267,18 @@ const alertmanagerTargetSchema = z.object({ kind: z.literal("alertmanager"), nam
  * `roles.json` as `ops.alertmanager.namespaces`, and the strict parser means a
  * server running an older image rejects the key with one problem line until it
  * restarts onto the image that knows it.
+ *
+ * `evidence` (BB-419) is the pilot list: the namespaces whose failed-Job alerts
+ * get the read-only triage reply, and the only namespaces the evidence reader
+ * is allowed to read. Empty is the off state, so a role that watches
+ * Alertmanager for another namespace reads no evidence there. It is a separate
+ * list from `namespaces` on purpose: the pilot is narrower than the watch, and
+ * the allowlist must stay exactly the pilot.
  */
-export const roleAlertmanagerSchema = z.object({ namespaces: z.array(alertmanagerNamespace).max(50).default([]) }).strict().default({ namespaces: [] });
+export const roleAlertmanagerSchema = z
+  .object({ namespaces: z.array(alertmanagerNamespace).max(50).default([]), evidence: z.array(alertmanagerNamespace).max(50).default([]) })
+  .strict()
+  .default({ namespaces: [], evidence: [] });
 
 export const opsTargetSchema = z.discriminatedUnion("kind", [k8sNamespaceTargetSchema, dependabotTargetSchema, sentryProjectTargetSchema, alertmanagerTargetSchema]);
 
@@ -388,15 +421,18 @@ export type TicketWatch = z.infer<typeof ticketWatchSchema>;
 export const ticketWatchId = (watch: Pick<TicketWatch, "playbook">): string => `${watch.playbook}@ticket`;
 
 /**
- * The backlog steward's block (BB-334): the Linear team whose whole open
- * backlog is reported, and the limits the report uses. `team` is optional;
- * the role's `backlog.team` decides which binding exists, and a `team` here
- * that names a different team is one `check` problem, never a silent pick.
- * Every number is a positive integer; the defaults are the design's.
+ * The backlog steward's block (BB-334, BB-395): the Linear team or GitHub
+ * repos whose whole open backlog is reported, and the limits the report uses.
+ * `team` and `repos` are optional; the role's `backlog` decides which bindings
+ * exist, and a `team` here that names a different team is one `check` problem,
+ * never a silent pick. Every number is a positive integer; the defaults are
+ * the design's.
  */
 export const backlogSchema = z
   .object({
     team: teamKey.optional(),
+    /** GitHub repos whose whole open backlog is reported (BB-395); the GitHub read lands in A2. */
+    repos: z.array(z.string().trim().regex(REPO_NAME, "a repo such as acme/web")).max(50).optional(),
     /** Stage 3's Todo + In Progress ceiling. */
     wipLimit: z.number().int().positive().max(1000).default(5),
     /** A ticket untouched for this long is stale. */
@@ -410,6 +446,14 @@ export const backlogSchema = z
      * it, so turning it off refuses at once.
      */
     triage: z.boolean().default(false),
+    /**
+     * Stage 3 (BB-385): whether the backlog steward may promote one
+     * ready-looking un-adopted Backlog ticket to Todo under the WIP limit.
+     * Off by default, so a merged plugin changes nothing until the owner
+     * enables it. The tool is offered only when it is true, and every call
+     * re-reads it, so turning it off refuses at once.
+     */
+    promote: z.boolean().default(false),
   })
   .strict();
 export type BacklogConfig = z.infer<typeof backlogSchema>;
@@ -423,6 +467,12 @@ export const projectFileSchema = z
      * for repos in the workspace that stewards should not manage.
      */
     github: z.object({ exclude: z.array(z.string().trim().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u, "a repo such as acme/web")).max(64).default([]) }).strict().default({ exclude: [] }),
+    /**
+     * BB-361: the local ticket source's key prefix. Optional; absent, `LOCAL`.
+     * A prefix equal to one of `linear.teams` is refused below, because the
+     * two key shapes would collide.
+     */
+    localPrefix: localPrefix.optional(),
     label: z.string().trim().min(1).max(100).default(DEFAULT_LABEL),
     nightly: z
       .object({
@@ -463,6 +513,7 @@ export const projectFileSchema = z
         ops: playbookName.optional(),
         [DEPS_ALERTS_PLAYBOOK]: playbookName.optional(),
         [DEPS_PRS_PLAYBOOK]: playbookName.optional(),
+        [BACKLOG_PLAYBOOK]: playbookName.optional(),
       })
       .strict()
       .default({}),
@@ -498,9 +549,10 @@ export const projectFileSchema = z
      */
     standingRules: z.array(z.string().trim().min(1).max(400)).max(40).default([]),
     /**
-     * Production to watch: one ops binding per target, which files a Linear
-     * ticket for each problem it finds and escalates it to the project
-     * steward. `team` is where tickets are filed (the first of linear.teams
+     * Production to watch: one ops binding per target, which files a ticket
+     * for each problem it finds and escalates it to the project steward.
+     * `team` is where tickets are filed — a Linear team key, a GitHub
+     * `owner/repo`, or the project's local prefix (the first of linear.teams
      * when left out); `context` is the kubeconfig context kubectl reads it
      * with; `autoAdopt` names the priorities whose tickets are labelled for
      * a steward when filed, without asking.
@@ -537,6 +589,8 @@ export const projectFileSchema = z
   })
   .strict()
   .superRefine((file, ctx) => {
+    const prefix = file.localPrefix ?? DEFAULT_LOCAL_PREFIX;
+    if (file.linear.teams.some((t) => t.toUpperCase() === prefix.toUpperCase())) ctx.addIssue({ code: "custom", path: ["localPrefix"], message: `${prefix} is one of linear.teams, so a local key would collide with a Linear key; choose another prefix` });
     const seen = new Set<string>();
     file.ops.targets.forEach((t, i) => {
       const key = t.kind === "k8s-namespace" ? `${t.kind}/${t.name}` : t.kind === "alertmanager" ? `${t.kind}/${t.namespace}` : t.kind === "dependabot" ? `${t.kind}/${t.repo.toLowerCase()}` : `${t.kind}/${t.org}/${t.project}`;
@@ -545,11 +599,12 @@ export const projectFileSchema = z
     });
     if (file.ops.targets.length === 0) return;
     // A ticket filed outside the project's teams is never adopted, so the project steward could not act on it.
-    if (file.ops.team === undefined && file.linear.teams.length === 0) ctx.addIssue({ code: "custom", path: ["ops", "team"], message: "ops needs a Linear team to file tickets in: set ops.team or linear.teams" });
+    if (file.ops.team === undefined && file.linear.teams.length === 0) ctx.addIssue({ code: "custom", path: ["ops", "team"], message: "ops needs a filing target to file tickets in: set ops.team to a Linear team key, a GitHub owner/repo, or a local unit" });
     // A repo target (BB-235) is checked against the repo set by
     // `filingTargetProblems`, which the caller runs where repos are known; a
-    // team key is checked here against the project's own teams.
-    if (file.ops.team !== undefined && !REPO_NAME.test(file.ops.team) && !file.linear.teams.includes(file.ops.team)) ctx.addIssue({ code: "custom", path: ["ops", "team"], message: `${file.ops.team} is not one of linear.teams, so a ticket filed there would never be stewarded` });
+    // team key is checked here against the project's own teams. The project's
+    // local prefix is accepted as the local filing target (BB-367).
+    if (file.ops.team !== undefined && !REPO_NAME.test(file.ops.team) && file.ops.team.toUpperCase() !== prefix.toUpperCase() && !file.linear.teams.includes(file.ops.team)) ctx.addIssue({ code: "custom", path: ["ops", "team"], message: `${file.ops.team} is not one of linear.teams, so a ticket filed there would never be stewarded` });
   });
 export type ProjectFile = z.infer<typeof projectFileSchema>;
 
@@ -644,12 +699,19 @@ export const playbookNameFor = (project: ProjectFile, kind: BindingKind): string
 export const opsTargets = (project: ProjectFile): OpsTarget[] => project.ops.targets;
 
 /**
- * The backlog targets a server's role watches (BB-334): one per declared
- * `backlog.team`. It reads the role's parsed shape; roles.ts itself is not
- * changed, and the role's team is what decides which binding exists.
+ * The backlog targets a server's role watches (BB-334, BB-395): one Linear
+ * target per declared `backlog.team`, and one GitHub target per declared
+ * `backlog.repos` entry. It reads the role's parsed shape; roles.ts itself is
+ * not changed, and the role's team or repos decide which bindings exist.
  */
-export const roleBacklogTargets = (role: { ops?: { backlog?: { team: string } } } | null | undefined): BacklogTarget[] =>
-  role?.ops?.backlog === undefined ? [] : [{ kind: "backlog", team: role.ops.backlog.team }];
+export const roleBacklogTargets = (role: { ops?: { backlog?: { team?: string; repos?: string[] } } } | null | undefined): BacklogTarget[] => {
+  const backlog = role?.ops?.backlog;
+  if (backlog === undefined) return [];
+  const targets: BacklogTarget[] = [];
+  if (backlog.team !== undefined) targets.push({ kind: "backlog", source: "linear", unit: backlog.team });
+  for (const repo of backlog.repos ?? []) targets.push({ kind: "backlog", source: "github", unit: repo });
+  return targets;
+};
 
 /** The k8s namespaces to watch, which are read with kubectl. */
 export const k8sTargets = (project: ProjectFile): K8sTarget[] => project.ops.targets.filter((t): t is K8sTarget => t.kind === "k8s-namespace");
@@ -672,12 +734,15 @@ export function depsTargets(project: ProjectFile, repos: readonly string[]): Dep
 
 /** The playbook a binding runs under: the deps-alerts one for a Dependabot target, else its kind's. */
 export const depsAlertsPlaybookName = (project: ProjectFile): string => project.playbooks[DEPS_ALERTS_PLAYBOOK] ?? DEPS_ALERTS_PLAYBOOK;
+
+/** The playbook a backlog target runs: `backlog.md` (BB-378), which the project may rename. */
+export const backlogPlaybookName = (project: ProjectFile): string => project.playbooks[BACKLOG_PLAYBOOK] ?? BACKLOG_PLAYBOOK;
 export const depsPrsPlaybookName = (project: ProjectFile): string => project.playbooks[DEPS_PRS_PLAYBOOK] ?? DEPS_PRS_PLAYBOOK;
 
-/** The Linear team or GitHub repo an ops steward files in, with its source. */
+/** The Linear team, GitHub repo or local source an ops steward files in, with its source. */
 export const opsTeam = (project: ProjectFile): FilingTarget | null => {
   const target = project.ops.team ?? project.linear.teams[0] ?? null;
-  return target === null ? null : filingTargetOf(target);
+  return target === null ? null : filingTargetOf(target, project.localPrefix ?? DEFAULT_LOCAL_PREFIX);
 };
 
 // ---- migration ---------------------------------------------------------------------
@@ -715,8 +780,81 @@ export function ticketWatchProblems(file: ProjectFile, playbooks: ReadonlyMap<st
 
 // ---- playbooks ---------------------------------------------------------------------
 
+/**
+ * The default stage names a playbook runs under when it declares no `stages`
+ * (BB-417). They are the default, not a closed set: a playbook declares its
+ * own stages and any names it likes. Kept under the old name so the BB-377
+ * characterization test reads the default names unchanged.
+ */
 export const STAGES = ["spec", "build", "review"] as const;
-export type Stage = (typeof STAGES)[number];
+
+/** What a stage is for (BB-417): the one `start` stage is where the ready gate applies, and the worker loop runs in every `active` stage. */
+export const STAGE_KINDS = ["start", "active"] as const;
+export type StageKind = (typeof STAGE_KINDS)[number];
+
+/** A declared stage: its kind, and the stuck window a phase without its own `stuck` inherits. */
+export type StageDecl = { kind: StageKind; stuckMs: number | null };
+
+/** The declared stages, by name, in declaration order. */
+export type Stages = Record<string, StageDecl>;
+
+/**
+ * The stage set a playbook runs under when it declares no `stages` (BB-417):
+ * the three names the core used to hardcode, with their kinds. `stuckMs` is
+ * null because the stuck window stays on the phase, exactly as before.
+ */
+export const DEFAULT_STAGES: Stages = {
+  spec: { kind: "start", stuckMs: null },
+  build: { kind: "active", stuckMs: null },
+  review: { kind: "active", stuckMs: null },
+};
+
+/** The declared stages a front-matter `stages` block names, or the default set when it declares none. */
+export function declaredStages(decl: Record<string, { kind: StageKind; stuck?: number }> | undefined): Stages {
+  if (decl === undefined) return DEFAULT_STAGES;
+  return Object.fromEntries(Object.entries(decl).map(([name, d]) => [name, { kind: d.kind, stuckMs: d.stuck ?? null }]));
+}
+
+/**
+ * BB-417: a playbook must declare exactly one `start` stage, and every
+ * `phases.<state>.stage` must name a declared stage. Returns a problem line, or
+ * null when the declaration is sound. The default set always satisfies it.
+ */
+export function stageProblems(stages: Stages, phases: Record<string, { stage?: string }>): string | null {
+  const starts = Object.values(stages).filter((d) => d.kind === "start").length;
+  if (starts !== 1) return `stages must declare exactly one start stage; this playbook declares ${starts}`;
+  for (const [state, phase] of Object.entries(phases)) {
+    if (phase.stage !== undefined && !Object.hasOwn(stages, phase.stage)) return `phases.${state}.stage names ${JSON.stringify(phase.stage)}, which stages does not declare`;
+  }
+  return null;
+}
+
+/** The kind of a declared stage, or null when the set does not declare it (own keys only, so `toString` is not a stage). */
+export function stageKind(stages: Stages, stage: string | null | undefined): StageKind | null {
+  if (stage === null || stage === undefined || !Object.hasOwn(stages, stage)) return null;
+  return stages[stage]!.kind;
+}
+
+/** Whether a stage is the one `start` stage (the ready gate applies there). */
+export const isStartStage = (stages: Stages, stage: string | null | undefined): boolean => stageKind(stages, stage) === "start";
+
+/** Whether a stage is an `active` stage (the worker loop runs there). */
+export const isActiveStage = (stages: Stages, stage: string | null | undefined): boolean => stageKind(stages, stage) === "active";
+
+/** Every `active` stage's name, in declaration order: the declared worker loop. */
+export const activeStages = (stages: Stages): string[] => Object.entries(stages).filter(([, d]) => d.kind === "active").map(([name]) => name);
+
+/** The first `active` stage's name in declaration order (the stage a move out of `start` enters), or null when the playbook declares none. */
+export const firstActiveStage = (stages: Stages): string | null => activeStages(stages)[0] ?? null;
+
+/** The last `active` stage's name in declaration order (the stage a scheduling request withdraws at), or null when the playbook declares none. */
+export const lastActiveStage = (stages: Stages): string | null => activeStages(stages).at(-1) ?? null;
+
+/** The `active` stage names as a set, for the predicates that read a binding's stored stage. */
+export const activeStageSet = (stages: Stages): ReadonlySet<string> => new Set(activeStages(stages));
+
+/** The default worker loop: every `active` stage of the default set. */
+export const DEFAULT_ACTIVE_STAGES: ReadonlySet<string> = activeStageSet(DEFAULT_STAGES);
 
 /** What a steward raises. */
 export const ESCALATION_KINDS = ["blocked", "decision", "scope", "conflict", "stuck"] as const;
@@ -744,11 +882,24 @@ const phaseKeySchema = z
 
 const phaseSchema = z
   .object({
-    stage: z.enum(STAGES).optional(),
+    /** BB-417: any name the playbook's `stages` declares; validated against them after parsing. */
+    stage: z.string().trim().min(1).max(100).optional(),
     /** A status record that has not advanced in this long raises `stuck`. */
     stuck: durationSchema.optional(),
   })
   .strict();
+
+/** One declared stage (BB-417): `kind` is a strict enum, so an unknown kind from a newer image is the BB-355 "unsupported until restart" line, never a silent last-good copy. */
+const stageDeclSchema = z
+  .object({
+    kind: z.enum(STAGE_KINDS),
+    /** A status record in this stage that has not advanced in this long raises `stuck`, unless the phase sets its own. */
+    stuck: durationSchema.optional(),
+  })
+  .strict();
+
+/** The playbook's declared stages (BB-417): any names, each with a kind. */
+const stagesSchema = z.record(z.string().trim().min(1).max(100), stageDeclSchema);
 
 /** Who approves a substantial ticket: the project steward (default), the user, or a source state (a Linear workflow state, or a GitHub status label). */
 export const approvalModeSchema = z.union([
@@ -780,6 +931,22 @@ export type ReadyConfig = Omit<z.infer<typeof readySchema>, "approval"> & { appr
 
 /** The default cap on follow-through: a deploy and its verification, with room to spare. */
 export const DEFAULT_FOLLOW_THROUGH_MS = 6 * 3_600_000;
+
+/**
+ * BB-374: how long after a binding's turn ends with an escalation still routed
+ * to it before the plugin re-wakes it. On the order of the reconcile interval
+ * (`DEFAULT_TIMING.sweepMs`), not the two-day requeue, so a parent that neither
+ * decides nor forwards a child's escalation cannot sit on it for days. A
+ * plugin constant, never a `project.json` key.
+ */
+export const ESCALATION_REWAKE_MS = 30 * 60_000;
+
+/**
+ * BB-374: unanswered re-wakes for the same escalation, in a row, before the
+ * plugin raises `stuck` exactly as it does for missed reports. A plugin
+ * constant, never a `project.json` key.
+ */
+export const ESCALATION_REWAKE_STUCK_AFTER = 2;
 
 /**
  * One deployment rule's match: the merged pull request's repo, and optionally
@@ -901,8 +1068,8 @@ export const deploymentsFieldSchema = z
     }
   });
 
-export const PLAYBOOK_SOURCES = ["linear", "github", "k8s", "sentry", "alertmanager"] as const;
-const SOURCES_OF: Record<BindingKind, readonly (typeof PLAYBOOK_SOURCES)[number][]> = { ticket: ["linear", "github"], pr: ["github"], review: ["github"], ops: ["k8s", "github", "sentry", "alertmanager", "linear"] };
+export const PLAYBOOK_SOURCES = ["linear", "github", "local", "k8s", "sentry", "alertmanager"] as const;
+const SOURCES_OF: Record<BindingKind, readonly (typeof PLAYBOOK_SOURCES)[number][]> = { ticket: ["linear", "github", "local"], pr: ["github"], review: ["github"], ops: ["k8s", "github", "sentry", "alertmanager", "linear"] };
 
 export const frontMatterSchema = z
   .object({
@@ -912,6 +1079,12 @@ export const frontMatterSchema = z
     source: z.enum(PLAYBOOK_SOURCES),
     /** Required for every kind but ops, which has none. */
     phases: z.record(phaseKeySchema, phaseSchema.nullable().transform((p) => p ?? {})).optional(),
+    /**
+     * BB-417: the stages the playbook declares, by name, each with a kind.
+     * Omitted means the default set (spec, build, review). `phases.<state>.stage`
+     * must name one of these.
+     */
+    stages: stagesSchema.optional(),
     terminal: z.array(z.string().trim().min(1).max(100)).default([]),
     ready: readySchema.optional(),
     /**
@@ -970,7 +1143,9 @@ export type Playbook = {
   name: string;
   kind: BindingKind;
   source: (typeof PLAYBOOK_SOURCES)[number];
-  phases: Record<string, { stage?: Stage; stuck?: number }>;
+  phases: Record<string, { stage?: string; stuck?: number }>;
+  /** BB-417: the declared stages, by name, or the default set when the playbook declares none. */
+  stages: Stages;
   terminal: string[];
   ready: ReadyConfig | null;
   /** The review playbook's substantial criteria (BB-207); empty on every other kind. */
@@ -1041,11 +1216,16 @@ export function parsePlaybook(text: string, expectedName: string): Parsed<Playbo
     if (fm.terminal.length === 0) return { ok: false, error: `${file}: terminal: name at least one state that ends the binding` };
   }
   const phases = fm.phases ?? {};
+  // BB-417: resolve the declared stages (or the default), require exactly one
+  // `start`, and check every phase's stage against the declared names.
+  const stages = declaredStages(fm.stages);
+  const stageProblem = stageProblems(stages, phases);
+  if (stageProblem !== null) return { ok: false, error: `${file}: ${stageProblem}` };
   const lowerPhases = new Set(Object.keys(phases).map((p) => p.toLowerCase()));
   const overlap = fm.terminal.filter((t) => lowerPhases.has(t.toLowerCase()));
   if (overlap.length > 0) return { ok: false, error: `${file}: ${overlap.join(", ")} cannot be both a phase and terminal` };
-  if (fm.ready === undefined && fm.kind === "ticket" && Object.values(phases).some((p) => p.stage === "build")) {
-    return { ok: false, error: `${file}: a ticket playbook with a build stage needs a ready gate` };
+  if (fm.ready === undefined && fm.kind === "ticket" && Object.values(phases).some((p) => isActiveStage(stages, p.stage))) {
+    return { ok: false, error: `${file}: a ticket playbook with an active stage needs a ready gate` };
   }
 
   const { general, sections } = splitSections(m[2] ?? "");
@@ -1063,6 +1243,7 @@ export function parsePlaybook(text: string, expectedName: string): Parsed<Playbo
       kind: fm.kind,
       source: fm.source,
       phases,
+      stages,
       terminal: fm.terminal,
       ready,
       substantial: fm.substantial,
@@ -1107,11 +1288,17 @@ function splitSections(body: string): { general: string; sections: Record<string
 }
 
 /** A phase's entry, matched ignoring case, or null when the playbook does not name the state. */
-export function phaseOf(playbook: Playbook, state: string): { name: string; stage: Stage | null; stuckMs: number | null } | null {
+export function phaseOf(playbook: Playbook, state: string): { name: string; stage: string | null; stuckMs: number | null } | null {
   const key = Object.keys(playbook.phases).find((p) => p.toLowerCase() === state.toLowerCase());
   if (key === undefined) return null;
   const phase = playbook.phases[key]!;
-  return { name: key, stage: phase.stage ?? null, stuckMs: phase.stuck ?? null };
+  const stage = phase.stage ?? null;
+  // The phase's own `stuck` wins; a stage-declared `stuck` is the fallback, so
+  // a playbook that moves its windows onto `stages` reads the same either way.
+  // Own keys only: `toString` and friends are not declared stages.
+  const stageDecl = stage !== null && Object.hasOwn(playbook.stages, stage) ? playbook.stages[stage]! : null;
+  const stuckMs = phase.stuck ?? stageDecl?.stuckMs ?? null;
+  return { name: key, stage, stuckMs };
 }
 
 export const isTerminal = (playbook: Playbook, state: string): boolean => playbook.terminal.some((t) => t.toLowerCase() === state.toLowerCase());

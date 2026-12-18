@@ -467,7 +467,11 @@ Plugin code. No model turn.
    the worker, since it waits on that result). BB-329: a worker says it is
    waiting with the `worker_park` tool, not with prose; a finish without that
    call is a plain finish, archived like any other, whatever its final text
-   says. And a
+   says. BB-389: a parked finish stays a quiet note even when the steward's
+   own `waitingOn` or typed `worker` wait named the worker — the park is not
+   over, so there is no hand-off prompt; the steward is woken by the worker's
+   resume or by the pull request changing, and a binding following through
+   still hears the worker as before. And a
    terminal state the steward's own last report already named ends the
    binding from the mechanical tier, with the wrap-up written from that
    report and no wrap-up wake; a terminal state someone else set still wakes.
@@ -552,6 +556,23 @@ reported (with a note when a linked pull request could not be read) — so
 the project steward can see merged-but-open work without a second look,
 with no recommendation beyond holding behind it or starting now.
 
+A typed `binding` wait is delivered on the same edges (BB-410).
+`releaseBehind` — which runs when a binding begins and finishes ending and
+on the merged-pulls edge — scans the project's open bindings for a stored
+`wait: { kind: "binding", ref }` naming the ending key or binding id,
+case-insensitively, notes the waiter with what happened, clears the wait so
+the next look cannot re-derive it live, and schedules a reconcile whose wake
+carries the note as an actionable change line. A `binding` wait therefore
+behaves like `hold, behind` for waking. A typed `person` or `deployment`
+wait is released by its own hook (BB-411), not by `releaseBehind`:
+`releasePersonWaitsForQuestion` runs when a page item closes (the page's
+answer, and a project steward's `resolve` of a plain question), and
+`deploymentWaitRelease` runs on the deployment-settle paths, including the
+re-evaluation loop that settles a watch with only a log. Each notes the
+waiter with what happened, clears the stale wait so the next look cannot
+re-derive it live, and schedules a reconcile whose wake carries the note as
+an actionable change line.
+
 ### Judgment tier
 
 The steward is woken with one message in a fixed form:
@@ -567,7 +588,7 @@ a steward's or the project steward's turn the plugin compacts its context once
 it holds more than a setting (120,000 tokens by default), and before a wake
 that would push it over. Left to the provider, compaction comes near the
 window's end, and every turn before then reads the whole transcript. A wake
-too long to send is cut in its snapshot, never in what changed. The steward acts and must end its turn with `steward_report`,
+too long to send gives up its snapshot and then its playbook text, never its newest guidance or what changed. The steward acts and must end its turn with `steward_report`,
 which writes the status record:
 
 | Field | Holds |
@@ -695,8 +716,13 @@ evidence it is safe, in shadow:
 decide-list mark and the recorded project approvals the `approvals.ts` path
 omits), the worker state (an explicit `parked`, distinct from `running`) and
 the liveness (wake source, idle, stall from the observable rows, not the
-report-time `noWakeSource` flag). `compare` runs the predicates the
-assessment will replace and returns every disagreement.
+stored `noWakeSource` flag, which only a reconcile writes, for every binding
+kind, an ops binding included (BB-375). BB-333 made the stored typed `wait`
+the source of liveness, judged by its kind; BB-389 made it additive: a live
+structured source is never overridden by a non-live wait, and a parked worker
+is itself a source. `compare`
+runs the predicates the assessment will replace and returns every
+disagreement.
 - `reconcile.ts` calls it on every binding inside a try/catch that can never
   change the reconcile's own result, stores the latest assessment per binding
   in `assessments`, and logs each distinct divergence to
@@ -707,6 +733,28 @@ assessment will replace and returns every disagreement.
   read-only. Nothing reads the assessment to decide or render anything: a
   consumer is added only after the comparison has run clean in production for
   several days. The log's `inputs` hold only ids, shas, states and timestamps.
+- **The `compose.reasons` surface (BB-415, C8).** Each source contributes the
+  reasons it has for not acting, from rows `assess()` already reads. The
+  github contributor derives the per-pull declines it can see in the snapshot,
+  the gate and the binding's merge hold (`gate-not-met`, `pull-draft`,
+  `pull-closed`, `pull-foreign-owner`, `merge-held`); the local contributor the
+  binding's hold (`deferred`); the linear contributor none. `stay-ended`,
+  `ending-in-progress` and `follow-through-ran-out` are recorded on looks that
+  return before the assessment, so no compared look reaches their branches;
+  they cannot be compared under no-added-reads and stay with the recorded
+  non-actions. The `reasons` are shadow: the existing `non_actions` writes and
+  renders stay the answer. `compare` logs the codes the look itself declined
+  against the composed codes, both sorted and both restricted to the codes a
+  contributor owns, under `compose.reasons`; the reconcile passes the look's
+  declines once it ends, because the per-pull declines run after `assess()`.
+  `deferred` yields to the `nothing-to-do` and `worker-busy` declines, which run
+  before the reconcile's own defer check. A code whose condition needs a source
+  call or a merge race (`base-not-default`, `retarget-needed`, `head-moved`) is
+  not derivable from those rows, so it appears as a divergence until a later
+  consumer gives it a home; `merge-steward-filed` and `worker-running` are not
+  contributor-owned, but the composer yields to them so it never composes a
+  `pull-draft` the recorded branch would not have reached. The contribution
+  adds no store read and no source call.
 
 ### Non-action reasons (BB-335)
 
@@ -1943,11 +1991,12 @@ it reads after the red phrases and ahead of the other quiet ones); `held behind
 running` counting only workers whose worker-table status is `running` (a busy
 steward or reviewer with no running worker falls through, rather than reading
 `0 workers running`); the lost hand-off when `waitingOn` names a finished
-worker or a loud hand-off note is pending (BB-152); `worker finished, next look
-<time>` when the binding has a pending quiet worker-finish note and no running
-worker (BB-83 — the status summary a finished worker left behind must not keep
-the row, and the time is the binding's `requeueAt`); a dated wait as
-`waiting on <text> until <date>` (BB-247); the newest deployment watch's state
+worker or a loud hand-off note is pending (BB-152 — a parked worker is not
+finished, so a wait naming it is not a lost hand-off, BB-389); `worker
+finished, next look <time>` when the binding has a pending quiet worker-finish
+note and no running worker (BB-83 — the status summary a finished worker left
+behind must not keep the row, and the time is the binding's `requeueAt`); a
+dated wait as `waiting on <text> until <date>` (BB-247); the newest deployment watch's state
 (`deploying`, `deployed`, `deploy failed`), ahead of the free-text `nextAction`
 whatever the actor (BB-86); the status `nextAction` verbatim, with `the other
 party` standing in for an `other` actor that has no report (an external wait is

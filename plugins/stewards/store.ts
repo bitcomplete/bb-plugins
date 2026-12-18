@@ -9,8 +9,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
 import { z } from "zod";
-import { entitySnapshotSchema, type Source } from "./source-contract.js";
-import type { BindingKind, EscalationKind, Stage } from "./config.js";
+import { contributionSchema, entitySnapshotSchema, type Source } from "./source-contract.js";
+import type { BindingKind, EscalationKind } from "./config.js";
 import { depsLookSchema, type DepsLook } from "./deps.js";
 import { deploymentsSchema, type Deployments } from "./deploy.js";
 import { backlogLookSchema, backlogSnapshotSchema, opsLookSchema, type BacklogLook, type BacklogSnapshot, type FingerprintRow, type OpsLook } from "./ops.js";
@@ -434,6 +434,12 @@ export const REVIEWER_MODEL_MIGRATIONS = [`ALTER TABLE bindings ADD COLUMN model
 // requeue-only wakes with the same wait (`requeue_wake_count`,
 // `requeue_wait_text`, `requeue_first_at`). Additive and defaulted: an old row
 // reads as not marked, with no wake reason and no run under way.
+//
+// BB-414 (C4): `noWakeSource` is retired. The `no_wake_source` column is
+// neither written nor read any more: the derived stall is the stored
+// assessment's `liveness.stalled`, read through the one `derivedStalled`
+// helper. The column stays by the append-only rule; a pre-migration build
+// ignores it.
 export const WAKE_SOURCE_MIGRATIONS = [
   `ALTER TABLE bindings ADD COLUMN no_wake_source INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE bindings ADD COLUMN last_wake_reason TEXT`,
@@ -881,7 +887,137 @@ export const LEARNED_SLACK_MIGRATIONS = [
   `CREATE INDEX IF NOT EXISTS slack_dms_person_day ON slack_dms (binding_id, person_key, sent_at DESC)`,
 ];
 
-export const MIGRATIONS = [...BASE_MIGRATIONS, ...CHAIN_MIGRATIONS, ...LESSON_COUNTER_MIGRATIONS, ...WORKER_CHECK_MIGRATIONS, ...DECLINED_PR_MIGRATIONS, ...DEPLOYMENT_MIGRATIONS, ...FINISHED_AND_DIGEST_MIGRATIONS, ...LESSON_TIER_MIGRATIONS, ...RATIONALE_MIGRATIONS, ...VALIDATION_MIGRATIONS, ...GUIDANCE_MIGRATIONS, ...IDLE_MIGRATIONS, ...APPROVAL_MARKER_MIGRATIONS, ...ACTOR_MIGRATIONS, ...LESSON_PR_MIGRATIONS, ...REVIEWER_MODEL_MIGRATIONS, ...WAKE_SOURCE_MIGRATIONS, ...SERVER_SETTINGS_MIGRATIONS, ...PULL_WATCH_MIGRATIONS, ...STACK_MIGRATIONS, ...ESCALATION_ROUTE_MIGRATIONS, ...DEPS_DECISION_MIGRATIONS, ...WORKER_STOP_REASON_MIGRATIONS, ...ASSUMPTION_MIGRATIONS, ...DATED_WAIT_MIGRATIONS, ...WAKE_RETRY_MIGRATIONS, ...MERGE_BEHIND_MIGRATIONS, ...RETARGET_PULLS_MIGRATIONS, ...STACKED_PULLS_MIGRATIONS, ...ASSESSMENT_MIGRATIONS, ...ENDED_READ_MIGRATIONS, ...HUDDLE_MIGRATIONS, ...STANDUP_MIGRATIONS, ...STANDUP_BINDING_MIGRATIONS, ...STANDUP_DELEGATION_MIGRATIONS, ...STANDUP_COMPLETED_MIGRATIONS, ...ALERTMANAGER_LOOK_MIGRATIONS, ...PULL_REQUESTER_MIGRATIONS, ...REVIEWER_REQUEST_MIGRATIONS, ...WORKER_PARK_MIGRATIONS, ...BACKLOG_LOOK_MIGRATIONS, ...CHECK_FINDING_MIGRATIONS, ...BACKLOG_SNAPSHOT_MIGRATIONS, ...TYPED_WAIT_MIGRATIONS, ...NON_ACTION_MIGRATIONS, ...WAIT_DIVERGENCE_MIGRATIONS, ...PLAYBOOK_REFRESH_MIGRATIONS, ...BACKLOG_WRITE_MIGRATIONS, ...WAIT_BUDGET_MIGRATIONS, ...WAIT_SLACK_MIGRATIONS, ...LEARNED_SLACK_MIGRATIONS];
+// BB-361: the local ticket source's tables. A local ticket is a row in the
+// stewards store; its key ("LOCAL-1") is its id, and its comments carry the
+// authoring bb thread so the spec hash reads an owner's page comment as the
+// user's. Append-only: new tables after every group already shipped, so no
+// recorded index moves.
+export const LOCAL_TICKET_MIGRATIONS = [
+  `CREATE TABLE IF NOT EXISTS local_tickets (
+     id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL,
+     prefix TEXT NOT NULL,
+     number INTEGER NOT NULL,
+     title TEXT NOT NULL,
+     description TEXT NOT NULL,
+     state TEXT NOT NULL,
+     parent_id TEXT,
+     playbook TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS local_tickets_project ON local_tickets (project_id, number)`,
+  `CREATE TABLE IF NOT EXISTS local_comments (
+     id TEXT PRIMARY KEY,
+     ticket_id TEXT NOT NULL,
+     author TEXT NOT NULL,
+     thread_id TEXT,
+     body TEXT NOT NULL,
+     created_at INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS local_comments_ticket ON local_comments (ticket_id, created_at)`,
+];
+
+// BB-374: the run of unanswered re-wakes for an escalation routed to a binding.
+// `escalation_rewake_id` is the sorted, comma-joined ids of the routed
+// escalations the run is counting, so a different escalation starts a fresh
+// run; `escalation_rewake_count` is how many re-wakes have gone unanswered in
+// that run; `escalation_rewake_at` is when the last re-wake was scheduled, so
+// the first turn end (which schedules the first one) does not itself count.
+// Append-only and defaulted: an old row reads as no run.
+export const ESCALATION_REWAKE_MIGRATIONS = [
+  `ALTER TABLE bindings ADD COLUMN escalation_rewake_count INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE bindings ADD COLUMN escalation_rewake_id TEXT`,
+  `ALTER TABLE bindings ADD COLUMN escalation_rewake_at INTEGER`,
+];
+
+// BB-386: a pull request handed from the binding that opened it to another
+// binding (a `steward_report { handOff }`, or the project steward's
+// `steward_update { adoptPull }`). One row per pull request key, so a handoff
+// is a move, not a history; `from_binding_id` is the binding it left, for the
+// record and for re-homing. `pullBelongsToTicket` reads it first, so ownership
+// follows the row rather than the opening worker's branch.
+export const HANDOFF_MIGRATIONS = [
+  `CREATE TABLE IF NOT EXISTS pull_handoffs (
+     pull_key TEXT PRIMARY KEY,
+     from_binding_id TEXT,
+     to_binding_id TEXT NOT NULL,
+     created_at INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS pull_handoffs_to ON pull_handoffs (to_binding_id)`,
+];
+
+// BB-386: an ended binding's pull request that re-homing has already looked at
+// (re-homed, named in a need, or found merged/closed, or a teammate's). One row
+// per (pull key, binding), so a later sweep does not re-read it; the same pull
+// request under a different ended binding is still considered.
+export const REHOME_MARK_MIGRATIONS = [
+  `CREATE TABLE IF NOT EXISTS pull_rehome_marks (
+     pull_key TEXT NOT NULL,
+     binding_id TEXT NOT NULL,
+     at INTEGER NOT NULL,
+     PRIMARY KEY (pull_key, binding_id)
+   )`,
+];
+
+// BB-392: the missing-reviewer-round wake's one-look grace and its once-per-head
+// record. `reviewer_round_grace` holds the `pull#sha` seen ready on the previous
+// look (empty for a new head); `reviewer_round_wakes` holds the `pull#sha`
+// already woken about. Append-only and defaulted: an old row reads as no grace
+// and no wake, so the first look after an upgrade arms and the second fires.
+export const REVIEWER_ROUND_WAKE_MIGRATIONS = [
+  `ALTER TABLE bindings ADD COLUMN reviewer_round_grace TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE bindings ADD COLUMN reviewer_round_wakes TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE bindings ADD COLUMN reviewer_round_missing INTEGER NOT NULL DEFAULT 0`,
+];
+
+// BB-406: the initiative idle clock. `idle_initiative_since` is when the
+// reconcile first saw an initiative idle (in its build phase, with an unmet
+// criterion, no open child and no live typed wait) and is cleared the moment
+// the predicate goes false. NULL means not idle, so a row from before this
+// group reads as not idle and no surface renders an idle line for it. Additive
+// and nullable: a pre-migration build never reads the column.
+export const INITIATIVE_IDLE_MIGRATIONS = [`ALTER TABLE bindings ADD COLUMN idle_initiative_since INTEGER`];
+
+// BB-409: the once-per-round record for the changes-requested round delivered
+// to a parked worker. `reviewer_round_delivered` holds `pull#sha#round` for
+// each round already delivered, so a later look at the same round does not
+// re-wake the worker; a new round or a new push is a new key and re-arms it.
+// Append-only and defaulted: a row from before this group reads as no round
+// delivered and fires on the next look.
+export const REVIEWER_ROUND_DELIVER_MIGRATIONS = [`ALTER TABLE bindings ADD COLUMN reviewer_round_delivered TEXT NOT NULL DEFAULT '[]'`];
+
+// BB-412 (BB-291 criterion 8, slice C6): the composed resources and holds,
+// stored beside the predicate they will replace, so `bb stewards show` can
+// print them read-only and a later slice can read them. Append-only and
+// defaulted: a row from before this group reads as no resources and no holds,
+// and a pre-migration build never reads the columns.
+export const COMPOSED_RESOURCE_MIGRATIONS = [
+  `ALTER TABLE assessments ADD COLUMN resources TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE assessments ADD COLUMN holds TEXT NOT NULL DEFAULT '[]'`,
+];
+
+// BB-419: the once-only record of one Job-failure alert occurrence. The
+// occurrence key (Alertmanager fingerprint + exact Job + startsAt) is the
+// primary key within a project; the claim is an atomic insert-if-absent taken
+// before the evidence read and any post, and the composed reply is stored on
+// the same row. A new table, so a store from before this step reads back
+// exactly as before. Appended after every group already shipped, including
+// BB-412's composed-resource columns, so no recorded index moves.
+export const TRIAGE_OCCURRENCE_MIGRATIONS = [
+  `CREATE TABLE IF NOT EXISTS triage_occurrences (
+     project_id TEXT NOT NULL,
+     occurrence_key TEXT NOT NULL,
+     binding_id TEXT NOT NULL,
+     claimed_at INTEGER NOT NULL,
+     composed_at INTEGER,
+     text TEXT,
+     posted_ts TEXT,
+     PRIMARY KEY (project_id, occurrence_key)
+   )`,
+];
+
+export const MIGRATIONS = [...BASE_MIGRATIONS, ...CHAIN_MIGRATIONS, ...LESSON_COUNTER_MIGRATIONS, ...WORKER_CHECK_MIGRATIONS, ...DECLINED_PR_MIGRATIONS, ...DEPLOYMENT_MIGRATIONS, ...FINISHED_AND_DIGEST_MIGRATIONS, ...LESSON_TIER_MIGRATIONS, ...RATIONALE_MIGRATIONS, ...VALIDATION_MIGRATIONS, ...GUIDANCE_MIGRATIONS, ...IDLE_MIGRATIONS, ...APPROVAL_MARKER_MIGRATIONS, ...ACTOR_MIGRATIONS, ...LESSON_PR_MIGRATIONS, ...REVIEWER_MODEL_MIGRATIONS, ...WAKE_SOURCE_MIGRATIONS, ...SERVER_SETTINGS_MIGRATIONS, ...PULL_WATCH_MIGRATIONS, ...STACK_MIGRATIONS, ...ESCALATION_ROUTE_MIGRATIONS, ...DEPS_DECISION_MIGRATIONS, ...WORKER_STOP_REASON_MIGRATIONS, ...ASSUMPTION_MIGRATIONS, ...DATED_WAIT_MIGRATIONS, ...WAKE_RETRY_MIGRATIONS, ...MERGE_BEHIND_MIGRATIONS, ...RETARGET_PULLS_MIGRATIONS, ...STACKED_PULLS_MIGRATIONS, ...ASSESSMENT_MIGRATIONS, ...ENDED_READ_MIGRATIONS, ...HUDDLE_MIGRATIONS, ...STANDUP_MIGRATIONS, ...STANDUP_BINDING_MIGRATIONS, ...STANDUP_DELEGATION_MIGRATIONS, ...STANDUP_COMPLETED_MIGRATIONS, ...ALERTMANAGER_LOOK_MIGRATIONS, ...PULL_REQUESTER_MIGRATIONS, ...REVIEWER_REQUEST_MIGRATIONS, ...WORKER_PARK_MIGRATIONS, ...BACKLOG_LOOK_MIGRATIONS, ...CHECK_FINDING_MIGRATIONS, ...BACKLOG_SNAPSHOT_MIGRATIONS, ...TYPED_WAIT_MIGRATIONS, ...NON_ACTION_MIGRATIONS, ...WAIT_DIVERGENCE_MIGRATIONS, ...PLAYBOOK_REFRESH_MIGRATIONS, ...BACKLOG_WRITE_MIGRATIONS, ...WAIT_BUDGET_MIGRATIONS, ...WAIT_SLACK_MIGRATIONS, ...LEARNED_SLACK_MIGRATIONS, ...LOCAL_TICKET_MIGRATIONS, ...ESCALATION_REWAKE_MIGRATIONS, ...HANDOFF_MIGRATIONS, ...REHOME_MARK_MIGRATIONS, ...REVIEWER_ROUND_WAKE_MIGRATIONS, ...INITIATIVE_IDLE_MIGRATIONS, ...REVIEWER_ROUND_DELIVER_MIGRATIONS, ...COMPOSED_RESOURCE_MIGRATIONS, ...TRIAGE_OCCURRENCE_MIGRATIONS];
 
 // ---- values kept as JSON ------------------------------------------------------------
 
@@ -925,6 +1061,8 @@ export const statusRecordSchema = z.object({
   requeueAfterMs: z.number().nullable(),
   conditions: z.array(z.string()),
   resources: z.object({ workers: z.array(z.string()), pullRequests: z.array(z.string()), children: z.array(z.string()) }),
+  /** BB-409: the head a delivered reviewer-round phrase names, so a later checks event on another head clears it. Optional: a record written before the field reads as no round. */
+  roundHeadSha: z.string().nullable().optional(),
   at: z.number(),
 });
 export type StatusRecord = z.infer<typeof statusRecordSchema>;
@@ -946,6 +1084,8 @@ export const storedStatusRecordSchema = z
     requeueAfterMs: z.number().nullable(),
     conditions: z.array(z.string()),
     resources: z.object({ workers: z.array(z.string()), pullRequests: z.array(z.string()), children: z.array(z.string()) }),
+    /** BB-409: optional, so a status written before the field reads as no round. */
+    roundHeadSha: z.string().nullable().optional(),
     at: z.number(),
   })
   .transform((s): StatusRecord => ({
@@ -957,6 +1097,7 @@ export const storedStatusRecordSchema = z
     requeueAfterMs: s.requeueAfterMs,
     conditions: s.conditions,
     resources: s.resources,
+    roundHeadSha: s.roundHeadSha ?? null,
     at: s.at,
   }));
 
@@ -968,6 +1109,13 @@ export const storedStatusRecordSchema = z
 export const observedSchema = z.object({
   entity: entitySnapshotSchema,
   pulls: z.array(entitySnapshotSchema).default([]),
+  /**
+   * BB-418 (BB-291 C10): the contributions a source served beside the entity's
+   * snapshot, so the report path derives the same assessment the reconcile
+   * stored without re-reading the source. Optional: a row written before this
+   * field, or a source that serves nothing, has none.
+   */
+  served: z.array(contributionSchema).optional(),
   /**
    * BB-312: when the snapshot was read, so the entity cache can tell a fresh
    * stored snapshot from a stale one. Optional: a row written before this
@@ -1041,7 +1189,8 @@ export type Binding = {
   threadId: string | null;
   parentBindingId: string | null;
   phase: string | null;
-  stage: Stage | null;
+  /** BB-417: a declared stage name; the column stays a plain string, so a new stage needs no migration. */
+  stage: string | null;
   guidance: GuidanceEntry[];
   ready: ReadyState;
   priority: string | null;
@@ -1064,6 +1213,18 @@ export type Binding = {
   stackedPulls: string[];
   /** Stacked pull requests already woken about after closing unmerged with their base branch gone (BB-287), so the recovery wake is once per pull request. */
   stackedRecovered: string[];
+  /**
+   * BB-392: the `pull#sha` observed ready for the missing-reviewer-round wake on
+   * the previous look but not yet woken about, so the wake waits one look after
+   * the checks turn green. A new head replaces the pull's entry.
+   */
+  reviewerRoundGrace: string[];
+  /** BB-392: the `pull#sha` already woken about (no reviewer round and no worker running), so the wake fires once per head. */
+  reviewerRoundWakes: string[];
+  /** BB-392: the last look found this binding's own pull request eligible for the missing-reviewer-round wake (green, no marker, no worker, no live reviewer), so the status line names the missing round. */
+  reviewerRoundMissing: boolean;
+  /** BB-409: the `pull#sha#round` keys already delivered to a parked worker, so a changes-requested round fires once. */
+  reviewerRoundDelivered: string[];
   /** Entity keys of the bindings whose open pull request this hold waits for (a stack-wait, BB-215): it lifts when every one has opened a pull request, not when they merge. */
   holdStack: string[];
   /** Entity keys the project steward was last asked to schedule this binding against; asked again only for a new one. */
@@ -1087,6 +1248,12 @@ export type Binding = {
   awaitingReport: boolean;
   wokeAt: number | null;
   missedReports: number;
+  /** BB-374: the sorted, comma-joined ids of the routed escalations the re-wake run is counting, or null. */
+  escalationRewakeId: string | null;
+  /** BB-374: unanswered re-wakes in the current run for `escalationRewakeId`. */
+  escalationRewakeCount: number;
+  /** BB-374: when the plugin last scheduled a re-wake for the run, or null before the first. */
+  escalationRewakeAt: number | null;
   /** The wake turn under way reported actor "other": archive the thread when it goes idle. */
   archiveWhenIdle: boolean;
   /** A wrap-up or stop turn is under way: "terminal" or "detach". */
@@ -1131,12 +1298,21 @@ export type Binding = {
   deployments: Deployments;
   /** When the binding became idle in an active stage, or null (BB-83). */
   idleSince: number | null;
+  /** When an initiative was first observed idle, or null (BB-406). NULL reads as not idle. */
+  idleInitiativeSince: number | null;
   /** When the plugin last woke the steward for being idle in an active stage (BB-83). */
   idleWokenAt: number | null;
   /** A worker finish asked for an idle look at once, without the grace (BB-83). */
   idleWakeNow: boolean;
-  /** The steward reported a free-text wait with nothing the plugin tracks to wake it (BB-154). */
-  noWakeSource: boolean;
+  /**
+   * BB-414 (C4): the stored assessment's liveness, joined into every binding
+   * read (`assessments.liveness`), never a column of its own. `stalled` is the
+   * reconcile's own derivation; `live` is the composed live-source answer the
+   * untyped and ops `observedStall` rule reads on read; `waited` is the typed
+   * wait's prior fingerprint (BB-333), read by the reconcile's waited-ref
+   * transition check. Null with no assessment; a derived read, never patched.
+   */
+  assessedLiveness?: { stalled: boolean; live: boolean; waited?: string | null } | null;
   /** The reason the last wake was delivered (BB-154); cleared by the report it produced. */
   lastWakeReason: string | null;
   /** Consecutive requeue-only wakes with the same wait (BB-154). */
@@ -1162,6 +1338,9 @@ type BindingRow = Record<string, unknown> & { id: string };
 
 const readyDefault = (): ReadyState => readyStateSchema.parse({});
 
+/** BB-414: the joined `assessments.liveness`, the part `Binding` carries (BB-423 adds `waited`); the other fields are dropped. */
+const assessedLivenessSchema = z.object({ stalled: z.boolean(), live: z.boolean().default(false), waited: z.string().nullable().default(null) });
+
 function rowToBinding(r: BindingRow): Binding {
   const str = (k: string) => (r[k] === null || r[k] === undefined ? null : String(r[k]));
   const num = (k: string) => (r[k] === null || r[k] === undefined ? null : Number(r[k]));
@@ -1180,7 +1359,7 @@ function rowToBinding(r: BindingRow): Binding {
     threadId: str("thread_id"),
     parentBindingId: str("parent_binding_id"),
     phase: str("phase"),
-    stage: str("stage") as Stage | null,
+    stage: str("stage"),
     guidance: json(z.array(guidanceEntrySchema), str("guidance"), []),
     ready: json(readyStateSchema, str("ready"), readyDefault()),
     priority: str("priority"),
@@ -1191,6 +1370,10 @@ function rowToBinding(r: BindingRow): Binding {
     retargetPulls: json(z.array(z.string()), str("retarget_pulls"), []),
     stackedPulls: json(z.array(z.string()), str("stacked_pulls"), []),
     stackedRecovered: json(z.array(z.string()), str("stacked_recovered"), []),
+    reviewerRoundGrace: json(z.array(z.string()), str("reviewer_round_grace"), []),
+    reviewerRoundWakes: json(z.array(z.string()), str("reviewer_round_wakes"), []),
+    reviewerRoundMissing: Number(r.reviewer_round_missing ?? 0) === 1,
+    reviewerRoundDelivered: json(z.array(z.string()), str("reviewer_round_delivered"), []),
     holdStack: json(z.array(z.string()), str("hold_stack"), []),
     scheduleAsked: json(z.array(z.string()), str("schedule_asked"), []),
     clearedToStart: Number(r.cleared_to_start ?? 0) === 1,
@@ -1208,6 +1391,9 @@ function rowToBinding(r: BindingRow): Binding {
     awaitingReport: Number(r.awaiting_report) === 1,
     wokeAt: num("woke_at"),
     missedReports: Number(r.missed_reports ?? 0),
+    escalationRewakeId: str("escalation_rewake_id"),
+    escalationRewakeCount: Number(r.escalation_rewake_count ?? 0),
+    escalationRewakeAt: num("escalation_rewake_at"),
     archiveWhenIdle: Number(r.archive_when_idle ?? 0) === 1,
     ending: str("ending"),
     endingAt: num("ending_at"),
@@ -1231,9 +1417,10 @@ function rowToBinding(r: BindingRow): Binding {
     nonActions: json(nonActionsSchema, str("assessment_non_actions"), {}),
     deployments: json(deploymentsSchema, str("deployments"), {}),
     idleSince: num("idle_since"),
+    idleInitiativeSince: num("idle_initiative_since"),
     idleWokenAt: num("idle_woken_at"),
     idleWakeNow: Number(r.idle_wake_now ?? 0) === 1,
-    noWakeSource: Number(r.no_wake_source ?? 0) === 1,
+    assessedLiveness: json(assessedLivenessSchema, str("assessment_liveness"), null),
     lastWakeReason: str("last_wake_reason"),
     requeueWakeCount: Number(r.requeue_wake_count ?? 0),
     requeueWaitText: str("requeue_wait_text"),
@@ -1271,6 +1458,10 @@ const COLUMNS = {
   retargetPulls: "retarget_pulls",
   stackedPulls: "stacked_pulls",
   stackedRecovered: "stacked_recovered",
+  reviewerRoundGrace: "reviewer_round_grace",
+  reviewerRoundWakes: "reviewer_round_wakes",
+  reviewerRoundMissing: "reviewer_round_missing",
+  reviewerRoundDelivered: "reviewer_round_delivered",
   holdStack: "hold_stack",
   scheduleAsked: "schedule_asked",
   clearedToStart: "cleared_to_start",
@@ -1288,6 +1479,9 @@ const COLUMNS = {
   awaitingReport: "awaiting_report",
   wokeAt: "woke_at",
   missedReports: "missed_reports",
+  escalationRewakeId: "escalation_rewake_id",
+  escalationRewakeCount: "escalation_rewake_count",
+  escalationRewakeAt: "escalation_rewake_at",
   archiveWhenIdle: "archive_when_idle",
   ending: "ending",
   endingAt: "ending_at",
@@ -1310,9 +1504,9 @@ const COLUMNS = {
   waitSlackedAt: "wait_slacked_at",
   deployments: "deployments",
   idleSince: "idle_since",
+  idleInitiativeSince: "idle_initiative_since",
   idleWokenAt: "idle_woken_at",
   idleWakeNow: "idle_wake_now",
-  noWakeSource: "no_wake_source",
   lastWakeReason: "last_wake_reason",
   requeueWakeCount: "requeue_wake_count",
   requeueWaitText: "requeue_wait_text",
@@ -1355,8 +1549,10 @@ const VISIBLE_COLUMNS = [
   "ending",
   "ended_at",
   "thread_id",
-  // BB-154: the mark changes line two's phrase, so its write rings the channel.
-  "no_wake_source",
+  // BB-392: the missing-reviewer-round mark changes line two's phrase too.
+  "reviewer_round_missing",
+  // BB-406: the initiative idle clock changes line two's chip.
+  "idle_initiative_since",
   // BB-247: a dated wait changes line two's phrase too.
   "requeue_until",
   // BB-333: the typed wait renders on the card and in `bb stewards show`.
@@ -1782,6 +1978,9 @@ export type WorkerStatus = "running" | "finished" | "failed" | "stopped";
 export type WorkerStopReason = "archived" | "stopped" | "runaway" | "deleted" | "misspawn";
 export type Worker = { threadId: string; bindingId: string; title: string; status: WorkerStatus; result: string | null; startedAt: number; endedAt: number | null; modelCheckPending: boolean; stopReason: WorkerStopReason | null; /** BB-329: the `waitingOn` the worker's own `worker_park` call recorded, or null when it did not park. Cleared when its next turn starts. */ parkedWaitingOn: string | null };
 
+/** BB-386: a pull request moved from one binding to another; one row per lowercased pull key. */
+export type PullHandoff = { pullKey: string; fromBindingId: string | null; toBindingId: string; createdAt: number };
+
 /** The sidebar's ended-list row (BB-294): the columns it renders, never `lastSnapshot`. `url` is added for the board's ended list (BB-295). */
 export type EndedBindingRow = { key: string; url: string | null; kind: BindingKind; threadId: string | null; title: string | null; phase: string | null; endReason: string | null; endedAt: number; nonActions: NonActions };
 
@@ -1794,7 +1993,7 @@ export type KindBindingRow = { id: string; entityId: string; endedAt: number | n
  * non-actions (BB-335) ride on the same row and are rendered, but the three
  * answers themselves are not read to decide.
  */
-export type AssessmentRow = { bindingId: string; at: number; gate: unknown; worker: unknown; liveness: unknown; nonActions: NonActions };
+export type AssessmentRow = { bindingId: string; at: number; gate: unknown; worker: unknown; liveness: unknown; resources: unknown; holds: unknown; nonActions: NonActions };
 
 /** One place the shadow assessment and the predicate it will replace disagree. */
 export type DivergenceRow = {
@@ -1811,21 +2010,16 @@ export type DivergenceRow = {
 
 /**
  * BB-333: one binding's typed-wait shadow state, the reader's row for
- * `bb stewards wait-divergences`. `derived` is the stall the typed wait derives
- * on each reconcile; `reported` is the report-time `noWakeSource` flag. The
- * `kind`, `firstSeenAt`, `lastSeenAt` and `count` come from the `noWakeSource`
- * divergence row the state last wrote, so a divergence that has stopped still
- * reads back with its history. `at` is when the derived/reported pair last
- * changed. Read-only: the reconcile writes this table and the divergence rows.
+ * `bb stewards wait-divergences`. `derived` is the stall the typed wait derived
+ * on each reconcile; `reported` is the old `no_wake_source` flag as the retired
+ * writer last saw it. BB-414 removed that writer, so the table is frozen
+ * history; `at` is when the pair last changed. Read-only, and nothing reads it
+ * to decide or render.
  */
 export type WaitDivergenceRow = {
   bindingId: string;
   derived: boolean;
   reported: boolean;
-  kind: string | null;
-  firstSeenAt: number | null;
-  lastSeenAt: number | null;
-  count: number;
   at: number;
 };
 
@@ -1834,6 +2028,9 @@ export type SecretRequester = { threadId: string; needId: string; createdAt: num
 
 /** One problem an ops steward has seen, and the ticket it is tracked under. */
 export type Fingerprint = FingerprintRow & { projectId: string; bindingId: string; summary: string; lastSeenAt: number; seenCount: number; filedAt: number | null; severity: string | null; ecosystem: string | null };
+
+/** One Job-failure triage occurrence (BB-419): the claim, the composed reply, and the Slack ts once posted. */
+export type TriageOccurrence = { projectId: string; occurrenceKey: string; bindingId: string; claimedAt: number; composedAt: number | null; text: string | null; postedTs: string | null };
 
 /** What a steward reports doing about a fingerprint: filing a ticket, commenting on one, or reopening one. */
 export type TicketAction = "filed" | "commented" | "reopened";
@@ -1905,7 +2102,7 @@ export function createStore(db: Database.Database, now: () => number, options: S
   // measured reconcile or wake.
   const hasNonActions = db.prepare("SELECT 1 AS one FROM pragma_table_info('assessments') WHERE name = 'non_actions'").get() !== undefined;
   const BINDING_SELECT = hasNonActions
-    ? "SELECT b.*, a.non_actions AS assessment_non_actions FROM bindings b LEFT JOIN assessments a ON a.binding_id = b.id"
+    ? "SELECT b.*, a.non_actions AS assessment_non_actions, a.liveness AS assessment_liveness FROM bindings b LEFT JOIN assessments a ON a.binding_id = b.id"
     : "SELECT * FROM bindings";
   const getBinding = db.prepare<[string], BindingRow>(BINDING_SELECT + " WHERE id = ?");
   // BB-318: an entity can now have an open binding in one project and ended
@@ -2128,11 +2325,20 @@ export function createStore(db: Database.Database, now: () => number, options: S
   // Touches `filed_by_thread`, so it is prepared lazily too: a legacy store
   // opened without the migration must still start (migrations.test.ts).
   const setTicket = lazy<[string, number, number, string | null, string, string], unknown>("UPDATE ops_fingerprints SET ticket_key = ?, filed_at = ?, last_commented_at = ?, filed_by_thread = ? WHERE project_id = ? AND fingerprint = ?");
+  // BB-419: the once-only Job-failure triage occurrence, lazily prepared so a
+  // store from before this group still opens (migrations.test.ts).
+  const claimTriageOccurrenceStmt = lazy<[string, string, string, number], { changes: number }>(
+    "INSERT OR IGNORE INTO triage_occurrences (project_id, occurrence_key, binding_id, claimed_at) VALUES (?, ?, ?, ?)",
+  );
+  const getTriageOccurrenceStmt = lazy<[string, string], Record<string, unknown>>("SELECT * FROM triage_occurrences WHERE project_id = ? AND occurrence_key = ?");
+  const recordTriageOccurrenceStmt = lazy<[number | null, string | null, string | null, string, string], unknown>(
+    "UPDATE triage_occurrences SET composed_at = ?, text = ?, posted_ts = ? WHERE project_id = ? AND occurrence_key = ?",
+  );
 
   // BB-293: the shadow assessment and its divergence log, prepared lazily for
   // the same reason: a store from before this group has no tables yet.
-  const upsertAssessmentStmt = lazy<[string, number, string, string, string], unknown>(
-    "INSERT INTO assessments (binding_id, at, gate, worker, liveness) VALUES (?, ?, ?, ?, ?) ON CONFLICT (binding_id) DO UPDATE SET at = excluded.at, gate = excluded.gate, worker = excluded.worker, liveness = excluded.liveness",
+  const upsertAssessmentStmt = lazy<[string, number, string, string, string, string, string], unknown>(
+    "INSERT INTO assessments (binding_id, at, gate, worker, liveness, resources, holds) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (binding_id) DO UPDATE SET at = excluded.at, gate = excluded.gate, worker = excluded.worker, liveness = excluded.liveness, resources = excluded.resources, holds = excluded.holds",
   );
   const getAssessmentStmt = lazy<[string], Record<string, unknown>>("SELECT * FROM assessments WHERE binding_id = ?");
   const allAssessmentsStmt = lazy<[], Record<string, unknown>>("SELECT * FROM assessments ORDER BY at DESC");
@@ -2174,35 +2380,11 @@ export function createStore(db: Database.Database, now: () => number, options: S
   const pruneDivergencesByCountStmt = lazy<[number], unknown>(
     "DELETE FROM assessment_divergences WHERE id NOT IN (SELECT id FROM assessment_divergences ORDER BY last_seen_at DESC, id LIMIT ?)",
   );
-  // BB-333: the last derived-vs-flag state per binding, so a typed-wait
-  // divergence row is written only when the disagreement starts. The
-  // `(binding_id, surface, old, new)` unique constraint caps the rows at two
-  // per binding, so no separate per-binding prune is needed. Prepared lazily: a
-  // store from before this group has no table yet.
-  const getWaitDivergenceStateStmt = lazy<[string], Record<string, unknown>>("SELECT * FROM wait_divergence_state WHERE binding_id = ?");
-  const upsertWaitDivergenceStateStmt = lazy<[string, number, number, number], unknown>(
-    "INSERT INTO wait_divergence_state (binding_id, derived, reported, at) VALUES (?, ?, ?, ?) ON CONFLICT (binding_id) DO UPDATE SET derived = excluded.derived, reported = excluded.reported, at = excluded.at",
-  );
-  // Keep the open row's `last_seen_at` fresh while the disagreement stands, so
-  // the age prune cannot drop it and leave the state table saying "disagree"
-  // with no row to show for it. Scoped to the state table's pair, so a second
-  // (other-direction) row for the same binding is not touched.
-  const touchWaitDivergenceStmt = lazy<[number, string, string, string, string], unknown>(
-    "UPDATE assessment_divergences SET last_seen_at = ?, inputs = ? WHERE binding_id = ? AND surface = 'noWakeSource' AND old = ? AND new = ?",
-  );
-  // The stop touch keeps the row's own inputs (the disagreement it records) and
-  // only flips its `transition`, so a stopped row still reads back the wait
-  // kind and liveness it disagreed with. Writing the current fields here would
-  // make a stopped `worker` row read `waitLive: true` next to its `derived
-  // no-wake-source` pair (BB-333). `json_set` keeps this append-only: no
-  // migration for a display-only field.
-  const stopWaitDivergenceStmt = lazy<[number, string, string, string], unknown>(
-    "UPDATE assessment_divergences SET last_seen_at = ?, inputs = json_set(inputs, '$.transition', 'stop') WHERE binding_id = ? AND surface = 'noWakeSource' AND old = ? AND new = ?",
-  );
-  // BB-333: the reader's side of the state table. The `bb stewards
-  // wait-divergences` command reads the current derived/reported pair per
-  // binding; the `noWakeSource` divergence row the pair wrote rides along for
-  // the kind and the seen window. Prepared lazily for the same reason.
+  // BB-333: the `wait_divergence_state` table's reader, for `bb stewards
+  // wait-divergences`. BB-414 removed its writer (`recordWaitDivergence`) with
+  // the retired `no_wake_source` column, so the table is frozen history: the
+  // command reads the derived-vs-stored pair per binding and nothing writes it.
+  // Prepared lazily: a store from before this group has no table yet.
   const waitDivergenceStatesStmt = lazy<[], Record<string, unknown>>("SELECT * FROM wait_divergence_state ORDER BY at DESC, binding_id");
   const waitDivergenceStatesByBindingStmt = lazy<[string], Record<string, unknown>>("SELECT * FROM wait_divergence_state WHERE binding_id = ? ORDER BY at DESC");
 
@@ -2472,6 +2654,10 @@ export function createStore(db: Database.Database, now: () => number, options: S
     gate: parseJson(r.gate),
     worker: parseJson(r.worker),
     liveness: parseJson(r.liveness),
+    // BB-412: the composed resources and holds. A row from before this group
+    // has no value and reads as an empty list.
+    resources: parseJson(r.resources) ?? [],
+    holds: parseJson(r.holds) ?? [],
     nonActions: nonActionsSchema.parse(parseJson(r.non_actions) ?? {}),
   });
   const standupNoteRowSchema = z.object({
@@ -2541,6 +2727,15 @@ export function createStore(db: Database.Database, now: () => number, options: S
     filedByThread: r.filed_by_thread === null || r.filed_by_thread === undefined ? null : String(r.filed_by_thread),
     severity: r.severity === null || r.severity === undefined ? null : String(r.severity),
     ecosystem: r.ecosystem === null || r.ecosystem === undefined ? null : String(r.ecosystem),
+  });
+  const toTriageOccurrence = (r: Record<string, unknown>): TriageOccurrence => ({
+    projectId: String(r.project_id),
+    occurrenceKey: String(r.occurrence_key),
+    bindingId: String(r.binding_id),
+    claimedAt: Number(r.claimed_at),
+    composedAt: r.composed_at === null || r.composed_at === undefined ? null : Number(r.composed_at),
+    text: r.text === null || r.text === undefined ? null : String(r.text),
+    postedTs: r.posted_ts === null || r.posted_ts === undefined ? null : String(r.posted_ts),
   });
   const toDepsDecision = (r: Record<string, unknown>): DepsDecision => ({
     projectId: String(r.project_id),
@@ -2863,6 +3058,46 @@ export function createStore(db: Database.Database, now: () => number, options: S
     return confirmed;
   }
 
+  // BB-386: a pull request moved from one binding to another. One row per
+  // lowercased pull key; a move overwrites the previous owner. The table may
+  // be absent on a store the migration tests built from an earlier list, so the
+  // statements are prepared only when it exists and the methods no-op without
+  // it (the same shape as the non-actions probe above).
+  const hasHandoffs = db.prepare("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = 'pull_handoffs'").get() !== undefined;
+  const handoffStmts = hasHandoffs
+    ? {
+        upsert: db.prepare(
+          "INSERT INTO pull_handoffs (pull_key, from_binding_id, to_binding_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(pull_key) DO UPDATE SET from_binding_id = excluded.from_binding_id, to_binding_id = excluded.to_binding_id, created_at = excluded.created_at",
+        ),
+        get: db.prepare<[string], Record<string, unknown>>("SELECT * FROM pull_handoffs WHERE pull_key = ?"),
+        all: db.prepare<[], Record<string, unknown>>("SELECT * FROM pull_handoffs"),
+      }
+    : null;
+  const toHandoff = (r: Record<string, unknown>): PullHandoff => ({
+    pullKey: String(r.pull_key),
+    fromBindingId: r.from_binding_id === null || r.from_binding_id === undefined ? null : String(r.from_binding_id),
+    toBindingId: String(r.to_binding_id),
+    createdAt: Number(r.created_at),
+  });
+  // The handoff rows are read on every `pullBelongsToTicket` for a linked pull
+  // request, so they are cached in memory and the cache is kept in step by the
+  // two writers. One plugin process owns the table, so a cache entry cannot go
+  // stale behind it.
+  const handoffCache = new Map<string, PullHandoff | null>();
+  // The whole table, read once and kept in step by `handOffPull`, so a binding
+  // can ask for the pull requests handed to it on every reconcile without a
+  // query each time.
+  let handoffToList: Map<string, PullHandoff[]> | null = null;
+
+  // BB-386: the re-homing marks. Absent on a legacy store, like the handoffs.
+  const hasRehomeMarks = db.prepare("SELECT 1 AS one FROM sqlite_master WHERE type = 'table' AND name = 'pull_rehome_marks'").get() !== undefined;
+  const rehomeMarkStmts = hasRehomeMarks
+    ? {
+        has: db.prepare<[string, string], { n: number }>("SELECT COUNT(*) AS n FROM pull_rehome_marks WHERE pull_key = ? AND binding_id = ?"),
+        mark: db.prepare("INSERT INTO pull_rehome_marks (pull_key, binding_id, at) VALUES (?, ?, ?) ON CONFLICT(pull_key, binding_id) DO NOTHING"),
+      }
+    : null;
+
   // BB-358: the learned Slack mappings and the DM log. The mapping is keyed by
   // the GitHub login or Linear user id; the value is a Slack user id or the
   // `not_on_slack` flag. No email is written. The DM log is the per-person,
@@ -2879,6 +3114,57 @@ export function createStore(db: Database.Database, now: () => number, options: S
   const countSlackDm = hasLearnedSlack ? db.prepare<[string, string, number], { n: number }>("SELECT COUNT(*) AS n FROM slack_dms WHERE binding_id = ? AND person_key = ? AND sent_at >= ?") : null;
 
   return {
+    /**
+     * BB-386: move a pull request to another binding. `pullKey` is normalised
+     * to lower case; `fromBindingId` is the binding it leaves, when known.
+     */
+    handOffPull(pullKey: string, toBindingId: string, fromBindingId: string | null): void {
+      if (handoffStmts === null) return;
+      const key = pullKey.toLowerCase();
+      handoffStmts.upsert.run(key, fromBindingId, toBindingId, now());
+      handoffCache.set(key, { pullKey: key, fromBindingId, toBindingId, createdAt: now() });
+      handoffToList = null;
+      projectChanged(projectIdForBinding(toBindingId));
+      if (fromBindingId !== null) projectChanged(projectIdForBinding(fromBindingId));
+    },
+    /** BB-386: the current owner of a handed-off pull request, or null when it was never moved. */
+    pullHandoff(pullKey: string): PullHandoff | null {
+      if (handoffStmts === null) return null;
+      const key = pullKey.toLowerCase();
+      const cached = handoffCache.get(key);
+      if (cached !== undefined) return cached;
+      const r = handoffStmts.get.get(key);
+      const result = r === undefined ? null : toHandoff(r);
+      handoffCache.set(key, result);
+      return result;
+    },
+
+    /** BB-386: the pull requests handed to a binding. */
+    pullHandoffsTo(bindingId: string): PullHandoff[] {
+      if (handoffStmts === null) return [];
+      if (handoffToList === null) {
+        handoffToList = new Map();
+        for (const r of handoffStmts.all.all()) {
+          const h = toHandoff(r);
+          const list = handoffToList.get(h.toBindingId);
+          if (list === undefined) handoffToList.set(h.toBindingId, [h]);
+          else list.push(h);
+        }
+      }
+      return handoffToList.get(bindingId) ?? [];
+    },
+
+    /** BB-386: whether re-homing already handled this pull request for this binding. */
+    pullRehomeMarked(pullKey: string, bindingId: string): boolean {
+      if (rehomeMarkStmts === null) return false;
+      return (rehomeMarkStmts.has.get(pullKey.toLowerCase(), bindingId)?.n ?? 0) > 0;
+    },
+    /** BB-386: record that re-homing handled this pull request for this binding. */
+    markPullRehome(pullKey: string, bindingId: string): void {
+      if (rehomeMarkStmts === null) return;
+      rehomeMarkStmts.mark.run(pullKey.toLowerCase(), bindingId, now());
+    },
+
     /** Run a synchronous handler as one operation, publishing at most one signal per project (BB-90). */
     coalescing,
     /** Run an async handler as one turn, publishing at most one signal per project (BB-95). */
@@ -3543,6 +3829,34 @@ export function createStore(db: Database.Database, now: () => number, options: S
       return changed.changes > 0;
     },
 
+    // BB-419: the once-only Job-failure triage occurrence
+    /**
+     * Atomically insert one occurrence if absent, before the evidence read and
+     * any post; false when it was already claimed. This is the write-before-post
+     * record, so a duplicate delivery, a retry or two deliveries landing
+     * together compose and post at most once.
+     */
+    claimTriageOccurrence(projectId: string, bindingId: string, occurrenceKey: string, at: number): boolean {
+      return claimTriageOccurrenceStmt().run(projectId, occurrenceKey, bindingId, at).changes > 0;
+    },
+    /** The stored occurrence, or null. */
+    triageOccurrence(projectId: string, occurrenceKey: string): TriageOccurrence | null {
+      const r = getTriageOccurrenceStmt().get(projectId, occurrenceKey);
+      return r === undefined ? null : toTriageOccurrence(r);
+    },
+    /** Store the composed reply on a claimed occurrence, and the Slack ts once it is posted. */
+    recordTriageOccurrence(projectId: string, occurrenceKey: string, fields: { composedAt?: number; text?: string | null; postedTs?: string | null }): void {
+      const current = getTriageOccurrenceStmt().get(projectId, occurrenceKey);
+      if (current === undefined) return;
+      recordTriageOccurrenceStmt().run(
+        fields.composedAt ?? (current.composed_at as number | null),
+        fields.text === undefined ? (current.text as string | null) : fields.text,
+        fields.postedTs === undefined ? (current.posted_ts as string | null) : fields.postedTs,
+        projectId,
+        occurrenceKey,
+      );
+    },
+
     // adoption decisions on dependency tickets, keyed by ticket
     depsDecision(projectId: string, ticketKey: string): DepsDecision | null {
       const r = getDepsDecision().get(projectId, normalizeTicketKey(ticketKey));
@@ -4026,8 +4340,8 @@ export function createStore(db: Database.Database, now: () => number, options: S
     // BB-293: the shadow assessment and its divergence log. The reconcile
     // writes them; the `bb stewards divergences` command reads them.
     /** Store the latest shadow assessment for a binding, replacing any earlier one, and merge any non-action reasons (BB-335). */
-    recordAssessment(fields: { bindingId: string; at: number; gate: unknown; worker: unknown; liveness: unknown; nonActions?: ReadonlyArray<{ code: NonActionCode; detail?: string | null }> }): void {
-      upsertAssessmentStmt().run(fields.bindingId, fields.at, JSON.stringify(fields.gate), JSON.stringify(fields.worker), JSON.stringify(fields.liveness));
+    recordAssessment(fields: { bindingId: string; at: number; gate: unknown; worker: unknown; liveness: unknown; resources?: unknown; holds?: unknown; nonActions?: ReadonlyArray<{ code: NonActionCode; detail?: string | null }> }): void {
+      upsertAssessmentStmt().run(fields.bindingId, fields.at, JSON.stringify(fields.gate), JSON.stringify(fields.worker), JSON.stringify(fields.liveness), JSON.stringify(fields.resources ?? []), JSON.stringify(fields.holds ?? []));
       for (const n of fields.nonActions ?? []) mergeNonAction(fields.bindingId, n.code, n.detail ?? null, fields.at);
     },
     /**
@@ -4105,35 +4419,21 @@ export function createStore(db: Database.Database, now: () => number, options: S
       return rows.map(toDivergenceRow);
     },
     /**
-     * The typed-wait shadow's current derived-vs-flag state, one row per
-     * binding that has ever reported a typed wait (BB-333), for the
-     * `bb stewards wait-divergences` command. Read-only. The `noWakeSource`
-     * divergence row the pair wrote rides along for the wait kind, the
-     * first/last seen window and the count; the active direction's row is
-     * preferred, and a stopped divergence keeps its most recent row.
+     * The typed-wait shadow's frozen derived-vs-flag state, one row per binding
+     * that ever reported a typed wait (BB-333), for the `bb stewards
+     * wait-divergences` command. BB-414 removed the writer with the retired
+     * `no_wake_source` column, so this is history: `derived` is the stall the
+     * typed wait derived, `reported` the old flag, `at` when the pair last
+     * changed. Read-only; nothing reads it to decide or render.
      */
     waitDivergences(opts: { bindingId?: string } = {}): WaitDivergenceRow[] {
       const states = opts.bindingId === undefined ? waitDivergenceStatesStmt().all() : waitDivergenceStatesByBindingStmt().all(opts.bindingId);
-      const logs = (opts.bindingId === undefined ? divergencesBySurfaceStmt().all("noWakeSource") : divergencesByBothStmt().all(opts.bindingId, "noWakeSource")).map(toDivergenceRow);
-      const token = (v: boolean): string => (v ? "no-wake-source" : "source-or-no-wait");
-      return states.map((r) => {
-        const bindingId = String(r.binding_id);
-        const derived = Number(r.derived) !== 0;
-        const reported = Number(r.reported) !== 0;
-        const mine = logs.filter((d) => d.bindingId === bindingId);
-        const active = derived !== reported ? mine.find((d) => d.old === token(reported) && d.new === token(derived)) : undefined;
-        const latest = active ?? [...mine].sort((a, b) => b.lastSeenAt - a.lastSeenAt)[0];
-        return {
-          bindingId,
-          derived,
-          reported,
-          kind: latest !== undefined && typeof latest.inputs.waitKind === "string" ? latest.inputs.waitKind : null,
-          firstSeenAt: latest?.firstSeenAt ?? null,
-          lastSeenAt: latest?.lastSeenAt ?? null,
-          count: latest?.count ?? 0,
-          at: Number(r.at),
-        };
-      });
+      return states.map((r) => ({
+        bindingId: String(r.binding_id),
+        derived: Number(r.derived) !== 0,
+        reported: Number(r.reported) !== 0,
+        at: Number(r.at),
+      }));
     },
     /**
      * Bound the divergence log: drop rows last seen before `maxAgeMs` and keep
@@ -4144,59 +4444,6 @@ export function createStore(db: Database.Database, now: () => number, options: S
       let removed = pruneDivergencesByAgeStmt().run(at - maxAgeMs).changes;
       removed += pruneDivergencesByCountStmt().run(maxRows).changes;
       return removed;
-    },
-    /**
-     * Record a typed-wait divergence from the report-time `noWakeSource` flag
-     * (BB-333). A `noWakeSource` row is written only when the disagreement
-     * starts; while it stands the open row's `last_seen_at` is refreshed so the
-     * age prune cannot drop it, and when it stops the row is noted and the
-     * state cleared without adding a row that would read as a divergence. The
-     * `(binding_id, surface, old, new)` unique constraint caps the rows at two
-     * per binding. Returns whether a divergence row was written.
-     */
-    recordWaitDivergence(fields: { bindingId: string; derived: boolean; reported: boolean; waitKind: string | null; waitLive: boolean; inputs: Record<string, unknown> }, at = now()): boolean {
-      const derived = fields.derived ? 1 : 0;
-      const reported = fields.reported ? 1 : 0;
-      const disagree = derived !== reported;
-      const prev = getWaitDivergenceStateStmt().get(fields.bindingId);
-      const prevDerived = prev === undefined ? null : Number(prev.derived);
-      const prevReported = prev === undefined ? null : Number(prev.reported);
-      const prevDisagree = prevDerived === null ? null : prevDerived !== prevReported;
-      const old = (v: number): string => (v === 1 ? "no-wake-source" : "source-or-no-wait");
-      const note = (transition: string): string => JSON.stringify({ ...fields.inputs, waitKind: fields.waitKind, waitLive: fields.waitLive, transition });
-      const touch = (transition: string, d: number, r: number): void => {
-        touchWaitDivergenceStmt().run(at, note(transition), fields.bindingId, old(r), old(d));
-      };
-      const stop = (d: number, r: number): void => {
-        stopWaitDivergenceStmt().run(at, fields.bindingId, old(r), old(d));
-      };
-      const pairChanged = prevDerived !== derived || prevReported !== reported;
-      if (!pairChanged) {
-        // No transition. An ongoing disagreement keeps its open row fresh so
-        // the age prune cannot drop it; an agreement writes nothing.
-        if (disagree) touch("ongoing", prevDerived!, prevReported!);
-        return false;
-      }
-      // The pair changed. If the previous pair disagreed, that disagreement
-      // stopped: note it on the old row, never as a row of its own (its `old`
-      // would equal its `new`). A change from one disagreement to the other is
-      // that stop plus a new start.
-      if (prevDisagree === true) stop(prevDerived!, prevReported!);
-      upsertWaitDivergenceStateStmt().run(fields.bindingId, derived, reported, at);
-      if (!disagree) return false;
-      // A start: the first observation of a disagreement, a move from
-      // agreement to disagreement, or a flip to the other direction.
-      insertDivergenceStmt().run(
-        newId("dvg"),
-        fields.bindingId,
-        "noWakeSource",
-        old(reported),
-        old(derived),
-        note("start"),
-        at,
-        at,
-      );
-      return true;
     },
     /**
      * Forget a deleted project: its bindings and everything keyed by them

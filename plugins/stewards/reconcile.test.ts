@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { parsePlaybook, phaseOf } from "./config.js";
 import { comment, issue, pull } from "./fixtures.js";
-import { answerDiffers, anyWorkerInFlight, asksForOpenApproval, checksPhrase, commentDiffersFromRecommendation, compactDue, deploymentSettled, diffObserved, endingDeadline, followingThrough, gateKnownUnmet, idleInActiveStage, isCommentNews, isOwnStageChange, isOwnStageMove, lifecycle, markerLaneChange, mechanicalStatus, mentionsOwnerOrUser, newestEditComment, ownChecksFinished, ownPullClosed, ownPullMerged, phaseAndStage, productGateOptions, specDiff, specHash, specText, stuckDue, workerInFlight, workerReportedTerminal, type IdleBinding } from "./reconcile.js";
+import { answerDiffers, anyWorkerInFlight, asksForOpenApproval, checksPhrase, commentDiffersFromRecommendation, compactDue, deploymentSettled, diffObserved, endingDeadline, followingThrough, gateKnownUnmet, idleInActiveStage, initiativeSpecBody, isCommentNews, isOwnStageChange, isOwnStageMove, lifecycle, markerLaneChange, mechanicalStatus, mentionsOwnerOrUser, newestEditComment, ownChecksFinished, ownPullClosed, ownPullMerged, phaseAndStage, productGateOptions, repinInitiativeSpecText, sectionText, specDiff, specHash, specText, stuckDue, workerInFlight, workerReportedTerminal, type IdleBinding } from "./reconcile.js";
 import { approvalMarkerLine, classifyApproval, ownerApproval, prGate, productReason, projectApprovalMarker, reviewMarker, reviewWorkerThread, UNREADABLE_VERDICT, type ProjectApprovalRecord } from "./gate.js";
 import { approvalWanted, gateState, resolveChecklistItem } from "./ready-gate.js";
 import { readyStateSchema, statusRecordSchema } from "./store.js";
+import type { EntitySnapshot } from "./source-contract.js";
 import { GITHUB_ISSUES, GITHUB_REVIEWS, LINEAR_TICKETS } from "./templates.js";
 import * as gateModule from "./gate.js";
 import * as readyGateModule from "./ready-gate.js";
@@ -407,6 +408,28 @@ describe("the ready gate", () => {
     expect(specHash(amended, "thr_s", user)).not.toBe(base);
   });
 
+  it("counts an owner page comment as the user's spec for a local ticket, and never an agent's signed comment (BB-361)", () => {
+    const local = (over: Partial<EntitySnapshot> = {}) => issue({ source: "local", viewer: "Jane", ...over });
+    const base = specHash(local(), "thr_s", undefined, "Jane");
+    // A local owner comment is unsigned and authored by the viewer; it counts
+    // only when the owner is known, and it changes the hash.
+    const ownerComment = local({ comments: [comment({ id: "o1", author: "Jane", body: "**Spec:** the owner's words", signedBy: null, createdAt: "2026-10-14T16:00:00Z" })] });
+    expect(specHash(ownerComment, "thr_s", undefined, "Jane")).not.toBe(base);
+    expect(specHash(ownerComment, "thr_s")).toBe(base);
+    // A steward's own signed spec comment still counts (it carries the plan
+    // and criteria an approval pins); an agent comment from another thread --
+    // here a user thread, as a Slack participant's -- does not.
+    const steward = local({ comments: [comment({ id: "s1", author: "thr_s", body: "**Spec:** from the steward", signedBy: "thr_s", createdAt: "2026-10-14T16:00:00Z" })] });
+    expect(specHash(steward, "thr_s", undefined, "Jane")).not.toBe(base);
+    const agent = local({ comments: [comment({ id: "a1", author: "thr_user", body: "**Spec:** from ticket_comment", signedBy: "thr_user", createdAt: "2026-10-14T16:00:00Z" })] });
+    expect(specHash(agent, "thr_s", (tid) => tid === "thr_user", "Jane")).toBe(base);
+    // A Linear or GitHub ticket is unchanged: an unsigned viewer comment does
+    // not count, so no in-flight approval is voided and no agent comment
+    // self-approves (BB-361 review round 1).
+    const unsignedLinear = issue({ comments: [comment({ id: "l1", author: "Jane", body: "**Spec:** unsigned linear", signedBy: null, createdAt: "2026-10-14T16:00:00Z" })] });
+    expect(specHash(unsignedLinear, "thr_s", undefined, "Jane")).toBe(specHash(issue(), "thr_s", undefined, "Jane"));
+  });
+
   it("marks a spec comment the user wrote as the user's, and wakes for it", () => {
     const before = { entity: issue(), pulls: [] };
     const after = { entity: issue({ comments: [comment({ id: "u1", author: "Jane", body: "**Spec:** narrower scope", signedBy: "thr_user" })] }), pulls: [] };
@@ -465,6 +488,96 @@ describe("the spec text and its re-approval diff (BB-249)", () => {
     // Unsigned, non-edit and linkless comments never match.
     const ignored = [comment({ id: "u", body: "Spec: no signature", url: "https://x", createdAt: "2026-10-06T00:00:00Z" }), comment({ id: "n", body: "note", signedBy: "thr_s", url: "https://x", createdAt: "2026-10-06T00:00:00Z" }), comment({ id: "l", body: "Spec: no link", signedBy: "thr_s", url: null, createdAt: "2026-10-06T00:00:00Z" })];
     expect(newestEditComment(issue({ comments: ignored }), "thr_s", undefined, approvedAt)).toBeNull();
+  });
+});
+
+// BB-408: an initiative's approval covers only its `## Outcome` and
+// `## Criteria` sections. Every other binding is byte for byte what it was.
+describe("an initiative's spec is only its Outcome and Criteria (BB-408)", () => {
+  const description = [
+    "## Outcome",
+    "",
+    "Users can log in.",
+    "",
+    "## Criteria",
+    "",
+    "- [ ] Login works",
+    "- [ ] SSO works",
+    "",
+    "## Signals",
+    "",
+    "| Metric | Value |",
+    "| --- | --- |",
+    "| logins | 3 |",
+    "",
+    "## Calendar",
+    "",
+    "2027-01-01",
+  ].join("\n");
+  const initiative = (over: Partial<EntitySnapshot> = {}) => issue({ description, ...over });
+  const initHash = (e: EntitySnapshot) => specHash(e, "thr_s", undefined, null, "initiative");
+  const initText = (e: EntitySnapshot) => specText(e, "thr_s", undefined, null, "initiative");
+
+  it("pins a non-initiative ticket's hash to its literal, byte for byte", () => {
+    expect(specHash(issue(), "thr_s")).toBe("d26047818ecdce33");
+    expect(specText(issue(), "thr_s")).toBe("Users cannot log in.");
+  });
+
+  it("takes the two sections in place of the whole description, case-insensitively", () => {
+    expect(initiativeSpecBody(description)).toBe(`${sectionText(description, "Outcome")}\n\u0000\n${sectionText(description, "Criteria")}`);
+    expect(initText(initiative())).not.toContain("| logins | 3 |");
+    expect(initText(initiative())).toContain("## Outcome");
+    // A heading matched case-insensitively still bounds the section, so the
+    // Signals table stays out even when the heading is not title case.
+    const lower = initiative({ description: description.replace("## Outcome", "## outcome").replace("## Criteria", "## criteria") });
+    expect(initText(lower)).not.toContain("| logins | 3 |");
+  });
+
+  it("keeps an approval when a status table or an outside section changes", () => {
+    const base = initHash(initiative());
+    expect(initHash(initiative({ description: description.replace("| logins | 3 |", "| logins | 999 |") }))).toBe(base);
+    expect(initHash(initiative({ description: description.replace("## Signals", "## Notes\n\nWorking notes.\n\n## Signals") }))).toBe(base);
+    expect(initHash(initiative({ description: `${description}\n\n## Appendix\n\nMore.` }))).toBe(base);
+  });
+
+  it("voids the approval when the outcome or a criterion changes, and the diff is only that section", () => {
+    const base = initHash(initiative());
+    const outcomeEdit = initiative({ description: description.replace("Users can log in.", "Users can log in with SSO.") });
+    expect(initHash(outcomeEdit)).not.toBe(base);
+    const outcomeDiff = specDiff(initText(initiative()), initText(outcomeEdit));
+    expect(outcomeDiff.diff).toContain("-Users can log in.");
+    expect(outcomeDiff.diff).toContain("+Users can log in with SSO.");
+    expect(outcomeDiff.diff).not.toContain("| logins |");
+    expect(outcomeDiff.diff).not.toContain("2027-01-01");
+
+    const criteriaEdit = initiative({ description: description.replace("- [ ] SSO works", "- [ ] SSO works with Okta") });
+    expect(initHash(criteriaEdit)).not.toBe(base);
+    const criteriaDiff = specDiff(initText(initiative()), initText(criteriaEdit));
+    expect(criteriaDiff.diff).toContain("- [ ] SSO works");
+    expect(criteriaDiff.diff).toContain("+- [ ] SSO works with Okta");
+    expect(criteriaDiff.diff).not.toContain("| logins |");
+  });
+
+  it("falls back to the whole description when either heading is missing, so removing or renaming one voids the approval", () => {
+    const base = initHash(initiative());
+    const renamedCriteria = initiative({ description: description.replace("## Criteria", "## Acceptance") });
+    expect(initHash(renamedCriteria)).not.toBe(base);
+    expect(initText(renamedCriteria)).toContain("| logins | 3 |");
+    const removedOutcome = initiative({ description: description.replace("## Outcome\n", "") });
+    expect(initHash(removedOutcome)).not.toBe(base);
+    expect(initText(removedOutcome)).toContain("| logins | 3 |");
+  });
+
+  it("derives the new form from a stored old-form text, keeping its spec comments; other playbooks are untouched", () => {
+    const entity = initiative({ comments: [comment({ id: "s1", body: "**Spec:** acceptance criteria", signedBy: "thr_s" })] });
+    const oldForm = specText(entity, "thr_s");
+    expect(oldForm).toContain("| logins | 3 |");
+    expect(repinInitiativeSpecText(oldForm, "initiative")).toBe(initText(entity));
+    expect(repinInitiativeSpecText(oldForm, "linear-tickets")).toBe(oldForm);
+    expect(repinInitiativeSpecText(oldForm)).toBe(oldForm);
+    // The fallback rule applies to the stored description too.
+    const noCriteria = initiative({ description: description.replace("## Criteria", "## Acceptance") });
+    expect(repinInitiativeSpecText(specText(noCriteria, "thr_s"), "initiative")).toBe(specText(noCriteria, "thr_s"));
   });
 });
 
@@ -744,6 +857,21 @@ describe("the pull request gate (build-tickets)", () => {
     expect(productGateOptions(binding("ticket", { substantial: true, approval: { at: 1, specHash: "h", by: "user" } }))).toEqual({ substantial: null, ticketApprovedSpec: true });
     expect(productGateOptions(binding("ticket", { substantial: false }), marked("substantial=yes"))).toEqual({ substantial: true, ticketApprovedSpec: false });
     expect(productGateOptions(binding("ticket", { substantial: false, approval: { at: 1, specHash: "h", by: "user" } }), marked("substantial=yes"))).toEqual({ substantial: true, ticketApprovedSpec: true });
+  });
+
+  it("passes the product check for a local ticket whose spec is approved, and asks the owner without one (BB-361)", () => {
+    // The gate reads the binding's approved spec, never its key: a local
+    // ticket's binding is source- and key-agnostic, so a worker's pull request
+    // citing LOCAL-1 is treated exactly as one citing ENG-12.
+    const local = { kind: "ticket" as const, entityKey: "LOCAL-1", ready: readyStateSchema.parse({}) };
+    const approved = { ...local, ready: readyStateSchema.parse({ approval: { at: 1, specHash: "h", by: "user" } }) };
+    const marked = pull({ comments: [comment({ id: "m", author: "jane", body: "<!-- bb-review round=1 sha=abc verdict=approved lane=no-review substantial=yes spec=no -->", createdAt: "2026-10-02T00:00:00Z" })] });
+    const noSpec = productGateOptions(local, marked);
+    expect(noSpec).toEqual({ substantial: true, ticketApprovedSpec: false });
+    expect(productReason(noSpec.substantial, noSpec.ticketApprovedSpec)).toBe("product");
+    const withSpec = productGateOptions(approved, marked);
+    expect(withSpec).toEqual({ substantial: true, ticketApprovedSpec: true });
+    expect(productReason(withSpec.substantial, withSpec.ticketApprovedSpec)).toBeNull();
   });
 
   it("makes the decide mark the whole gate: a project entry the project steward, everything else the owner (BB-51)", () => {
@@ -1126,8 +1254,31 @@ describe("mechanical status and the user's open items (BB-203)", () => {
     expect(mechanicalStatus(status(), { kind: "merged", pull: "acme/web#7" }, false, 5)).toMatchObject({ summary: "Merged acme/web#7.", nextAction: "Awaiting deployment.", actor: "other" });
     expect(mechanicalStatus(status(), { kind: "deployed", pull: "acme/web#7" }, false, 5)).toMatchObject({ summary: "Deployed acme/web#7.", nextAction: "Close the ticket.", actor: "steward" });
     // Checks fold into the phrase and leave the summary alone.
-    expect(mechanicalStatus(status(), { kind: "checks", pull: "acme/web#7", state: "success", failing: [] }, false, 5)).toMatchObject({ summary: "Building.", nextAction: "checks passed" });
+    expect(mechanicalStatus(status(), { kind: "checks", pull: "acme/web#7", state: "success", failing: [], headSha: "aaaaaaa1" }, false, 5)).toMatchObject({ summary: "Building.", nextAction: "checks passed" });
     expect(checksPhrase("failure", ["ci"])).toBe("checks failure (failing: ci)");
+  });
+
+  it("names the reviewer round, its verdict and who was told for a delivered round (BB-409)", () => {
+    // A changes-requested round reads with a space, so the page and sidebar
+    // name it instead of the steward's stale "reviewer running the first round".
+    expect(mechanicalStatus(status(), { kind: "round", pull: "acme/web#7", round: 1, verdict: "changes-requested", told: true, headSha: "aaaaaaa1" }, false, 5)).toMatchObject({
+      summary: "Building.",
+      nextAction: "reviewer round 1: changes requested; worker told",
+      roundHeadSha: "aaaaaaa1",
+    });
+    expect(mechanicalStatus(status(), { kind: "round", pull: "acme/web#7", round: 2, verdict: "changes-requested", told: false, headSha: "bbbbbbb2" }, false, 5)).toMatchObject({
+      nextAction: "reviewer round 2: changes requested; steward told",
+      roundHeadSha: "bbbbbbb2",
+    });
+    // A checks event on the round's own head keeps the phrase.
+    const roundStatus = mechanicalStatus(status(), { kind: "round", pull: "acme/web#7", round: 1, verdict: "changes-requested", told: true, headSha: "aaaaaaa1" }, false, 5)!;
+    expect(mechanicalStatus(roundStatus, { kind: "checks", pull: "acme/web#7", state: "success", failing: [], headSha: "aaaaaaa1" }, false, 6)).toMatchObject({ nextAction: "reviewer round 1: changes requested; worker told", roundHeadSha: "aaaaaaa1" });
+    // A checks event on a new head clears it, so the phrase never outlives its head.
+    expect(mechanicalStatus(roundStatus, { kind: "checks", pull: "acme/web#7", state: "success", failing: [], headSha: "bbbbbbb2" }, false, 6)).toMatchObject({ nextAction: "checks passed", roundHeadSha: null });
+    // An approval clears it too.
+    expect(mechanicalStatus(roundStatus, { kind: "approved", pull: "acme/web#7" }, false, 6)).toMatchObject({ nextAction: "The worker merges it.", roundHeadSha: null });
+    // A push with no round phrase and unsettled checks leaves the steward's next action alone (BB-203).
+    expect(mechanicalStatus(status(), { kind: "checks", pull: "acme/web#7", state: "pending", failing: [], headSha: "bbbbbbb2" }, false, 6)).toMatchObject({ nextAction: "Wait for the worker" });
   });
 
   it("keeps actor user only while a need or me escalation is open, and never invents a first report", () => {
@@ -1146,8 +1297,11 @@ describe("mechanical status and the user's open items (BB-203)", () => {
     // Already merged is not a new transition.
     expect(ownPullMerged(merged, merged, own)).toBeNull();
     const checked = { entity: issue({ state: "In Progress" }), pulls: [pull({}, { checks: { state: "success", failing: [] } })] };
-    expect(ownChecksFinished(open, checked, own)).toEqual({ pull: "acme/web#7", state: "success", failing: [] });
+    expect(ownChecksFinished(open, checked, own)).toEqual({ pull: "acme/web#7", state: "success", failing: [], headSha: "aaaaaaa1" });
     expect(ownChecksFinished(checked, checked, own)).toBeNull();
+    // A push to a new head fires even while the new head's checks are pending (BB-409).
+    const pushed = { entity: issue({ state: "In Progress" }), pulls: [pull({}, { headSha: "bbbbbbb2", checks: { state: "pending", failing: [] } })] };
+    expect(ownChecksFinished(checked, pushed, own)).toEqual({ pull: "acme/web#7", state: "pending", failing: [], headSha: "bbbbbbb2" });
   });
 
   it("finds a deployment watch that settled to deployed", () => {

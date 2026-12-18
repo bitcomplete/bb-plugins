@@ -11,6 +11,7 @@
 // lifecycle owner. Since BB-72 a worker's parent is its steward and a
 // reviewer's is its worker, so the fallback and the records agree.
 
+import { formatAge } from "./duration.js";
 import type { DeployState } from "./deploy.js";
 import type { Wait } from "./wait.js";
 
@@ -38,7 +39,13 @@ export interface SidebarBinding {
   /** BB-351: the wait's age in ms when `overdue`, for `, overdue <duration>`; null otherwise. */
   overdueMs: number | null;
   /** Waiting with nothing the plugin tracks to wake it (BB-154). */
-  noWakeSource: boolean;
+  stalled: boolean;
+  /** BB-392: the binding's only unmet gate piece is the reviewer round, so the row names it. Optional so a client built from the previous image still validates. */
+  reviewerRoundMissing?: boolean;
+  /** BB-406: when an initiative was first seen idle, or null; the row shows `idle <duration>`. Optional so a client built from the previous image still validates. */
+  idleInitiativeSince?: number | null;
+  /** BB-406: the initiative's unmet criteria count, for the chip's tooltip; null when it cannot be read. */
+  idleInitiativeUnmet?: number | null;
   /** A failed wake's phrase, `wake failed: <reason>` (BB-255); null when the last wake landed. */
   wakeFailure: string | null;
   needsUser: boolean;
@@ -63,6 +70,8 @@ export interface SidebarWorker {
   title: string;
   /** The plugin's own worker status, so the running count is of running workers. */
   status: string;
+  /** The worker's `worker_park` note, or null; a parked worker is not a lost hand-off (BB-389). */
+  parkedWaitingOn: string | null;
 }
 
 export interface SidebarEnded {
@@ -144,7 +153,13 @@ export interface SidebarEffort {
   /** BB-351: the wait's age in ms when `overdue`, for `, overdue <duration>`; null otherwise. */
   overdueMs: number | null;
   /** Waiting with nothing the plugin tracks to wake it (BB-154). */
-  noWakeSource: boolean;
+  stalled: boolean;
+  /** BB-392: the binding's only unmet gate piece is the reviewer round, so the row names it. */
+  reviewerRoundMissing?: boolean;
+  /** BB-406: when an initiative was first seen idle, or null; the row shows `idle <duration>`. */
+  idleInitiativeSince: number | null;
+  /** BB-406: the initiative's unmet criteria count, for the chip's tooltip; null when it cannot be read. */
+  idleInitiativeUnmet: number | null;
   /** A failed wake's phrase, `wake failed: <reason>` (BB-255); null when the last wake landed. */
   wakeFailure: string | null;
   /** The binding's worker records, so a wait on a finished one reads as a lost hand-off (BB-152). */
@@ -284,11 +299,17 @@ export interface EffortStatus {
   /** BB-351: the wait's age in ms when `overdue`, for `, overdue <duration>`; null otherwise. */
   overdueMs?: number | null;
   /** Waiting with nothing the plugin tracks to wake it (BB-154). */
-  noWakeSource?: boolean;
+  stalled?: boolean;
+  /** BB-392: the binding's only unmet gate piece is the reviewer round, so the row names it. */
+  reviewerRoundMissing?: boolean;
+  /** BB-406: when an initiative was first seen idle, or null; the row shows `idle <duration>`. */
+  idleInitiativeSince?: number | null;
+  /** BB-406: the initiative's unmet criteria count, for the chip's tooltip; null when it cannot be read. */
+  idleInitiativeUnmet?: number | null;
   /** A failed wake's phrase, `wake failed: <reason>` (BB-255); null when the last wake landed. */
   wakeFailure?: string | null;
   /** The binding's workers, so a wait on a finished one reads as a lost hand-off (BB-152). */
-  workers?: readonly { threadId: string; title: string; status: string }[];
+  workers?: readonly { threadId: string; title: string; status: string; parkedWaitingOn?: string | null }[];
 }
 
 /** Whether a worker or reviewer thread is running: the binding is in flight, not quiet. */
@@ -307,7 +328,7 @@ const wakeFailed = (e: EffortStatus): boolean => e.wakeFailure !== null && e.wak
  */
 export function effortState(e: EffortStatus): SidebarEffortState {
   if (e.needsUser) return "you";
-  if (e.stuck || wakeFailed(e) || e.noWakeSource === true || e.overdue === true) return "blocked";
+  if (e.stuck || wakeFailed(e) || e.stalled === true || e.overdue === true) return "blocked";
   if (isRunning(e)) return "running";
   return "quiet";
 }
@@ -321,10 +342,10 @@ export function effortState(e: EffortStatus): SidebarEffortState {
  */
 function isWaitingEffort(e: EffortStatus, now: number): boolean {
   if (e.pending.some(isLostHandoffNote) || e.pending.some(isQuietWorkerFinish)) return false;
-  if (waitingOnNamesFinishedWorker(e.waitingOn ?? null, e.workers ?? [])) return false;
+  if (waitingOnNamesFinishedWorker(e.waitingOn ?? null, e.workers ?? [], e.wait)) return false;
   if (e.hold !== null) return true;
   if (e.delegateWait !== null && e.delegateWait !== undefined && e.delegateWait !== "") return true;
-  if (e.wait !== null && e.wait !== undefined && e.noWakeSource !== true) return true;
+  if (e.wait !== null && e.wait !== undefined && e.stalled !== true) return true;
   if (e.waitingUntil !== null && e.waitingUntil !== undefined && e.waitingUntil > now) return true;
   return e.statusActor === "other" && e.statusNextAction !== null && e.statusNextAction !== undefined && e.statusNextAction.trim() !== "";
 }
@@ -396,15 +417,32 @@ export function waitingOnNamesWorker(waitingOn: string | null, worker: { threadI
 }
 
 /**
+ * Whether the steward's report waits on this worker: the free-text
+ * `waitingOn` names it (BB-152), or the typed wait (BB-333) is a `worker`
+ * wait whose ref is its thread id. A steward that reports only the typed
+ * wait leaves `waitingOn` empty, and its worker's finish is the same lost
+ * hand-off; before this both the finish wake and the sidebar read only the
+ * free text, so such a steward slept until its requeue.
+ */
+export function reportWaitsOnWorker(waitingOn: string | null, wait: Wait | null | undefined, worker: { threadId: string; title: string }): boolean {
+  if (wait !== null && wait !== undefined && wait.kind === "worker" && wait.ref.trim().toLowerCase() === worker.threadId.trim().toLowerCase()) return true;
+  return waitingOnNamesWorker(waitingOn, worker);
+}
+
+/**
  * Whether a `waitingOn` names a worker that is no longer running (BB-152):
  * the steward is waiting on a finished worker, a lost hand-off. `running` is
  * the only live status; `finished`, `failed` and `stopped` are all over.
  */
 export function waitingOnNamesFinishedWorker(
   waitingOn: string | null,
-  workers: readonly { threadId: string; title: string; status: string }[],
+  workers: readonly { threadId: string; title: string; status: string; parkedWaitingOn?: string | null }[],
+  wait: Wait | null | undefined = null,
 ): boolean {
-  return waitingOn !== null && workers.some((w) => w.status !== "running" && waitingOnNamesWorker(waitingOn, w));
+  // BB-389: a parked worker is not over. Its park says the wait continues, so
+  // it is not a lost hand-off; a plainly finished, failed or stopped worker
+  // still is (BB-152).
+  return workers.some((w) => w.status !== "running" && (w.parkedWaitingOn ?? null) === null && reportWaitsOnWorker(waitingOn, wait, w));
 }
 
 /**
@@ -412,10 +450,22 @@ export function waitingOnNamesFinishedWorker(
  * value is the wait's age; a live wait past its budget reads `<phrase>,
  * overdue <duration>`.
  */
-export function overduePhrase(ms: number): string {
-  if (ms >= 86_400_000) return `${Math.round(ms / 86_400_000)}d`;
-  if (ms >= 3_600_000) return `${Math.round(ms / 3_600_000)}h`;
-  return `${Math.max(1, Math.round(ms / 60_000))}m`;
+export const overduePhrase = formatAge;
+
+/**
+ * BB-406: the `idle <duration>` chip an initiative row shows, with its unmet
+ * count as the tooltip; null for a binding that is not idle. The duration is
+ * read from the stored clock at render time.
+ */
+export function idleInitiativeChip(e: Pick<EffortStatus, "idleInitiativeSince" | "idleInitiativeUnmet" | "hold">, now: number): { text: string; title: string } | null {
+  const since = e.idleInitiativeSince;
+  if (since === null || since === undefined) return null;
+  // A held initiative is listed as held, never as idle, even before the next
+  // reconcile clears the stored clock.
+  if (e.hold !== null && e.hold !== undefined) return null;
+  const unmet = e.idleInitiativeUnmet;
+  const title = unmet === null || unmet === undefined ? "unmet criteria unknown" : `${unmet} unmet criteria`;
+  return { text: `idle ${formatAge(Math.max(0, now - since))}`, title };
 }
 
 /** A short relative time to a future moment, for `next look <time>` (BB-83). */
@@ -461,7 +511,7 @@ function baseEffortPhrase(e: EffortStatus, now: number): string {
   // escalation and a no-wake-source wait outrank the quiet delegate-wait and
   // hold phrases.
   if (e.stuck) return "stuck";
-  if (e.noWakeSource) return "waiting, no wake source";
+  if (e.stalled) return "waiting, no wake source";
   if (e.delegateWait !== null && e.delegateWait !== undefined && e.delegateWait !== "") return `waiting on review from ${e.delegateWait}`;
   if (e.hold !== null) return e.holdBehind.length > 0 ? `held behind ${e.holdBehind.join(", ")}` : "on hold";
   // A running worker or reviewer paints the blue ring, but the count is of
@@ -474,9 +524,13 @@ function baseEffortPhrase(e: EffortStatus, now: number): string {
   }
   // A wait on a worker that is no longer running is a lost hand-off, not a
   // plain finish (BB-152): the steward is waiting on a worker that is over.
-  const lostHandoff = waitingOnNamesFinishedWorker(e.waitingOn ?? null, e.workers ?? []) || e.pending.some(isLostHandoffNote);
+  const lostHandoff = waitingOnNamesFinishedWorker(e.waitingOn ?? null, e.workers ?? [], e.wait) || e.pending.some(isLostHandoffNote);
   if (lostHandoff) return e.requeueAt === null ? "hand-off lost: worker finished" : `hand-off lost: worker finished, next look ${untilPhrase(e.requeueAt, now)}`;
   if (e.pending.some(isQuietWorkerFinish)) return e.requeueAt === null ? "worker finished" : `worker finished, next look ${untilPhrase(e.requeueAt, now)}`;
+  // BB-392: the gate's only unmet piece is the reviewer round, so the row says
+  // what is missing instead of repeating a plain wait (`waiting for the plugin
+  // to merge it`). A running worker already reads the count above.
+  if (e.reviewerRoundMissing === true) return "waiting on the reviewer round (none started)";
   // BB-247: a dated wait reads its date, so the row says when the plugin will
   // wake the steward even though nothing else is live on the binding.
   if (e.waitingUntil !== null && e.waitingUntil !== undefined && e.waitingOn !== null && e.waitingOn !== undefined && e.waitingOn !== "") {
@@ -529,7 +583,10 @@ export function endedEffort(e: SidebarEnded): SidebarEndedEffort {
     wait: null,
     overdue: false,
     overdueMs: null,
-    noWakeSource: false,
+    stalled: false,
+    reviewerRoundMissing: false,
+    idleInitiativeSince: null,
+    idleInitiativeUnmet: null,
     wakeFailure: null,
     workers: [],
     needsUser: false,
@@ -754,7 +811,10 @@ function buildTab(project: SidebarLiveProject, data: SidebarProjectData | undefi
       wait: b.wait,
       overdue: b.overdue,
       overdueMs: b.overdueMs,
-      noWakeSource: b.noWakeSource,
+      stalled: b.stalled,
+      reviewerRoundMissing: b.reviewerRoundMissing ?? false,
+      idleInitiativeSince: b.idleInitiativeSince ?? null,
+      idleInitiativeUnmet: b.idleInitiativeUnmet ?? null,
       wakeFailure: b.wakeFailure,
       workers: b.workers,
       needsUser: b.needsUser,
@@ -856,7 +916,9 @@ function buildTab(project: SidebarLiveProject, data: SidebarProjectData | undefi
       wait: null,
       overdue: false,
       overdueMs: null,
-      noWakeSource: false,
+      stalled: false,
+      idleInitiativeSince: null,
+      idleInitiativeUnmet: null,
       wakeFailure: null,
       workers: [],
       needsUser: false,

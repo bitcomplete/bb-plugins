@@ -18,6 +18,7 @@ import type { BacklogIssue } from "./source-contract.js";
 import type { BacklogLook, BacklogSnapshot } from "./ops.js";
 import type { BacklogWrite } from "./backlog-triage.js";
 import type { DigestRecords } from "./wake.js";
+import { derivedStalled } from "./reconcile.js";
 import { createHash } from "node:crypto";
 import type { CheckFinding } from "./template-stamp.js";
 
@@ -105,9 +106,11 @@ export type Briefing = {
   stuck: {
     stuck: Array<{ escalation: Escalation; from: Binding }>;
     held: Binding[];
-    noWakeSource: Binding[];
+    stalled: Binding[];
     stall: Array<{ escalation: Escalation; from: Binding }>;
     datedWaits: Binding[];
+    /** BB-406: idle initiatives, rendered as one `idle <duration>` line each. Optional so a briefing literal from before this field still type-checks. */
+    idle?: Binding[];
   };
   /** 4. What merged or deployed since, and the questions answered in the window. */
   done: {
@@ -162,10 +165,15 @@ export function createBriefing(store: Store, now: () => number): (projectId: str
       stuck: {
         stuck: openWith((x) => x.kind === "stuck"),
         held: open.filter((b) => b.hold !== null),
-        noWakeSource: open.filter((b) => b.noWakeSource),
+        // BB-414: the derived stall, not the retired column.
+        stalled: open.filter((b) => derivedStalled(b, now())),
         stall: openWith((x) => x.kind === "stall"),
         // BB-247: the dated waits still ahead, listed separately from stalls.
         datedWaits: open.filter((b) => b.requeueUntil !== null && b.requeueUntil > now()),
+        // BB-406: an initiative the reconcile marked idle, however long ago. A
+        // held binding is listed as held, not idle, even before the next
+        // reconcile clears the stored clock.
+        idle: open.filter((b) => b.idleInitiativeSince !== null && b.hold === null),
       },
       done:
         scoped === null
@@ -211,10 +219,11 @@ export function toDigestRecords(briefing: Briefing): DigestRecords {
     needs: briefing.decisions.needs,
     assumptions: briefing.assumptions,
     stuck: briefing.stuck.stuck,
-    noWakeSource: briefing.stuck.noWakeSource,
+    stalled: briefing.stuck.stalled,
     stall: briefing.stuck.stall,
     datedWaits: briefing.stuck.datedWaits,
     held: briefing.stuck.held,
+    idle: briefing.stuck.idle,
     nonActions: briefing.nonActions,
   };
 }
@@ -262,8 +271,15 @@ export type BacklogDigest = {
   next: BacklogNext[];
   /** BB-341: the accepted triage writes since the previous digest, each a ticket and a kind. */
   writes: Array<{ issueKey: string; kind: string; at: number }>;
-  /** BB-341: how many triage calls were refused in the window. */
+  /** BB-385: the accepted promotions, each its own digest line. */
+  promotions: Array<{ issueKey: string; at: number }>;
+  /** BB-341: how many backlog calls were refused in the window. */
   refusals: number;
+  /**
+   * BB-385: the refusals grouped by their unchanged reason, one line each, so
+   * a WIP-full or no-candidate refusal repeated every pass collapses to one.
+   */
+  refusalReasons: Array<{ reason: string; count: number }>;
 };
 
 const daysSince = (from: string | null, now: number): number | null => {
@@ -388,7 +404,9 @@ export function backlogDigest(look: BacklogLook, previous: BacklogSnapshot | nul
     duplicates: duplicateBacklog(issues),
     stale: staleBacklog(issues, opts.staleDays, now),
     next: nextBacklog(issues, now),
-    writes: ledger.filter((w) => w.outcome === "accepted").map((w) => ({ issueKey: w.issueKey, kind: w.kind, at: w.at })),
+    writes: ledger.filter((w) => w.outcome === "accepted" && w.kind !== "promote").map((w) => ({ issueKey: w.issueKey, kind: w.kind, at: w.at })),
+    promotions: ledger.filter((w) => w.outcome === "accepted" && w.kind === "promote").map((w) => ({ issueKey: w.issueKey, at: w.at })),
     refusals: ledger.filter((w) => w.outcome === "refused").length,
+    refusalReasons: [...ledger.filter((w) => w.outcome === "refused").reduce((by, w) => by.set(w.reason ?? "refused", (by.get(w.reason ?? "refused") ?? 0) + 1), new Map<string, number>())].map(([reason, count]) => ({ reason, count })),
   };
 }

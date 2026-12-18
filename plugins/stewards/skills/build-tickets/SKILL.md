@@ -23,14 +23,18 @@ wait` by default). If that command is unavailable, comment the question on the
 ticket or pull request you were given and put it in your final message, then
 end the turn.
 
-**Ending a turn to wait.** When you end a turn waiting on something that will
-wake you — a reviewer's round, the approver, checks, a build, a deployment,
-the steward's answer — call `worker_park { waitingOn: "<what you wait on>" }`
-as your last action. The plugin then leaves this worker unarchived, shows it
-as parked, and wakes it when the thing happens. A turn that ends without the
-call is a plain finish: the plugin treats the worker as done and archives it,
-whatever its final message says. Do not rely on the words "waiting" or
-"parked" in your final message.
+**Ending a turn to wait.** The flow is not one turn: a step that waits on
+something outside it may end the turn and resume from the wake. Call
+`worker_park { waitingOn: "<what you wait on>" }` as your last action
+whenever you end a turn on a wait, so the plugin keeps this worker
+unarchived and shows it as parked. The plugin delivers only three waits to a
+parked worker: a `changes-requested` reviewer round, the approver's decision,
+and the no-review gate becoming met. A wait on anything else — checks, a
+build, a deployment — is not delivered by the plugin: set a `github_watch`
+on it as well, so the turn resumes when it moves. A turn that ends without
+`worker_park` is a plain finish: the plugin treats the worker as done and
+archives it, whatever its final message says. Do not rely on the words
+"waiting" or "parked" in your final message.
 
 The project-specific parts are the project's, not this skill's: which
 repos depend on which, each repo's test command, the restart note, the
@@ -114,7 +118,18 @@ the default branch:
   rewrote the base's commits), resolve any conflicts, and push; then retarget
   it (`gh pr edit <n> --base <default>`). Rebase and push first, so the
   plugin never merges the un-rebased head while the old head's checks are
-  still green. The plugin then merges yours through the normal gate; your
+  still green. This push can land while the base branch is already deleted
+  (the base merged with `delete_branch_on_merge`), so GitHub fires no
+  `pull_request synchronize` run for it, and the retarget is only an `edited`
+  event, which the default `on: pull_request` types omit. So **before waiting
+  on checks, confirm a `pull_request` run exists for the new head** with
+  `gh run list -R <repo> --commit <sha> --event pull_request` (without the
+  event filter the `push` runs, which fire whatever the base, would mask the
+  missing one). If none appears within about two minutes, re-trigger without
+  changing the head:
+  `gh pr close <n> && gh pr reopen <n>` (the `reopened` event is a default
+  `pull_request` type). If still none, tell the steward rather than keep
+  waiting. The plugin then merges yours through the normal gate; your
   reviewer's verdict and the owner's approval carry across the rebase.
 - If the base pull request closes without merging, retarget yours to the
   default branch (`gh pr edit <n> --base <default>`, rebasing or merging the
@@ -144,7 +159,9 @@ Push and open a pull request against the repo's base branch, titled
 closing keywords. **A GitHub issue's PR names the issue in its body without a
 closing keyword** — no `Fixes #n`, `Closes #n` or `Resolves #n` — so GitHub
 does not close the issue at merge; the steward closes it once the deployment
-source confirms the merge is live. The body:
+source confirms the merge is live. Write the issue reference as a Markdown
+link or a plain `owner/repo#n`, never in code formatting: GitHub links nothing
+inside backticks, so the steward never sees the pull request. The body:
 
 ```
 Implements [<KEY>](<url>). <Two to five lines: what changed and why.>
@@ -166,9 +183,13 @@ Sibling PR: <the pull request this is one half of, or omit when it stands alone.
 - Not tested: <what, and why> (omit if nothing).
 ```
 
-Mark it ready (not draft) once checks pass, move the ticket to **In
-Review** with `ticket_update { key, state }`, and comment the PR URL on the
-ticket with `ticket_comment`.
+Mark it ready (not draft) once checks pass. Wait for the checks the way this
+server waits on GitHub, never with a `sleep` loop over `gh` (`gh pr checks`,
+`gh pr view`): if a watching tool is available, use it and continue this step
+from the wake in the next turn; otherwise use one blocking watch such as
+`gh pr checks --watch`. Then move the ticket to **In Review** with
+`ticket_update { key, state }`, and comment the PR URL on the ticket with
+`ticket_comment`.
 
 ## Get it reviewed
 
@@ -225,8 +246,13 @@ signed.
 
 Repeat until the merge gate below is met:
 
-1. **Wait for the reviewer:** `bb thread wait <reviewer-id> --status idle --timeout 45m`.
-   On timeout, check `bb thread show <reviewer-id>`; if it is in `error`,
+1. **Wait for the reviewer:** `bb thread wait <reviewer-id> --status idle --timeout 45m`,
+   or end the turn parked on the round with
+   `worker_park { waitingOn: "the reviewer's round on <PR>" }`. The plugin
+   delivers a `changes-requested` round to the parked worker; an `approved`
+   round is not delivered, so on the owner lane park on the approver's review
+   after the approval (below). On timeout, check `bb thread show <reviewer-id>`;
+   if it is in `error`,
    `bb thread retry <reviewer-id>` once, then on a second failure proceed
    with the human review alone and say so on the PR. The wait can return
    at once because the reviewer is still idle from the last round while
@@ -342,7 +368,14 @@ saying in a line what changed since the approval.
 **A conflict with the base branch is yours to clear, not a question for
 anyone.** When the merge is refused because the PR is not mergeable, merge
 the base branch into the branch (or rebase), resolve the conflicts however
-they need resolving, push, wait for the checks, and merge. Neither
+they need resolving, push, **confirm a `pull_request` run exists for the new
+head** (`gh run list -R <repo> --commit <sha> --event pull_request`; if none
+appears within about two minutes, re-trigger without changing the head with
+`gh pr close <n> && gh pr reopen <n>`, and if still none tell the steward),
+then wait for the checks the way this server waits on GitHub, never with a
+`sleep` loop over `gh`: if a watching tool is available, use it and continue
+this step from the wake in the next turn; otherwise use one blocking watch
+such as `gh pr checks --watch`, and merge. Neither
 approval needs renewing for that, and the reviewer does not need another
 round. Do not post asking how to proceed and do not wait for the queue of
 other PRs to drain. If the base branch moves again before you merge, do it

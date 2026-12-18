@@ -32,6 +32,12 @@ export type WakeSourceInput = {
   deployments: Deployments;
   /** The binding's running workers. */
   runningWorkers: number;
+  /**
+   * The binding's parked workers (BB-389): a `finished` worker that called
+   * `worker_park` and is kept unarchived until its next turn. Its resume or the
+   * thing it waits on will wake the binding, so it is a live source.
+   */
+  parkedWorkers: number;
   /** Open escalations on the binding. */
   openEscalations: number;
   /** Open "needs you" items on the binding. */
@@ -41,18 +47,26 @@ export type WakeSourceInput = {
 };
 
 /**
- * Whether anything the plugin tracks will wake this binding. The list is the
- * one in the ticket's criterion 1: an open `holdBehind` entry, an open
- * `mergeBehind` entry (BB-256), a deployment watch in `merged`/`deploying`, a
- * running worker, an open escalation or need, or a pull-request watch. A
- * free-text `waitingOn` is not on it.
+ * The live-wake-source answer from raw rows, for the two paths that have no
+ * assessment to compose: the ops reconcile (an ops binding has no snapshot to
+ * assess) and a report whose fresh assessment could not be built (a missing
+ * snapshot, playbook or config). Every ticket, pull-request and local binding
+ * reads the composed resources and holds instead (BB-413, C7), so this is not
+ * a second answer a surface derives for itself.
+ *
+ * The list is the one in the ticket's criterion 1: an open `holdBehind` entry,
+ * an open `holdStack` entry, an open `mergeBehind` entry (BB-256), a
+ * deployment watch in `merged`/`deploying`, a running worker, a parked worker
+ * (BB-389), an open escalation or need, or a pull-request watch. A free-text
+ * `waitingOn` is not on it.
  */
-export function hasLiveWakeSource(s: WakeSourceInput): boolean {
+export function rowLiveSource(s: WakeSourceInput): boolean {
   return (
     (s.hold !== null && (s.holdBehind.length > 0 || s.holdStack.length > 0)) ||
     s.mergeBehind.length > 0 ||
     Object.values(s.deployments).some((d) => d.state === "merged" || d.state === "deploying") ||
     s.runningWorkers > 0 ||
+    s.parkedWorkers > 0 ||
     s.openEscalations > 0 ||
     s.openNeeds > 0 ||
     s.pullRequestWatch

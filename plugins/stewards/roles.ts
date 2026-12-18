@@ -9,7 +9,7 @@ import { z } from "zod";
 import { globError } from "./decisions.js";
 import { opsTargetKey, type AlertmanagerTarget, type DependabotTarget, type K8sTarget, type OpsTarget, type SentryTarget } from "./ops.js";
 import { REPO_NAME } from "./source-contract.js";
-import { alertmanagerTargets, DEPENDENCY_BOTS, dependabotRepoSchema, filingTargetSchema, filingTargetOf, k8sTargets, LINEAR_PRIORITIES, playbookName, PROJECT_FILE, roleAlertmanagerSchema, sentrySlug, sentryTargets, STEWARDS_DIR, teamKey, zodMessage, type BindingKind, type FilingTarget, type Parsed, type Playbook, type ProjectFile } from "./config.js";
+import { alertmanagerTargets, DEFAULT_LOCAL_PREFIX, DEPENDENCY_BOTS, dependabotRepoSchema, filingTargetSchema, filingTargetOf, k8sTargets, LINEAR_PRIORITIES, playbookName, PROJECT_FILE, roleAlertmanagerSchema, sentrySlug, sentryTargets, STEWARDS_DIR, teamKey, zodMessage, type BindingKind, type FilingTarget, type Parsed, type Playbook, type ProjectFile } from "./config.js";
 
 /** The per-person roles: which watches and the project stewardship a GitHub login's server runs. */
 export const ROLES_FILE = `${STEWARDS_DIR}/roles.json`;
@@ -92,7 +92,7 @@ export const roleOpsSchema = z
     k8sNamespaces: z.array(z.string().trim().regex(/^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/u, "a namespace name such as web-production")).max(50).default([]),
     /** The kubeconfig context kubectl uses on this person's machine; its current context when left out. */
     context: z.string().trim().min(1).max(200).regex(/^[^\s-][^\s]*$/u, "a kubeconfig context name").optional(),
-    /** Where this person's ops tickets are filed (the first of linear.teams when left out): a Linear team key or a GitHub owner/repo. */
+    /** Where this person's ops tickets are filed (the first of linear.teams when left out): a Linear team key, a GitHub owner/repo, or the project's local prefix. */
     team: filingTargetSchema.optional(),
     autoAdopt: z.array(z.enum(LINEAR_PRIORITIES)).max(4).default([]),
     sentry: roleSentrySchema,
@@ -102,8 +102,15 @@ export const roleOpsSchema = z
     dependabot: z.union([z.literal("all"), z.array(dependabotRepoSchema).max(200)]).optional(),
     /** Pull requests this role's server adopts by shape, under a playbook, with no label (BB-164). */
     pulls: z.array(pullWatchSchema).max(50).default([]),
-    /** The Linear team whose backlog this role's steward watches (BB-332); the backlog binding (a later Stage 1 PR) enforces one holder per team. */
-    backlog: z.object({ team: teamKey }).strict().optional(),
+    /**
+     * The backlog this role's steward watches (BB-332, BB-395): a Linear team
+     * (`team`) or one or more GitHub repos (`repos`), never both and never
+     * neither. `team` folds to upper case; a repo is kept as GitHub spells it.
+     * The backlog binding (a later Stage 1 PR) enforces one holder per team.
+     */
+    backlog: z
+      .union([z.object({ team: teamKey }).strict(), z.object({ repos: z.array(dependabotRepoSchema).min(1).max(50) }).strict()])
+      .optional(),
   })
   .strict();
 export type RoleOps = z.infer<typeof roleOpsSchema>;
@@ -198,8 +205,9 @@ const rolesFileV2RawSchema = z
  * The merge of a holder's role definitions, in the order the holder lists
  * them. List fields are unioned; `context` and `team` take the first defined
  * value (a disagreement is a `check` problem, never a runtime change);
- * `backlog` takes the first defined value too, and the backlog binding (a
- * later Stage 1 PR) adds its own conflict and one-holder checks;
+ * `backlog` takes the first defined value too (a Linear `team` or GitHub
+ * `repos`, never both), and the backlog binding (a later Stage 1 PR) adds its
+ * own conflict and one-holder checks;
  * `dependabot: "all"` wins over an explicit list.
  */
 function mergeRoleOps(defs: readonly RoleOps[]): RoleOps {
@@ -207,6 +215,7 @@ function mergeRoleOps(defs: readonly RoleOps[]): RoleOps {
   const autoAdopt: RoleOps["autoAdopt"] = [];
   const projects: RoleOps["sentry"]["projects"] = [];
   const alertmanagerNamespaces: string[] = [];
+  const evidenceNamespaces: string[] = [];
   const dependabot: string[] = [];
   const pulls: RoleOps["pulls"] = [];
   let dependabotAll = false;
@@ -219,6 +228,7 @@ function mergeRoleOps(defs: readonly RoleOps[]): RoleOps {
     for (const priority of def.autoAdopt) if (!autoAdopt.includes(priority)) autoAdopt.push(priority);
     for (const project of def.sentry.projects) if (!projects.some((p) => p.org === project.org && p.project === project.project)) projects.push(project);
     for (const namespace of def.alertmanager.namespaces) if (!alertmanagerNamespaces.includes(namespace)) alertmanagerNamespaces.push(namespace);
+    for (const namespace of def.alertmanager.evidence) if (!evidenceNamespaces.includes(namespace)) evidenceNamespaces.push(namespace);
     if (def.context !== undefined && context === undefined) context = def.context;
     if (def.team !== undefined && team === undefined) team = def.team;
     if (def.backlog !== undefined && backlog === undefined) backlog = def.backlog;
@@ -227,7 +237,7 @@ function mergeRoleOps(defs: readonly RoleOps[]): RoleOps {
     else if (Array.isArray(def.dependabot)) for (const repo of def.dependabot) if (!dependabot.includes(repo)) dependabot.push(repo);
     for (const watch of def.pulls) if (!pulls.some((w) => samePullWatch(w, watch))) pulls.push(watch);
   }
-  const ops: RoleOps = { k8sNamespaces, autoAdopt, sentry: { projects, resolveOnDone }, alertmanager: { namespaces: alertmanagerNamespaces }, pulls };
+  const ops: RoleOps = { k8sNamespaces, autoAdopt, sentry: { projects, resolveOnDone }, alertmanager: { namespaces: alertmanagerNamespaces, evidence: evidenceNamespaces }, pulls };
   if (context !== undefined) ops.context = context;
   if (team !== undefined) ops.team = team;
   if (backlog !== undefined) ops.backlog = backlog;
@@ -294,6 +304,13 @@ export const roleSentryTargets = (role: Role | null): SentryTarget[] => (role?.o
 /** The Kubernetes namespaces a role watches for Alertmanager alerts, which are read through the plugin's Alertmanager URL and rung by the hooks service. */
 export const roleAlertmanagerTargets = (role: Role | null): AlertmanagerTarget[] => (role?.ops?.alertmanager?.namespaces ?? []).map((namespace) => ({ kind: "alertmanager", namespace }));
 
+/**
+ * The pilot namespaces whose failed-Job Alertmanager alerts get the read-only
+ * triage reply (BB-419). Empty is the off state, and it is also the exact
+ * allowlist the evidence reader reads within.
+ */
+export const roleEvidenceNamespaces = (role: Role | null): string[] => role?.ops?.alertmanager?.evidence ?? [];
+
 /** The namespace, Sentry and Alertmanager targets a role watches; the Dependabot watch is separate because it defaults to every repo. */
 export const roleOpsTargets = (role: Role | null): OpsTarget[] => [...roleK8sTargets(role), ...roleSentryTargets(role), ...roleAlertmanagerTargets(role)];
 
@@ -321,10 +338,10 @@ export function rolePullWatches(role: Role | null, repos: readonly string[], dep
   return [...synthesized, ...rolePulls(role)];
 }
 
-/** The Linear team a role's ops steward files in (the first of linear.teams when the role names none), with its source. */
+/** The Linear team, GitHub repo or local source a role's ops steward files in (the first of linear.teams when the role names none), with its source. */
 export const roleOpsTeam = (role: Role | null, project: ProjectFile): FilingTarget | null => {
   const target = role?.ops?.team ?? project.linear.teams[0] ?? null;
-  return target === null ? null : filingTargetOf(target);
+  return target === null ? null : filingTargetOf(target, project.localPrefix ?? DEFAULT_LOCAL_PREFIX);
 };
 
 /**
@@ -358,7 +375,9 @@ export function legacyRole(project: ProjectFile): Role {
       ...(project.ops.context === undefined ? {} : { context: project.ops.context }),
       autoAdopt: [...project.ops.autoAdopt],
       sentry: { projects: sentryTargets(project).map((t) => ({ org: t.org, project: t.project })), resolveOnDone: project.ops.sentry.resolveOnDone },
-      alertmanager: { namespaces: alertmanagerTargets(project).map((t) => t.namespace) },
+      // The legacy `ops.targets` opt-in has no evidence pilot; it is off there,
+      // exactly as it is for a role that does not list one (BB-419).
+      alertmanager: { namespaces: alertmanagerTargets(project).map((t) => t.namespace), evidence: [] },
       dependabot: explicit.length > 0 ? explicit : "all",
       pulls: [],
     },
@@ -563,14 +582,18 @@ export function roleWarnings(roles: RolesFile): string[] {
  * that is not in the project's repo set, and a role's Linear team key that is
  * not one of `linear.teams`. A project file's team key is checked by the
  * schema itself; this adds the repo case the schema cannot see (the repo set
- * comes from `repos.json`) and the role cases the schema never checks.
+ * comes from `repos.json`) and the role cases the schema never checks. The
+ * project's local prefix (BB-367) is the local filing target, so it needs no
+ * `linear.teams` entry.
  */
 export function filingTargetProblems(project: ProjectFile, roles: RolesFile | null, repos: readonly string[]): string[] {
   const out: string[] = [];
+  const prefix = project.localPrefix ?? DEFAULT_LOCAL_PREFIX;
   const repoProblem = (where: string, target: string) => {
     if (!repos.some((r) => r.toLowerCase() === target.toLowerCase())) out.push(`${where}: ${target} is not in repos.json, so a ticket filed there would never be stewarded`);
   };
   const teamProblem = (where: string, target: string) => {
+    if (target.toUpperCase() === prefix.toUpperCase()) return;
     if (!project.linear.teams.includes(target)) out.push(`${where}: ${target} is not one of linear.teams, so a ticket filed there would never be stewarded`);
   };
   const projectTarget = project.ops.team;

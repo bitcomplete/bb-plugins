@@ -49,6 +49,9 @@ export const NON_ACTION_CODES = [
   "merge-refused",
   "head-moved",
   "gate-not-met",
+  // BB-373: a gate-met draft pull request is not sent to GitHub; it merges
+  // once it is marked ready.
+  "pull-draft",
   // The owner's two named cases.
   "binding-ended-closed",
   "needs-decline-closed",
@@ -62,6 +65,30 @@ export type NonActionCode = (typeof NON_ACTION_CODES)[number];
 const codeSet = new Set<string>(NON_ACTION_CODES);
 /** Whether `value` is one of the closed reason codes. */
 export const isNonActionCode = (value: string): value is NonActionCode => codeSet.has(value);
+
+/**
+ * BB-415 (C8): the codes the per-source contributors own. A `compose.reasons`
+ * divergence is only meaningful for these: the reconcile-level codes
+ * (`nothing-to-do`, `worker-busy`, `config-unreadable`, `wait-slack-unsent`
+ * and the rest) are declined by branches no contributor wraps, so comparing
+ * them would make the surface never run clean. The underivable codes
+ * (`base-not-default`, `retarget-needed`, `head-moved`, `stay-ended`) are kept
+ * so a recorded decline of one still shows as a divergence.
+ */
+export const CONTRIBUTED_REASON_CODES: ReadonlySet<NonActionCode> = new Set([
+  "gate-not-met",
+  "pull-draft",
+  "pull-closed",
+  "base-not-default",
+  "head-moved",
+  "merge-held",
+  "retarget-needed",
+  "pull-foreign-owner",
+  "deferred",
+  "stay-ended",
+  "ending-in-progress",
+  "follow-through-ran-out",
+]);
 
 /**
  * The one-line text for each code. `detail` is an optional binding-specific
@@ -93,6 +120,7 @@ const NON_ACTION_TEXT: Record<NonActionCode, (detail: string | null, day: string
   "merge-refused": (d) => `GitHub refused the merge${d === null ? "" : ` of ${d}`}`,
   "head-moved": (d) => `The head moved between the look and the merge${d === null ? "" : ` of ${d}`}`,
   "gate-not-met": (d) => `The merge gate${d === null ? "" : ` for ${d}`} is not met`,
+  "pull-draft": (d) => `The pull request${d === null ? "" : ` ${d}`} is a draft; the plugin merges it once it is marked ready`,
   "binding-ended-closed": (d) => `Closed because the binding ended (${d ?? "ended"})`,
   "needs-decline-closed": (d) => `Closed the spec approval because the spec was declined${d === null ? "" : ` (${d})`}`,
   "wait-slack-unsent": (d) => `Ask on Slack sent nothing: the person was not found or Slack was unavailable${d === null ? "" : ` (${d})`}`,

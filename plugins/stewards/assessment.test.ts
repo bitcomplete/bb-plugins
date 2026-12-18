@@ -10,13 +10,13 @@ import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { ASSESSMENT_DIVERGENCE_MAX_AGE_MS, ASSESSMENT_DIVERGENCE_MAX_ROWS, assess, compare, ownPullEntities, waitOverdueMs, type AssessmentInput } from "./assessment.js";
 import { parsePlaybook, type Playbook } from "./config.js";
+import { composeAssessment } from "./contribution.js";
 import { comment, issue, parkedWorker, pull } from "./fixtures.js";
 import { approvalMarkerLine } from "./gate.js";
 import { formatDivergences } from "./server.js";
 import { MIGRATIONS, createStore, readyStateSchema, type StatusRecord } from "./store.js";
 import { LINEAR_TICKETS } from "./templates.js";
 import type { EntitySnapshot } from "./source-contract.js";
-import type { WakeSourceInput } from "./wake-source.js";
 
 const tickets: Playbook = (() => {
   const p = parsePlaybook(LINEAR_TICKETS, "linear-tickets");
@@ -32,7 +32,6 @@ const projectApprovalMarker = (id: string) => comment({ id, author: "trotterdyla
 // The owner's unsigned approval, as the Stewards page posts it (BB-279).
 const ownerUnsignedApproval = comment({ id: "oa", author: "jane", body: `Approved ${head} from the Stewards page`, signedBy: null, createdAt: "2026-10-14T17:00:00Z" });
 
-const noSources: WakeSourceInput = { hold: null, holdBehind: [], mergeBehind: [], holdStack: [], deployments: {}, runningWorkers: 0, openEscalations: 0, openNeeds: 0, pullRequestWatch: false };
 
 /** A gate-met own pull request (no-review, green) plus the reviewer marker. */
 const gateMetPull = (key: string, url: string) => pull({ key, url, comments: [noReviewMarker] }, { headSha: head, ...green });
@@ -54,7 +53,6 @@ const binding = (over: Partial<AssessmentInput["binding"]> = {}): AssessmentInpu
   hold: null,
   deployments: {},
   requeueUntil: null,
-  noWakeSource: false,
   status: null,
   createdAt: 1,
   advancedAt: 1,
@@ -72,7 +70,6 @@ function input(over: Partial<AssessmentInput> = {}): AssessmentInput {
     workers: [],
     escalations: [],
     needs: [],
-    sources: { ...noSources },
     playbook: tickets,
     currentSpecHash: "",
     now: 1_000_000,
@@ -83,8 +80,8 @@ function input(over: Partial<AssessmentInput> = {}): AssessmentInput {
 /**
  * BB-266: a gate-met own pull request, a parked `finished` worker, and (unless
  * `secondOpen` says the test is about its absence) a second open own pull
- * request. `sources` is the report path's, with no tracked source, so the
- * parked worker is not a wake source.
+ * request. The parked worker is the composed `parked-workers` resource, so
+ * `assess().liveness.live` is true exactly as the report path read it.
  */
 function bb266(secondOpen: boolean): AssessmentInput {
   const first = gateMetPull("acme/web#7", "https://github.com/acme/web/pull/7");
@@ -95,7 +92,6 @@ function bb266(secondOpen: boolean): AssessmentInput {
     ownPulls: own(...pulls),
     decisions: new Map(pulls.map((p) => [p.key.toLowerCase(), "user" as const])),
     workers: [parkedWorker({ result: "Waiting on the owner's approval of acme/web#7." })],
-    sources: { ...noSources },
   });
 }
 
@@ -110,9 +106,9 @@ describe("the shadow assessment: the worker state (BB-266)", () => {
   });
 
   // DIVERGENCE (BB-292 #1): workerInFlight counts the parked worker in flight,
-  // runningWorkerReason says nobody is mid-turn, and hasLiveWakeSource says no
-  // tracked source is live; the assessment names the one state `parked`.
-  it("records the parked-worker divergences: in-flight, not mid-turn, no live source", () => {
+  // runningWorkerReason says nobody is mid-turn; the assessment names the one
+  // state `parked`. BB-413 (C7) retired the live-source row.
+  it("records the parked-worker divergences: in-flight and not mid-turn", () => {
     const i = bb266(true);
     const a = assess(i);
     expect(a.liveness.idle).toBe(false); // the second open own PR is gate-unmet
@@ -120,7 +116,6 @@ describe("the shadow assessment: the worker state (BB-266)", () => {
     const by = new Map(d.map((x) => [x.surface, x]));
     expect(by.get("workerInFlight")).toMatchObject({ old: "in-flight", new: "parked" });
     expect(by.get("runningWorkerReason")).toMatchObject({ old: "not-mid-turn", new: "parked" });
-    expect(by.get("hasLiveWakeSource")).toMatchObject({ old: "no-live-source", new: "parked" });
     expect(by.has("idleInActiveStage")).toBe(false);
     // The log's inputs hold only ids, states and timestamps.
     expect(by.get("workerInFlight")!.inputs).toEqual({ binding: "b1", workers: 1, states: "finished" });
@@ -244,35 +239,23 @@ describe("the shadow assessment: the page refusal text (BB-292 #3)", () => {
   });
 });
 
-describe("the shadow assessment: the liveness (bb-plugins#294 and noWakeSource)", () => {
-  it("derives the stall from the rows on the bb-plugins#294 shape, agreeing with the report-time flag", () => {
+describe("the shadow assessment: the liveness (bb-plugins#294 and the free-text rule)", () => {
+  it("derives the stall from the rows on the bb-plugins#294 shape", () => {
     // #294: a `pr` binding's own open pull request with a free-text wait and no
-    // other source; the report path marks it noWakeSource, and the rows say the
-    // same thing.
+    // other source; the derivation marks it stalled.
     const entity = pull({ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" });
     const i = input({
-      binding: binding({ kind: "pr", status: status("the dompurify fix on main"), noWakeSource: true }),
+      binding: binding({ kind: "pr", status: status("the dompurify fix on main") }),
       observed: { entity, pulls: [] },
       ownPulls: own(entity),
-      sources: { ...noSources, pullRequestWatch: false },
     });
     const a = assess(i);
     expect(a.liveness.live).toBe(false);
     expect(a.liveness.stalled).toBe(true);
-    expect(a.liveness.reportedNoWakeSource).toBe(true);
-    // Agreement, so nothing is logged.
-    expect(compare(i, a).find((x) => x.surface === "noWakeSource")).toBeUndefined();
-  });
-
-  it("records a noWakeSource divergence when the report-time flag and the rows disagree", () => {
-    const i = input({ binding: binding({ noWakeSource: true, status: null }) });
-    const a = assess(i);
-    expect(a.liveness.stalled).toBe(false);
-    expect(compare(i, a).find((x) => x.surface === "noWakeSource")).toMatchObject({ old: "no-wake-source", new: "source-or-no-wait" });
   });
 
   it("does not call a dated wait a stall", () => {
-    const i = input({ binding: binding({ status: status("the vendor's reply"), requeueUntil: 2_000_000, noWakeSource: false }) });
+    const i = input({ binding: binding({ status: status("the vendor's reply"), requeueUntil: 2_000_000 }) });
     const a = assess(i);
     expect(a.liveness.stalled).toBe(false);
   });
@@ -282,6 +265,142 @@ describe("the shadow assessment: the liveness (bb-plugins#294 and noWakeSource)"
     const other = pull({ key: "acme/web#9", url: "https://github.com/acme/web/pull/9" });
     const entities = ownPullEntities({ entity: issue(), pulls: [mine, other] }, own(mine));
     expect(entities.map((e) => e.key)).toEqual(["acme/web#7"]);
+  });
+});
+
+// BB-412 (C6): the composed resources and holds. Each old side is derived from
+// the raw rows, never from `composed.resources`/`composed.holds`, so a
+// hand-built composed answer that differs records a real divergence.
+describe("the composed resources and holds divergences (BB-412, C6)", () => {
+  it("records a compose.resources row when the composer has a resource the rows do not", () => {
+    const i = input();
+    const composed = composeAssessment(i);
+    const extra = { ...composed, resources: [...composed.resources, { source: "github" as const, id: "linked-pull:acme/web#99", active: true, subject: null }] };
+    const rows = compare(i, assess(i), extra).filter((d) => d.surface === "compose.resources");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.old).not.toContain("linked-pull:acme/web#99");
+    expect(rows[0]!.new).toContain("linked-pull:acme/web#99:true");
+    expect(rows[0]!.inputs).toMatchObject({ binding: "b1", linkedPulls: 0 });
+  });
+
+  it("records a compose.resources row when a resource the rows have is missing", () => {
+    const i = input();
+    const composed = composeAssessment(i);
+    const missing = { ...composed, resources: composed.resources.filter((r) => r.id !== "escalations") };
+    const rows = compare(i, assess(i), missing).filter((d) => d.surface === "compose.resources");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.old).toContain("escalations:false");
+    expect(rows[0]!.new).not.toContain("escalations:false");
+    expect(rows[0]!.inputs).toMatchObject({ binding: "b1" });
+  });
+
+  it("records a compose.holds row when a hold disagrees", () => {
+    const i = input({ binding: binding({ mergeBehind: ["ENG-13"] }) });
+    const composed = composeAssessment(i);
+    const flipped = { ...composed, holds: composed.holds.map((h) => (h.id === "merge-behind" ? { ...h, held: false } : h)) };
+    const rows = compare(i, assess(i), flipped).filter((d) => d.surface === "compose.holds");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.old).toContain("merge-behind:true");
+    expect(rows[0]!.new).toContain("merge-behind:false");
+    // The inputs hold the ids and booleans, never the composer's output.
+    expect(rows[0]!.inputs).toMatchObject({ binding: "b1", mergeBehind: "ENG-13" });
+  });
+
+  it("names the intended difference: a linked pull no worker reported is a linked-pull resource but not idle-blocking", () => {
+    const linked = secondOpenPull("acme/web#8", "https://github.com/acme/web/pull/8");
+    const i = input({
+      binding: binding({ stage: "build", phase: "In Progress" }),
+      observed: { entity: issue({ state: "In Progress" }), pulls: [linked] },
+      ownPulls: new Set<string>(),
+      gatePulls: new Set([linked.key.toLowerCase()]),
+      decisions: new Map([[linked.key.toLowerCase(), "user"]]),
+      workers: [parkedWorker()],
+    });
+    const composed = composeAssessment(i);
+    expect(composed.resources).toEqual(expect.arrayContaining([expect.objectContaining({ id: "linked-pull:acme/web#8", active: true })]));
+    // The linked pull is not an own pull and the parked worker is not running,
+    // so neither suppresses the idle wake, and there is no divergence.
+    expect(composed.liveness.idle).toBe(true);
+    expect(compare(i, assess(i), composed).filter((d) => d.surface !== "compose.reasons" && d.surface.startsWith("compose."))).toEqual([]);
+  });
+});
+
+// BB-415 (C8): the composed reasons divergence. The old side is the codes this
+// look declined, filtered to the codes a contributor owns; a mismatch records,
+// a match records nothing. The binding's whole non-action history is not read.
+describe("the composed reasons divergence (BB-415, C8)", () => {
+  it("records a compose.reasons row when the look's owned declined codes and the composed codes differ", () => {
+    const i = input();
+    const rows = compare(i, assess(i), composeAssessment(i), new Set(["base-not-default"])).filter((d) => d.surface === "compose.reasons");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ surface: "compose.reasons", old: "base-not-default", new: "", inputs: { binding: "b1", recorded: 1, composed: 0 } });
+  });
+
+  it("records nothing when the look's owned declined codes and the composed codes match", () => {
+    const second = secondOpenPull("acme/web#8", "https://github.com/acme/web/pull/8");
+    const i = input({
+      observed: { entity: issue({ state: "In Progress" }), pulls: [second] },
+      ownPulls: own(second),
+      decisions: new Map([[second.key.toLowerCase(), "user"]]),
+    });
+    expect(compare(i, assess(i), composeAssessment(i), new Set(["gate-not-met"])).filter((d) => d.surface === "compose.reasons")).toEqual([]);
+  });
+
+  it("ignores a stale recorded code from an earlier look", () => {
+    // The binding's non-action history says `gate-not-met`, but this look
+    // declined nothing and composed nothing, so no row records. The store's
+    // merge never removes a code, so reading the history would make the surface
+    // diverge for the rest of the binding's life.
+    const stale = { ...binding(), nonActions: { "gate-not-met": { date: "2026-11-26", text: "x" } } } as AssessmentInput["binding"];
+    const i = input({ binding: stale });
+    expect(compare(i, assess(i), composeAssessment(i), new Set()).filter((d) => d.surface === "compose.reasons")).toEqual([]);
+  });
+
+  // BB-416: `pullContributions` emits one `pull-foreign-owner` per observed
+  // foreign pull (the detail names the pull), while the recorded side is a
+  // `Set` of codes. Keying the comparison by code, not by occurrence, keeps a
+  // binding with several foreign pulls from reading as recorded 1 vs composed
+  // N for the rest of its life.
+  it("records nothing when several foreign-owner pulls compose one code the look declined once", () => {
+    const foreign = [
+      pull({ key: "acme/web#21", url: "https://github.com/acme/web/pull/21" }),
+      pull({ key: "acme/web#22", url: "https://github.com/acme/web/pull/22" }),
+      pull({ key: "acme/web#23", url: "https://github.com/acme/web/pull/23" }),
+    ];
+    const i = input({ observed: { entity: issue({ state: "In Progress" }), pulls: foreign } });
+    // The per-pull reasons stay: the composer still emits one per pull, and the
+    // detail names the pull, not just the code.
+    const composed = composeAssessment(i).reasons.filter((r) => r.code === "pull-foreign-owner");
+    expect(composed).toHaveLength(3);
+    expect(composed.map((r) => r.detail)).toEqual(["acme/web#21", "acme/web#22", "acme/web#23"]);
+    // The comparison keys the distinct code set, so one recorded code matches.
+    expect(compare(i, assess(i), composeAssessment(i), new Set(["pull-foreign-owner"])).filter((d) => d.surface === "compose.reasons")).toEqual([]);
+  });
+
+  it("still records a compose.reasons row when the distinct code sets differ", () => {
+    const foreign = [
+      pull({ key: "acme/web#21", url: "https://github.com/acme/web/pull/21" }),
+      pull({ key: "acme/web#22", url: "https://github.com/acme/web/pull/22" }),
+    ];
+    const i = input({ observed: { entity: issue({ state: "In Progress" }), pulls: foreign } });
+    const rows = compare(i, assess(i), composeAssessment(i), new Set(["pull-foreign-owner", "base-not-default"])).filter((d) => d.surface === "compose.reasons");
+    expect(rows).toHaveLength(1);
+    // `recorded` and `composed` count distinct codes, not occurrences.
+    expect(rows[0]).toMatchObject({ surface: "compose.reasons", old: "base-not-default,pull-foreign-owner", new: "pull-foreign-owner", inputs: { binding: "b1", recorded: 2, composed: 1 } });
+  });
+
+  it("ignores a reconcile-level code no contributor owns", () => {
+    const i = input();
+    expect(compare(i, assess(i), composeAssessment(i), new Set(["nothing-to-do", "worker-busy"])).filter((d) => d.surface === "compose.reasons")).toEqual([]);
+  });
+
+  it("yields a composed deferred to the look's nothing-to-do or worker-busy decline", () => {
+    const held = input({ binding: binding({ hold: "a freeze" }) });
+    expect(composeAssessment(held).reasons).toEqual([{ source: "local", code: "deferred", detail: "a freeze", at: 1_000_000 }]);
+    expect(compare(held, assess(held), composeAssessment(held), new Set(["nothing-to-do"])).filter((d) => d.surface === "compose.reasons")).toEqual([]);
+    expect(compare(held, assess(held), composeAssessment(held), new Set(["worker-busy"])).filter((d) => d.surface === "compose.reasons")).toEqual([]);
+    // The look actually deferred: both sides agree.
+    expect(compare(held, assess(held), composeAssessment(held), new Set(["deferred"])).filter((d) => d.surface === "compose.reasons")).toEqual([]);
   });
 });
 
@@ -339,8 +458,8 @@ describe("the divergence store", () => {
 });
 
 // BB-333 (criterion 4 of BB-291): the typed-wait shadow derivation. `waitLive`
-// is resolved from the stored kind on every reconcile, never from the
-// report-time flag; a typed wait is judged by its own kind, a no-kind report
+// is resolved from the stored kind on every reconcile, never from the stored
+// flag; a typed wait is judged by its own kind, a no-kind report
 // keeps the free-text rule exactly.
 describe("the shadow assessment: the typed wait (BB-333)", () => {
   const openPull = (key: string, pullOver: Partial<NonNullable<EntitySnapshot["pull"]>> = {}) => {
@@ -358,10 +477,14 @@ describe("the shadow assessment: the typed wait (BB-333)", () => {
     expect(a.liveness.idle).toBe(false);
   });
 
-  it("derives a stalled external wait even when an unrelated source is live", () => {
-    const a = assess(withWait({ kind: "external", ref: "the vendor" }, { sources: { ...noSources, pullRequestWatch: true } }));
+  // BB-389: the typed wait may add liveness but never removes it. An external
+  // (or otherwise non-live) wait beside a live structured source is not stalled.
+  it("does not stall a non-live external wait while a structured source is live", () => {
+    const pr = openPull("acme/web#7");
+    const a = assess(withWait({ kind: "external", ref: "the vendor" }, { observed: { entity: issue({ state: "In Progress" }), pulls: [pr] }, ownPulls: own(pr), gatePulls: own(pr), decisions: new Map([[pr.key.toLowerCase(), "user" as const]]) }));
     expect(a.liveness.waitLive).toBe(false);
-    expect(a.liveness.stalled).toBe(true);
+    expect(a.liveness.live).toBe(true);
+    expect(a.liveness.stalled).toBe(false);
   });
 
   it("derives a review wait live only until the review is given", () => {
@@ -378,10 +501,14 @@ describe("the shadow assessment: the typed wait (BB-333)", () => {
     expect(a.liveness.waitLive).toBe(true);
   });
 
-  it("derives a worker wait live only while the worker runs", () => {
+  it("derives a worker wait live while the worker runs or is parked", () => {
     const running = assess(withWait({ kind: "worker", ref: "thr_w1" }, { workers: [{ threadId: "thr_w1", status: "running" } as never] }));
     expect(running.liveness.waitLive).toBe(true);
-    const finished = assess(withWait({ kind: "worker", ref: "thr_w1" }, { workers: [parkedWorker({ threadId: "thr_w1" })] }));
+    // BB-389: a parked worker is still waiting, so the wait is live.
+    const parked = assess(withWait({ kind: "worker", ref: "thr_w1" }, { workers: [parkedWorker({ threadId: "thr_w1" })] }));
+    expect(parked.liveness.waitLive).toBe(true);
+    // A plainly finished worker (no park) is over, so the wait is not live.
+    const finished = assess(withWait({ kind: "worker", ref: "thr_w1" }, { workers: [parkedWorker({ threadId: "thr_w1", parkedWaitingOn: null })] }));
     expect(finished.liveness.waitLive).toBe(false);
   });
 
@@ -413,10 +540,10 @@ describe("the shadow assessment: the typed wait (BB-333)", () => {
   });
 
   it("keeps the free-text rule exactly for a report with no typed wait", () => {
-    const stalled = assess(input({ binding: binding({ status: status("the vendor"), noWakeSource: false }) }));
+    const stalled = assess(input({ binding: binding({ status: status("the vendor") }) }));
     expect(stalled.liveness.waitLive).toBeNull();
     expect(stalled.liveness.stalled).toBe(true);
-    const dated = assess(input({ binding: binding({ status: status("the vendor"), requeueUntil: 2_000_000, noWakeSource: false }) }));
+    const dated = assess(input({ binding: binding({ status: status("the vendor"), requeueUntil: 2_000_000 }) }));
     expect(dated.liveness.stalled).toBe(false);
   });
 
@@ -429,6 +556,59 @@ describe("the shadow assessment: the typed wait (BB-333)", () => {
     expect(a.liveness.idle).toBe(false);
     // The parked-worker surface still compares the consumer's idle.
     expect(compare(i, a).find((x) => x.surface === "idleInActiveStage")).toMatchObject({ old: "idle", new: "parked" });
+  });
+});
+
+// BB-389: a typed wait may add liveness but never removes it. Each row is one
+// healthy wait from the ticket's table that read `waiting, no wake source`
+// because a non-live typed wait (or a parked worker) overrode the live source.
+// The ticket's five rows all have a typed `external` wait or none at all.
+describe("BB-389: a live structured source is never overridden by a typed wait", () => {
+  const external: NonNullable<AssessmentInput["binding"]["wait"]> = { kind: "external", ref: "thr_vyvrsvpt9r" };
+  const withWait = (over: Partial<AssessmentInput>) => assess(input({ binding: binding({ wait: external }), ...over }));
+
+  it("row 1: an open schedule escalation is live with an external wait", () => {
+    const a = withWait({ escalations: [{ status: "open", route: "project" } as never] });
+    expect(a.liveness.waitLive).toBe(false);
+    expect(a.liveness.live).toBe(true);
+    expect(a.liveness.stalled).toBe(false);
+  });
+
+  it("row 2: a parked worker is live with an external wait", () => {
+    const a = withWait({ workers: [parkedWorker()] });
+    expect(a.liveness.live).toBe(true);
+    expect(a.liveness.stalled).toBe(false);
+  });
+
+  const watchedPull = (): Partial<AssessmentInput> => {
+    const pr = pull({ key: "acme/web#7", url: "https://github.com/acme/web/pull/7", state: "open" });
+    return { observed: { entity: issue({ state: "In Progress" }), pulls: [pr] }, ownPulls: own(pr), gatePulls: own(pr), decisions: new Map([[pr.key.toLowerCase(), "user" as const]]) };
+  };
+
+  it("row 3: a pull-request watch is live with an external wait (checks on the PR)", () => {
+    const a = withWait(watchedPull());
+    expect(a.liveness.stalled).toBe(false);
+  });
+
+  it("row 4: the reviewer's pull-request watch is live with an external wait (a stored reviewer thread)", () => {
+    const a = withWait(watchedPull());
+    expect(a.liveness.stalled).toBe(false);
+  });
+
+  it("row 5: an open approval escalation and approve-pr need are live with an external wait", () => {
+    const a = withWait({ escalations: [{ status: "open", route: "project" } as never], needs: [{} as never] });
+    expect(a.liveness.stalled).toBe(false);
+  });
+
+  // The BB-154 true positive is unchanged: a free-text or `external` wait with
+  // no live source still flags.
+  it("still flags a non-live external wait with no structured source", () => {
+    const a = withWait({});
+    expect(a.liveness.waitLive).toBe(false);
+    expect(a.liveness.live).toBe(false);
+    expect(a.liveness.stalled).toBe(true);
+    const freeText = assess(input({ binding: binding({ status: status("the vendor") }) }));
+    expect(freeText.liveness.stalled).toBe(true);
   });
 });
 
@@ -509,91 +689,24 @@ describe("the typed-wait divergence store (BB-333)", () => {
     for (const sql of MIGRATIONS) db.exec(sql);
     let now = 1_000;
     const s = createStore(db, () => now);
-    return { s, advance: (ms: number) => (now += ms) };
+    // BB-414 removed the state table's writer with the retired column, so the
+    // test seeds the frozen history directly.
+    const seed = (bindingId: string, derived: boolean, reported: boolean, at: number): void => {
+      db.prepare("INSERT INTO wait_divergence_state (binding_id, derived, reported, at) VALUES (?, ?, ?, ?) ON CONFLICT (binding_id) DO UPDATE SET derived = excluded.derived, reported = excluded.reported, at = excluded.at").run(bindingId, derived ? 1 : 0, reported ? 1 : 0, at);
+    };
+    return { s, seed, advance: (ms: number) => (now += ms) };
   }
 
-  it("writes a noWakeSource row only when the disagreement starts", () => {
-    const { s } = store();
-    // The first observation disagrees: a start row.
-    expect(s.recordWaitDivergence({ bindingId: "b1", derived: true, reported: false, waitKind: "external", waitLive: false, inputs: {} }, 1_000)).toBe(true);
-    // The same disagreement again: no new row, but the open row is kept fresh.
-    expect(s.recordWaitDivergence({ bindingId: "b1", derived: true, reported: false, waitKind: "external", waitLive: false, inputs: {} }, 2_000)).toBe(false);
-    let rows = s.divergences({ bindingId: "b1" });
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ old: "source-or-no-wait", new: "no-wake-source", firstSeenAt: 1_000, lastSeenAt: 2_000, count: 1 });
-    expect(rows[0]!.inputs).toMatchObject({ transition: "ongoing" });
-    // It stops disagreeing: noted on the same row, never a row of its own.
-    expect(s.recordWaitDivergence({ bindingId: "b1", derived: false, reported: false, waitKind: null, waitLive: false, inputs: {} }, 3_000)).toBe(false);
-    rows = s.divergences({ bindingId: "b1" });
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.inputs).toMatchObject({ transition: "stop" });
-    // It starts again: the same (old, new) row bumps its count rather than adding a row.
-    expect(s.recordWaitDivergence({ bindingId: "b1", derived: true, reported: false, waitKind: "external", waitLive: false, inputs: {} }, 4_000)).toBe(true);
-    rows = s.divergences({ bindingId: "b1" });
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.count).toBe(2);
-    // The surface filter still reads it as `noWakeSource`.
-    expect(s.divergences({ surface: "noWakeSource" })).toHaveLength(1);
-    // A first observation that agrees is a baseline, not a transition.
-    expect(s.recordWaitDivergence({ bindingId: "b2", derived: false, reported: false, waitKind: null, waitLive: false, inputs: {} }, 5_000)).toBe(false);
-    expect(s.divergences({ bindingId: "b2" })).toHaveLength(0);
-  });
-
-  it("keeps a stopped row's own wait kind and liveness, only flipping its transition", () => {
-    const { s } = store();
-    // A worker disagreement: the worker was between turns, so the typed
-    // derivation stalled while the report-time flag said live.
-    s.recordWaitDivergence({ bindingId: "b1", derived: true, reported: false, waitKind: "worker", waitLive: false, inputs: { hasWait: false } }, 1_000);
-    // It stops disagreeing while the current fields say the worker is running
-    // (waitLive true). The stopped row must keep the disagreement's own
-    // `waitKind`/`waitLive`, never the current ones, or it reads as a live
-    // worker stalling.
-    s.recordWaitDivergence({ bindingId: "b1", derived: false, reported: false, waitKind: "worker", waitLive: true, inputs: { hasWait: true } }, 2_000);
-    const rows = s.divergences({ bindingId: "b1" });
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.inputs).toMatchObject({ waitKind: "worker", waitLive: false, hasWait: false, transition: "stop" });
-  });
-
-  it("keeps the two directions' rows apart and treats a flip as a stop plus a start", () => {
-    const { s } = store();
-    // start A, stop A, start B, ongoing B.
-    expect(s.recordWaitDivergence({ bindingId: "b1", derived: true, reported: false, waitKind: "external", waitLive: false, inputs: {} }, 1_000)).toBe(true);
-    expect(s.recordWaitDivergence({ bindingId: "b1", derived: false, reported: false, waitKind: null, waitLive: false, inputs: {} }, 2_000)).toBe(false);
-    expect(s.recordWaitDivergence({ bindingId: "b1", derived: false, reported: true, waitKind: "pull", waitLive: true, inputs: {} }, 3_000)).toBe(true);
-    expect(s.recordWaitDivergence({ bindingId: "b1", derived: false, reported: true, waitKind: "pull", waitLive: true, inputs: {} }, 4_000)).toBe(false);
-    let rows = s.divergences({ bindingId: "b1" });
-    expect(rows).toHaveLength(2);
-    const a = rows.find((r) => r.new === "no-wake-source")!;
-    const b = rows.find((r) => r.old === "no-wake-source")!;
-    // The stop touched A, and ongoing B did not touch A again.
-    expect(a.inputs).toMatchObject({ transition: "stop" });
-    expect(a.lastSeenAt).toBe(2_000);
-    expect(b.inputs).toMatchObject({ transition: "ongoing" });
-    expect(b.lastSeenAt).toBe(4_000);
-    // A flip B → A is a stop on B plus a start on A (bumping A's count).
-    expect(s.recordWaitDivergence({ bindingId: "b1", derived: true, reported: false, waitKind: "external", waitLive: false, inputs: {} }, 5_000)).toBe(true);
-    rows = s.divergences({ bindingId: "b1" });
-    expect(rows).toHaveLength(2);
-    expect(rows.find((r) => r.new === "no-wake-source")!.count).toBe(2);
-    expect(rows.find((r) => r.old === "no-wake-source")!.inputs).toMatchObject({ transition: "stop" });
-  });
-
-  it("reads the state table for the wait-divergences command, joining the log", () => {
-    const { s } = store();
-    // A start, then a flip to the other direction: the state points at the
-    // second row, so the reader must prefer the active direction, not the
-    // newest row by time (both were touched at the flip).
-    s.recordWaitDivergence({ bindingId: "b1", derived: true, reported: false, waitKind: "external", waitLive: false, inputs: {} }, 1_000);
-    s.recordWaitDivergence({ bindingId: "b1", derived: false, reported: true, waitKind: "pull", waitLive: true, inputs: {} }, 2_000);
-    // A first observation that agrees: a state row with no divergence row.
-    s.recordWaitDivergence({ bindingId: "b2", derived: false, reported: false, waitKind: null, waitLive: false, inputs: {} }, 3_000);
+  it("reads the frozen state table for the wait-divergences command", () => {
+    const { s, seed } = store();
+    seed("b1", true, false, 1_000);
+    seed("b2", false, false, 3_000);
     const rows = s.waitDivergences();
     expect(rows).toHaveLength(2);
-    expect(rows.find((r) => r.bindingId === "b1")).toEqual({ bindingId: "b1", derived: false, reported: true, kind: "pull", firstSeenAt: 2_000, lastSeenAt: 2_000, count: 1, at: 2_000 });
-    expect(rows.find((r) => r.bindingId === "b2")).toEqual({ bindingId: "b2", derived: false, reported: false, kind: null, firstSeenAt: null, lastSeenAt: null, count: 0, at: 3_000 });
-    // A stopped divergence keeps its most recent row for the seen window, and
-    // that row keeps the wait kind it disagreed about, not the current one.
-    s.recordWaitDivergence({ bindingId: "b1", derived: false, reported: false, waitKind: null, waitLive: false, inputs: {} }, 4_000);
-    expect(s.waitDivergences({ bindingId: "b1" })).toEqual([{ bindingId: "b1", derived: false, reported: false, kind: "pull", firstSeenAt: 2_000, lastSeenAt: 4_000, count: 1, at: 4_000 }]);
+    expect(rows.find((r) => r.bindingId === "b1")).toEqual({ bindingId: "b1", derived: true, reported: false, at: 1_000 });
+    expect(rows.find((r) => r.bindingId === "b2")).toEqual({ bindingId: "b2", derived: false, reported: false, at: 3_000 });
+    // A later state is the table's last word; the reader has no log to join.
+    seed("b1", false, false, 4_000);
+    expect(s.waitDivergences({ bindingId: "b1" })).toEqual([{ bindingId: "b1", derived: false, reported: false, at: 4_000 }]);
   });
 });

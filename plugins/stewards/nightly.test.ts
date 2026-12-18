@@ -5,6 +5,7 @@ import { MIGRATIONS, createStore } from "./store.js";
 import { formatRecords, type DigestRecords } from "./wake.js";
 import type { BacklogLook } from "./ops.js";
 import type { BacklogIssue } from "./source-contract.js";
+import type { BacklogWrite } from "./backlog-triage.js";
 
 const NY = { at: "01:00", until: "02:45", timezone: "America/New_York" };
 // 2026-10-14 05:30Z is 01:30 in New York (EDT, UTC-4).
@@ -56,11 +57,16 @@ describe("briefing", () => {
     const held = binding("ENG-2");
     store.patch(held.id, { hold: "Waiting on ENG-1" });
     const noWake = binding("ENG-3");
-    store.patch(noWake.id, { noWakeSource: true });
+    // BB-414: the stall is derived, so a free-text wait with no live source is what the briefing reads.
+    store.patch(noWake.id, { status: { phase: "Todo", summary: "Waiting.", nextAction: "Wait", actor: "steward", waitingOn: "the vendor's reply", requeueAfterMs: null, conditions: [], resources: { workers: [], pullRequests: [], children: [] }, at: SINCE + 5 } });
     const dated = binding("ENG-4");
     store.patch(dated.id, { requeueUntil: SINCE + 86_400_000 });
     const ended = binding("ENG-5");
     store.patch(ended.id, { endedAt: SINCE + 20, endReason: "merged" });
+    // BB-406: an initiative the reconcile marked idle, and one that is not.
+    const idleInit = binding("ENG-6");
+    store.patch(idleInit.id, { idleInitiativeSince: SINCE - 3_600_000 });
+    const notIdle = binding("ENG-7");
 
     const userEsc = store.escalate({ bindingId: moved.id, kind: "decision", question: "Ship it?", meanwhile: "Wait.", route: "user", recommendation: null, projectId: "p1" });
     const projectEsc = store.escalate({ bindingId: moved.id, kind: "decision", question: "Which model?", meanwhile: "Wait.", route: "project", recommendation: null, projectId: "p1" });
@@ -72,7 +78,7 @@ describe("briefing", () => {
     const question = store.ask({ projectId: "p1", bindingId: moved.id, escalationId: null, question: "File an a11y ticket?", context: null });
     store.answer(question.id, "Yes.", "user");
     store.patchProject("p1", { digest: "Old digest.", digestAt: SINCE - 1000 });
-    return { store, now, moved, held, noWake, dated, ended, userEsc, projectEsc, stuckEsc, stallEsc, need, assumption, question };
+    return { store, now, moved, held, noWake, dated, ended, idleInit, notIdle, userEsc, projectEsc, stuckEsc, stallEsc, need, assumption, question };
   }
 
   it("reads the four sections the stand-up ranks, since the given moment", () => {
@@ -86,8 +92,9 @@ describe("briefing", () => {
     expect(b.stuck.stuck.map((x) => x.escalation.id)).toEqual([f.stuckEsc.id]);
     expect(b.stuck.stall.map((x) => x.escalation.id)).toEqual([f.stallEsc.id]);
     expect(b.stuck.held.map((x) => x.id)).toEqual([f.held.id]);
-    expect(b.stuck.noWakeSource.map((x) => x.id)).toEqual([f.noWake.id]);
+    expect(b.stuck.stalled.map((x) => x.id)).toEqual([f.noWake.id]);
     expect(b.stuck.datedWaits.map((x) => x.id)).toEqual([f.dated.id]);
+    expect((b.stuck.idle ?? []).map((x) => x.id)).toEqual([f.idleInit.id]);
     expect(b.done.moved.map((x) => x.id)).toEqual([f.moved.id]);
     expect(b.done.ended.map((x) => x.id)).toEqual([f.ended.id]);
     expect(b.done.answered.map((x) => x.id)).toEqual([f.question.id]);
@@ -103,7 +110,7 @@ describe("briefing", () => {
     expect(scoped.escalations.map((x) => x.escalation.id)).toEqual([f.projectEsc.id]);
     expect(scoped.stuck.stuck).toEqual([]);
     expect(scoped.stuck.held).toEqual([]);
-    expect(scoped.stuck.noWakeSource).toEqual([]);
+    expect(scoped.stuck.stalled).toEqual([]);
     expect(scoped.stuck.datedWaits).toEqual([]);
     expect(scoped.decisions.needs.every((x) => x.binding.id === f.moved.id)).toBe(true);
     // The "since the last stand-up" sweep and the other bindings are not in it.
@@ -129,10 +136,11 @@ describe("briefing", () => {
       needs: [{ need: f.store.need(f.need.id)!, binding: f.store.binding(f.moved.id)! }, { need: f.store.need(f.userEsc.id)!, binding: f.store.binding(f.moved.id)! }],
       assumptions: [{ assumption: f.store.assumption(f.assumption.id)!, binding: null }],
       stuck: [{ escalation: f.store.escalation(f.stuckEsc.id)!, from: f.store.binding(f.held.id)! }],
-      noWakeSource: [f.store.binding(f.noWake.id)!],
+      stalled: [f.store.binding(f.noWake.id)!],
       stall: [{ escalation: f.store.escalation(f.stallEsc.id)!, from: f.store.binding(f.noWake.id)! }],
       datedWaits: [f.store.binding(f.dated.id)!],
       held: [f.store.binding(f.held.id)!],
+      idle: [f.store.binding(f.idleInit.id)!],
       nonActions: [],
     });
     // `formatRecords` is untouched, so rendering the extracted record is the
@@ -229,7 +237,7 @@ describe("the backlog report (BB-334)", () => {
     ...over,
   });
   const look = (issues: BacklogIssue[], over: Partial<BacklogLook> = {}): BacklogLook => ({ at: NOW, target: "backlog/BB", team: "BB", error: null, issues, unsupported: false, truncated: false, ...over });
-  const emptyRecords = (backlog: DigestRecords["backlog"]): DigestRecords => ({ previous: null, since: NOW, moved: [], ended: [], answered: [], withUser: [], stuck: [], noWakeSource: [], stall: [], held: [], backlog });
+  const emptyRecords = (backlog: DigestRecords["backlog"]): DigestRecords => ({ previous: null, since: NOW, moved: [], ended: [], answered: [], withUser: [], stuck: [], stalled: [], stall: [], held: [], backlog });
 
   it("counts size, age buckets and inflow/outflow against the previous digest's snapshot", () => {
     const issues = [
@@ -300,6 +308,31 @@ describe("the backlog report (BB-334)", () => {
     expect(withBacklog).toContain("- Proposed next: BB-1 (no priority, 13d old)");
     expect(formatRecords(emptyRecords([]), []).join("\n")).not.toContain("### Backlog");
     expect(formatRecords(emptyRecords(undefined), []).join("\n")).not.toContain("### Backlog");
+  });
+
+  it("lists each promotion and collapses repeated refusals by their unchanged reason (BB-385)", () => {
+    const writes: BacklogWrite[] = [
+      { id: "w1", projectId: "p1", team: "BB", issueId: "uuid-1", issueKey: "BB-1", at: NOW, outcome: "accepted", kind: "promote", detail: {}, reason: null },
+      { id: "w2", projectId: "p1", team: "BB", issueId: "", issueKey: "", at: NOW, outcome: "refused", kind: "promote", detail: {}, reason: "WIP full" },
+      { id: "w3", projectId: "p1", team: "BB", issueId: "", issueKey: "", at: NOW, outcome: "refused", kind: "promote", detail: {}, reason: "WIP full" },
+      { id: "w4", projectId: "p1", team: "BB", issueId: "", issueKey: "", at: NOW, outcome: "refused", kind: "promote", detail: {}, reason: "no eligible candidate" },
+      { id: "w5", projectId: "p1", team: "BB", issueId: "uuid-2", issueKey: "BB-2", at: NOW, outcome: "accepted", kind: "promote", detail: {}, reason: null },
+      // A triage write is still one Writes line, and is not a promotion.
+      { id: "w6", projectId: "p1", team: "BB", issueId: "uuid-3", issueKey: "BB-3", at: NOW, outcome: "accepted", kind: "label", detail: {}, reason: null },
+    ];
+    const report = backlogDigest(look([issue({ title: "Fix login" })]), null, { staleDays: 14, writes }, NOW);
+    expect(report.promotions.map((p) => p.issueKey)).toEqual(["BB-1", "BB-2"]);
+    expect(report.writes.map((w) => `${w.issueKey} ${w.kind}`)).toEqual(["BB-3 label"]);
+    expect(report.refusals).toBe(3);
+    expect(report.refusalReasons).toEqual([
+      { reason: "WIP full", count: 2 },
+      { reason: "no eligible candidate", count: 1 },
+    ]);
+    const text = formatRecords(emptyRecords([report]), []).join("\n");
+    expect(text).toContain("  - Writes: BB-3 label");
+    expect(text).toContain("  - Promoted: BB-1");
+    expect(text).toContain("  - Promoted: BB-2");
+    expect(text).toContain("  - Refused: WIP full (2); no eligible candidate (1)");
   });
 
   it("shows a failed read as one problem line, never an empty backlog", () => {

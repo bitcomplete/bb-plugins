@@ -397,6 +397,14 @@ describe("the declining branches record their reason (BB-335)", () => {
     written(t, b, "gate-not-met");
   });
 
+  it("pull-draft: the gate-met pull request is a draft", async () => {
+    const t = await setup();
+    const b = await gateMetTicket(t, { draft: true });
+    await t.ring("linear", "uuid-12");
+    await t.flush();
+    written(t, b, "pull-draft");
+  });
+
   it("binding-ended-closed: an ending closes an open item", async () => {
     const t = await setup();
     t.entities.set("uuid-12", issue({ state: "Done", stateType: "completed" }));
@@ -446,9 +454,58 @@ describe("the declining branches record their reason (BB-335)", () => {
       "config-unreadable", "project-disabled", "no-playbook", "entity-unreadable", "entity-gone", "stay-ended", "other-binding-open",
       "ending-in-progress", "follow-through-ran-out", "nothing-to-do", "deferred", "worker-busy", "pull-foreign-owner", "pull-closed",
       "merge-held", "retarget-needed", "merge-steward-filed", "worker-running", "merge-paused", "parked-owns-another", "base-not-default",
-      "merge-refused", "head-moved", "gate-not-met", "binding-ended-closed", "needs-decline-closed", "wait-slack-unsent",
+      "merge-refused", "head-moved", "gate-not-met", "pull-draft", "binding-ended-closed", "needs-decline-closed", "wait-slack-unsent",
     ];
     expect([...tested].sort()).toEqual([...NON_ACTION_CODES].sort());
+  });
+});
+
+// BB-415 (C8): the `compose.reasons` shadow, wired through the reconcile. The
+// old side is the look's declines filtered to the contributor-owned codes; a
+// stale history or a reconcile-level decline records nothing.
+describe("the compose.reasons divergence (BB-415)", () => {
+  it("records a row for an owned decline the composer cannot derive", async () => {
+    const t = await setup();
+    const b = await gateMetTicket(t, { base: "release" });
+    await t.ring("linear", "uuid-12");
+    await t.flush();
+    const rows = t.hooks.store.divergences({ bindingId: b.id, surface: "compose.reasons" });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ surface: "compose.reasons", old: "base-not-default", new: "" });
+  });
+
+  it("records nothing for a reconcile-level decline no contributor owns", async () => {
+    const t = await setup();
+    t.threads.set("thr_steward", { status: "idle", archivedAt: null });
+    t.entities.set("uuid-12", issue());
+    const b = create(t);
+    t.hooks.store.patch(b.id, { threadId: "thr_steward" });
+    await t.hooks.reconcilePass("p1");
+    await t.flush();
+    expect(t.hooks.store.divergences({ bindingId: b.id, surface: "compose.reasons" })).toEqual([]);
+  });
+
+  it("records nothing for a held binding with nothing changed", async () => {
+    const t = await setup();
+    t.threads.set("thr_steward", { status: "idle", archivedAt: null });
+    t.entities.set("uuid-12", issue());
+    const b = create(t);
+    t.hooks.store.patch(b.id, { threadId: "thr_steward", hold: "a freeze" });
+    await t.hooks.reconcilePass("p1");
+    await t.flush();
+    written(t, b, "nothing-to-do");
+    expect(t.hooks.store.divergences({ bindingId: b.id, surface: "compose.reasons" })).toEqual([]);
+  });
+
+  it("records nothing for a terminal binding following through", async () => {
+    const t = await setup();
+    t.threads.set("thr_steward", { status: "idle", archivedAt: null });
+    t.entities.set("uuid-12", issue({ state: "Done", stateType: "completed" }));
+    const b = create(t, { threadId: "thr_steward", phase: "Done", stage: "build" });
+    t.hooks.store.patch(b.id, { ending: "terminal", endingAt: 1, followThrough: "wrap up", followThroughUntil: t.now() + 86_400_000 });
+    await t.ring("linear", "uuid-12");
+    await t.flush();
+    expect(t.hooks.store.divergences({ bindingId: b.id, surface: "compose.reasons" })).toEqual([]);
   });
 });
 
@@ -473,7 +530,7 @@ describe("the non-action render surfaces (BB-335)", () => {
       answered: [],
       withUser: [],
       stuck: [],
-      noWakeSource: [],
+      stalled: [],
       stall: [],
       held: [],
       nonActions: [{ binding: { entityKey: "ENG-12", kind: "ticket", phase: "Done" } as never, nonActions: { "binding-ended-closed": { date: "2026-11-14", text: "Closed because the binding ended (terminal)" } } }],
@@ -484,7 +541,7 @@ describe("the non-action render surfaces (BB-335)", () => {
   });
 
   it("does not render the digest section when there are no non-actions", () => {
-    const records: DigestRecords = { previous: null, since: NOW, moved: [], ended: [], answered: [], withUser: [], stuck: [], noWakeSource: [], stall: [], held: [] };
+    const records: DigestRecords = { previous: null, since: NOW, moved: [], ended: [], answered: [], withUser: [], stuck: [], stalled: [], stall: [], held: [] };
     expect(formatRecords(records, []).join("\n")).not.toContain("### Non-actions");
   });
 });

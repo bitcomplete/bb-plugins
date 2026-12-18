@@ -6,11 +6,12 @@
 // The rule throughout: an event is a hint to look again, never the input a
 // decision is made from. Every function here compares two states.
 import { createHash } from "node:crypto";
-import { isTerminal, labelPhaseName, phaseOf, type Playbook } from "./config.js";
+import { DEFAULT_ACTIVE_STAGES, INITIATIVE_PLAYBOOK, isTerminal, labelPhaseName, phaseOf, type Playbook } from "./config.js";
 import type { Deployments } from "./deploy.js";
 import { isMarkerComment, latestReviewMarker, reviewMarker } from "./gate.js";
+import { schedulingHolds } from "./holds.js";
 import { gateState, reportedItem } from "./ready-gate.js";
-import type { EntitySnapshot, SnapshotComment } from "./source-contract.js";
+import type { EntitySnapshot, SnapshotComment, Source } from "./source-contract.js";
 import type { Binding, Escalation, Need, Observed, ReadyState, StatusRecord, Worker } from "./store.js";
 
 /**
@@ -96,8 +97,16 @@ export function productGateOptions(b: Pick<Binding, "kind" | "ready">, pull?: En
  * the user's rather than a steward, worker or the project steward; without it
  * only the steward's own comments count.
  */
-export const isSpecComment = (c: SnapshotComment, stewardThreadId: string | null, isUserThread?: (threadId: string) => boolean): boolean =>
-  c.signedBy !== null && /^\s*(\*\*)?spec\b/iu.test(c.body) && (c.signedBy === stewardThreadId || (isUserThread?.(c.signedBy) ?? false));
+export const isSpecComment = (c: SnapshotComment, stewardThreadId: string | null, isUserThread?: (threadId: string) => boolean, owner?: string | null, source?: Source): boolean => {
+  if (!/^\s*(\*\*)?spec\b/iu.test(c.body)) return false;
+  // BB-361: for a local ticket the steward's own signed spec comments still
+  // count (they carry the acceptance criteria and plan the approval pins), but
+  // an agent comment from any other thread -- a worker's, or a thread
+  // `isUserThread` accepts such as a Slack participant's -- does not. Only the
+  // owner's own unsigned page comment is the user's.
+  if (source === "local") return (c.signedBy !== null && c.signedBy === stewardThreadId) || (c.signedBy === null && owner !== undefined && owner !== null && c.author.toLowerCase() === owner.toLowerCase());
+  return c.signedBy !== null && (c.signedBy === stewardThreadId || (isUserThread?.(c.signedBy) ?? false));
+};
 
 /**
  * What an approval is pinned to: the description and the spec comments. The
@@ -111,20 +120,95 @@ const DESCRIPTION_SIGNATURE = /\s*_— from bb thread ([A-Za-z0-9_-]+)_\s*$/u;
 /** The thread that signed the description, when its last edit was signed. */
 export const descriptionSignedBy = (entity: EntitySnapshot): string | null => DESCRIPTION_SIGNATURE.exec(entity.description ?? "")?.[1] ?? null;
 
+/** The NUL separator between the description and each spec comment (and, BB-408, between the two sections). */
+const SPEC_SEPARATOR = "\n\u0000\n";
+
+/** A markdown heading line: up to three leading spaces, one to six `#`, a space, the text, optional closing `#`s. */
+const HEADING = /^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/u;
+
+/** A line's heading, or null when it is not one. The text is trimmed; an empty heading is not one. */
+function headingOf(line: string): { level: number; text: string } | null {
+  const m = HEADING.exec(line);
+  if (m === null) return null;
+  const text = m[2]!.trim();
+  return text === "" ? null : { level: m[1]!.length, text };
+}
+
+/**
+ * BB-408: the section of a description under a heading, from the heading to
+ * the next heading of the same or higher level, or the end. The heading text
+ * is matched case-insensitively on its trimmed text, and the heading line is
+ * part of the section. Null when no such heading exists, so a missing section
+ * is never read as an empty one.
+ */
+export function sectionText(description: string, name: string): string | null {
+  const lines = description.split("\n");
+  const wanted = name.toLowerCase();
+  let start = -1;
+  let level = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const h = headingOf(lines[i]!);
+    if (h !== null && h.text.toLowerCase() === wanted) {
+      start = i;
+      level = h.level;
+      break;
+    }
+  }
+  if (start === -1) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    const h = headingOf(lines[i]!);
+    if (h !== null && h.level <= level) {
+      end = i;
+      break;
+    }
+  }
+  return lines.slice(start, end).join("\n");
+}
+
+/**
+ * BB-408: an initiative's spec body is its `## Outcome` and `## Criteria`
+ * sections, joined by a NUL separator. When either heading is missing the
+ * whole description stands in, so a deleted or renamed heading changes the
+ * text and voids the approval rather than passing as an empty section.
+ */
+export function initiativeSpecBody(description: string): string {
+  const outcome = sectionText(description, "Outcome");
+  const criteria = sectionText(description, "Criteria");
+  if (outcome === null || criteria === null) return description;
+  return `${outcome}${SPEC_SEPARATOR}${criteria}`;
+}
+
+/**
+ * The BB-408 form of a stored approved text: the same extraction and fallback
+ * rule applied to its description, with its spec comments kept. A stored
+ * `approvedText` from before BB-408 is the whole-description form, so a
+ * re-approval diff compares like with like. Non-initiative text is unchanged.
+ */
+export function repinInitiativeSpecText(stored: string, playbook?: string | null): string {
+  if (playbook !== INITIATIVE_PLAYBOOK) return stored;
+  const [description = "", ...specs] = stored.split(SPEC_SEPARATOR);
+  return [initiativeSpecBody(description), ...specs].join(SPEC_SEPARATOR);
+}
+
 /**
  * The text an approval is pinned to: the description with its signature line
  * removed, then each spec comment as `<id>\n<body>`, joined by a NUL
  * separator. `specHash` hashes exactly this, and BB-249 stores it as the
- * approval's `approvedText` so a later edit can be diffed against it.
+ * approval's `approvedText` so a later edit can be diffed against it. For an
+ * initiative (`playbook === "initiative"`) the description stands in as only
+ * its Outcome and Criteria sections (BB-408); every other binding is byte for
+ * byte what it was before.
  */
-export function specText(entity: EntitySnapshot, stewardThreadId: string | null, isUserThread?: (threadId: string) => boolean): string {
+export function specText(entity: EntitySnapshot, stewardThreadId: string | null, isUserThread?: (threadId: string) => boolean, owner?: string | null, playbook?: string | null): string {
   const description = (entity.description ?? "").replace(DESCRIPTION_SIGNATURE, "").trim();
-  const specs = entity.comments.filter((c) => isSpecComment(c, stewardThreadId, isUserThread)).map((c) => `${c.id}\n${c.body}`);
-  return [description, ...specs].join("\n\u0000\n");
+  const specs = entity.comments.filter((c) => isSpecComment(c, stewardThreadId, isUserThread, owner, entity.source)).map((c) => `${c.id}\n${c.body}`);
+  const body = playbook === INITIATIVE_PLAYBOOK ? initiativeSpecBody(description) : description;
+  return [body, ...specs].join(SPEC_SEPARATOR);
 }
 
-export function specHash(entity: EntitySnapshot, stewardThreadId: string | null, isUserThread?: (threadId: string) => boolean): string {
-  return createHash("sha256").update(specText(entity, stewardThreadId, isUserThread)).digest("hex").slice(0, 16);
+export function specHash(entity: EntitySnapshot, stewardThreadId: string | null, isUserThread?: (threadId: string) => boolean, owner?: string | null, playbook?: string | null): string {
+  return createHash("sha256").update(specText(entity, stewardThreadId, isUserThread, owner, playbook)).digest("hex").slice(0, 16);
 }
 
 /**
@@ -356,25 +440,25 @@ export function workerReportedTerminal(result: string | null, entityKey: string,
 const ownPull = (key: string | null, url: string | null, own: ReadonlySet<string>): boolean =>
   (key !== null && own.has(key.toLowerCase())) || (url !== null && url !== "" && own.has(url.toLowerCase()));
 
-/** The stages a worker of the binding moves an entity between: a move within them is its own (rule 1). */
-const OWN_MOVE_STAGES = new Set(["build", "review"]);
 /**
- * Whether a move between two stages is the worker's own build/review loop
- * (BB-52): both stages are build or review and they differ. Used for a state
- * move and, since a label can move the phase too, for a label-driven one
- * (BB-248).
+ * Whether a move between two stages is the worker's own loop (BB-52): both
+ * stages are `active` (the playbook's declared worker loop, every `active`
+ * stage by default) and they differ. Used for a state move and, since a label
+ * can move the phase too, for a label-driven one (BB-248). `activeStages`
+ * defaults to the default set so the pure predicate keeps working without a
+ * playbook in hand; the reconcile passes the binding's declared set.
  */
-export const isOwnStageChange = (before: string | null, after: string | null): boolean =>
-  before !== null && after !== null && before !== after && OWN_MOVE_STAGES.has(before) && OWN_MOVE_STAGES.has(after);
+export const isOwnStageChange = (before: string | null, after: string | null, activeStages: ReadonlySet<string> = DEFAULT_ACTIVE_STAGES): boolean =>
+  before !== null && after !== null && before !== after && activeStages.has(before) && activeStages.has(after);
 
 /**
- * Whether a state change is the worker's own build/review loop: both states map
- * to a build or review stage and they differ. A terminal state is handled by
- * the lifecycle before this, and any other move still wakes the steward.
+ * Whether a state change is the worker's own active-stage loop: both states map
+ * to an `active` stage and they differ. A terminal state is handled by the
+ * lifecycle before this, and any other move still wakes the steward.
  */
-export function isOwnStageMove(stageOf: ((state: string) => string | null) | undefined, before: string, after: string): boolean {
+export function isOwnStageMove(stageOf: ((state: string) => string | null) | undefined, before: string, after: string, activeStages: ReadonlySet<string> = DEFAULT_ACTIVE_STAGES): boolean {
   if (stageOf === undefined) return false;
-  return isOwnStageChange(stageOf(before), stageOf(after));
+  return isOwnStageChange(stageOf(before), stageOf(after), activeStages);
 }
 
 /**
@@ -401,7 +485,7 @@ export function diffEntity(before: EntitySnapshot, after: EntitySnapshot, ctx: D
   if (before.state !== after.state) {
     // BB-52 rule 1: a worker moving the entity between the playbook's build
     // and review stages is its own loop, not news.
-    const own = ctx.workerInFlight && isOwnStageMove(ctx.stageOf, before.state, after.state);
+    const own = ctx.workerInFlight && isOwnStageMove(ctx.stageOf, before.state, after.state, ctx.activeStages);
     changes.push({ text: `${p}State: ${before.state} → ${after.state}`, actionable: !own });
   }
   if ((before.title ?? "") !== (after.title ?? "")) changes.push({ text: `${p}Title: ${after.title ?? "(none)"}`, actionable: false });
@@ -420,10 +504,10 @@ export function diffEntity(before: EntitySnapshot, after: EntitySnapshot, ctx: D
 
   // A spec comment the steward just posted is its own doing; it only matters
   // once an approval is pinned to the spec it changes.
-  const beforeSpecs = new Set(before.comments.filter((c) => isSpecComment(c, ctx.stewardThreadId, ctx.userThread)).map((c) => c.id));
-  const addedSpecs = after.comments.filter((c) => isSpecComment(c, ctx.stewardThreadId, ctx.userThread) && !beforeSpecs.has(c.id));
+  const beforeSpecs = new Set(before.comments.filter((c) => isSpecComment(c, ctx.stewardThreadId, ctx.userThread, ctx.owner, ctx.source)).map((c) => c.id));
+  const addedSpecs = after.comments.filter((c) => isSpecComment(c, ctx.stewardThreadId, ctx.userThread, ctx.owner, ctx.source) && !beforeSpecs.has(c.id));
   if (addedSpecs.length > 0) {
-    const byUser = addedSpecs.some((c) => c.signedBy !== null && (ctx.userThread?.(c.signedBy) ?? false));
+    const byUser = addedSpecs.some((c) => (c.signedBy !== null ? (ctx.userThread?.(c.signedBy) ?? false) : ctx.source === "local" && ctx.owner !== undefined && ctx.owner !== null && c.author.toLowerCase() === ctx.owner.toLowerCase()));
     // A spec comment the user wrote is news on its own: it carries its own
     // approval when the approver is `user`, and when it is the project steward
     // the steward should know the user authored it, not wait on them.
@@ -512,9 +596,15 @@ export type ObservedDiffContext = {
   workerInFlight: boolean;
   /** Lowercased keys and URLs of the pull requests this binding's worker owns (BB-52 rule 0). */
   ownPulls?: ReadonlySet<string>;
-  /** The stage an entity state maps to in this binding's playbook, for the build/review move (rule 1). */
+  /** The stage an entity state maps to in this binding's playbook, for the active-stage move (rule 1). */
   stageOf?: (state: string) => string | null;
+  /** BB-417: the binding's declared `active` stages, so a move within them is the worker's own loop; the default set when absent. */
+  activeStages?: ReadonlySet<string>;
   userThread?: (threadId: string) => boolean;
+  /** The entity's own login, so an owner-entered local comment counts as the user's spec comment (BB-361). */
+  owner?: string | null;
+  /** The entity's source, so only a local ticket reads the unsigned owner-comment rule (BB-361). */
+  source?: Source;
   /** An open need or `user` escalation: the user is being asked, so own-PR work is not quiet (BB-203). */
   userWaiting?: boolean;
 };
@@ -680,19 +770,24 @@ const pullOpen = (e: EntitySnapshot): boolean => e.pull !== null && e.state !== 
 
 /**
  * Whether a binding in an active stage has nothing left to wait on (BB-83):
- * its playbook stage is `build` or `review`, it is not ending or held, it has
- * no dated wait still ahead (BB-247), no worker is running, no own pull
- * request (BB-52 rule 0) is open, no deployment watch is merged or deploying,
- * and no escalation or need waits on the user. It says nothing about the grace
- * or the once-per-idle-period guard; the server measures those.
+ * its playbook stage is `active` (the declared worker loop, or the default set
+ * when no playbook is in hand), it is not ending or held, it has no dated wait
+ * still ahead (BB-247), no worker is running, no own pull request (BB-52 rule
+ * 0) is open, no deployment watch is merged or deploying, and no escalation or
+ * need waits on the user. It says nothing about the grace or the
+ * once-per-idle-period guard; the server measures those.
  */
-export function idleInActiveStage(b: IdleBinding, observed: Observed, now: number = Date.now()): boolean {
-  if (b.stage !== "build" && b.stage !== "review") return false;
-  if (b.ending !== null || b.hold !== null) return false;
+export function idleInActiveStage(b: IdleBinding, observed: Observed, now: number = Date.now(), activeStages: ReadonlySet<string> = DEFAULT_ACTIVE_STAGES): boolean {
+  if (b.stage === null || !activeStages.has(b.stage)) return false;
+  // BB-413 (C7): the `hold`/`ending`/`requeue` answer is the composed holds,
+  // the same derivation the composer folds, not a second test of the fields.
+  const holds = schedulingHolds(b, now);
+  const held = (id: string): boolean => holds.some((h) => h.id === id && h.held);
+  if (held("ending") || held("hold")) return false;
   // BB-247: a dated wait is something the plugin waits on. The binding is
   // parked until the date, so it is not idle and must not be woken with
   // "nothing is being waited on" before then.
-  if (b.requeueUntil !== null && b.requeueUntil > now) return false;
+  if (held("requeue")) return false;
   if (b.workers.some((w) => w.status === "running")) return false;
   if ([observed.entity, ...observed.pulls].some((e) => pullOpen(e) && ownPull(e.key, e.url, b.ownPulls) && !(b.gateMetPulls?.has(e.key.toLowerCase()) ?? false))) return false;
   if (Object.values(b.deployments).some((w) => w.state === "merged" || w.state === "deploying")) return false;
@@ -707,12 +802,18 @@ export function idleInActiveStage(b: IdleBinding, observed: Observed, now: numbe
 export type MechanicalEvent =
   | { kind: "approved"; pull: string }
   | { kind: "merged"; pull: string }
-  | { kind: "checks"; pull: string; state: string; failing: readonly string[] }
-  | { kind: "deployed"; pull: string };
+  | { kind: "checks"; pull: string; state: string; failing: readonly string[]; headSha: string | null }
+  | { kind: "deployed"; pull: string }
+  // BB-409: a changes-requested reviewer round was delivered, so the page and
+  // sidebar name the round and verdict instead of the steward's stale wait.
+  | { kind: "round"; pull: string; round: number; verdict: string; told: boolean; headSha: string | null };
 
 /** The phrase a checks result folds into (BB-203): the summary stays the steward's. */
 export const checksPhrase = (state: string, failing: readonly string[]): string =>
   state === "success" ? "checks passed" : `checks ${state}${failing.length === 0 ? "" : ` (failing: ${failing.join(", ")})`}`;
+
+/** The reviewer's verdict as the status phrase reads it (BB-409): `changes-requested` reads with a space. */
+export const roundVerdictPhrase = (verdict: string): string => (verdict === "changes-requested" ? "changes requested" : verdict);
 
 /**
  * The status record the plugin writes on an event it observed itself (BB-203),
@@ -728,13 +829,22 @@ export function mechanicalStatus(prev: StatusRecord | null, event: MechanicalEve
   const base = { ...prev, actor, at };
   switch (event.kind) {
     case "approved":
-      return { ...base, summary: `Approved ${event.pull}.`, nextAction: "The worker merges it." };
+      return { ...base, summary: `Approved ${event.pull}.`, nextAction: "The worker merges it.", roundHeadSha: null };
     case "merged":
-      return { ...base, summary: `Merged ${event.pull}.`, nextAction: "Awaiting deployment." };
+      return { ...base, summary: `Merged ${event.pull}.`, nextAction: "Awaiting deployment.", roundHeadSha: null };
     case "checks":
-      return { ...base, nextAction: checksPhrase(event.state, event.failing) };
+      // BB-409: a delivered round is the live next action for its own head; a
+      // checks event on that head keeps the phrase, one on a new head clears it.
+      // A push with no round phrase and unsettled checks changes nothing (BB-203).
+      if (prev.roundHeadSha !== null && prev.roundHeadSha !== undefined && prev.roundHeadSha === event.headSha) return { ...base, roundHeadSha: prev.roundHeadSha };
+      if (!SETTLED.has(event.state) && (prev.roundHeadSha === null || prev.roundHeadSha === undefined)) return prev;
+      return { ...base, nextAction: checksPhrase(event.state, event.failing), roundHeadSha: null };
     case "deployed":
-      return { ...base, summary: `Deployed ${event.pull}.`, nextAction: "Close the ticket." };
+      return { ...base, summary: `Deployed ${event.pull}.`, nextAction: "Close the ticket.", roundHeadSha: null };
+    case "round":
+      // BB-409: the round and its verdict, and who was told, so the row does
+      // not keep the steward's stale "reviewer running the first round".
+      return { ...base, nextAction: `reviewer round ${event.round}: ${roundVerdictPhrase(event.verdict)}; ${event.told ? "worker" : "steward"} told`, roundHeadSha: event.headSha };
   }
 }
 
@@ -752,8 +862,12 @@ export function ownPullMerged(before: Observed, after: Observed, ownPulls: Reado
   return null;
 }
 
-/** Checks that settled on an own pull request between two observations, if any (BB-203). */
-export function ownChecksFinished(before: Observed, after: Observed, ownPulls: ReadonlySet<string>): { pull: string; state: string; failing: string[] } | null {
+/**
+ * Checks that settled on an own pull request between two observations, if any
+ * (BB-203). A push to a new head also counts, even while its checks are still
+ * pending, so a status phrase naming the old head's round is replaced (BB-409).
+ */
+export function ownChecksFinished(before: Observed, after: Observed, ownPulls: ReadonlySet<string>): { pull: string; state: string; failing: string[]; headSha: string | null } | null {
   const was = new Map<string, EntitySnapshot>();
   for (const e of [before.entity, ...before.pulls]) if (e.pull !== null) was.set(e.key.toLowerCase(), e);
   for (const e of [after.entity, ...after.pulls]) {
@@ -761,8 +875,10 @@ export function ownChecksFinished(before: Observed, after: Observed, ownPulls: R
     const prev = was.get(e.key.toLowerCase());
     const bChecks = prev?.pull?.checks?.state ?? null;
     const aChecks = e.pull.checks?.state ?? null;
-    if (aChecks === null || !SETTLED.has(aChecks)) continue;
-    if (bChecks !== aChecks || !same(prev?.pull?.checks?.failing ?? [], e.pull.checks?.failing ?? [])) return { pull: e.key, state: aChecks, failing: e.pull.checks?.failing ?? [] };
+    if (aChecks === null) continue;
+    const headMoved = prev !== undefined && prev.pull?.headSha !== e.pull.headSha;
+    if (!SETTLED.has(aChecks) && !headMoved) continue;
+    if (headMoved || bChecks !== aChecks || !same(prev?.pull?.checks?.failing ?? [], e.pull.checks?.failing ?? [])) return { pull: e.key, state: aChecks, failing: e.pull.checks?.failing ?? [], headSha: e.pull.headSha ?? null };
   }
   return null;
 }
@@ -811,6 +927,15 @@ export type Lifecycle =
 const hasLabel = (entity: EntitySnapshot, label: string) => entity.labels.some((l) => l.toLowerCase() === label.toLowerCase());
 
 /**
+ * The adoption predicate, source-aware (BB-361): linear and github adopt a
+ * labelled entity, the local source adopts by state -- Backlog is parked,
+ * anything else non-terminal is adopted. The local source ignores the label it
+ * is handed.
+ */
+export const adoptedBySource = (source: Source, entity: EntitySnapshot, label: string): boolean =>
+  source === "local" ? entity.state.toLowerCase() !== "backlog" : hasLabel(entity, label);
+
+/**
  * Whether this server's login is one of the entity's assignees. `owner` null
  * means the login could not be read, and nothing is claimed: a ticket that
  * cannot be checked is never released (BB-115, limit a).
@@ -839,12 +964,13 @@ const assignedTo = (entity: EntitySnapshot, owner: string | null): boolean =>
  * ended binding ended here so it cannot reopen into a second open binding
  * while the new project holds it (BB-318).
  */
-export function lifecycle(binding: Pick<Binding, "kind" | "endedAt" | "endReason" | "manualDetach" | "ending">, playbook: Playbook, entity: EntitySnapshot, label: string, opts: { labelRequired?: boolean; owner?: string | null; projectWatches?: boolean } = {}): Lifecycle {
+export function lifecycle(binding: Pick<Binding, "kind" | "endedAt" | "endReason" | "manualDetach" | "ending">, playbook: Playbook, entity: EntitySnapshot, label: string, opts: { labelRequired?: boolean; owner?: string | null; projectWatches?: boolean; source?: Source } = {}): Lifecycle {
   const terminal = isTerminal(playbook, entity.state);
   // A review binding is not labelled; a binding the plugin adopts itself (a
   // dependency bot's pull request) has no label to hold it, so its label is
-  // not required either.
-  const labelled = binding.kind === "review" || opts.labelRequired === false || hasLabel(entity, label);
+  // not required either. The local source adopts by state instead of a label
+  // (BB-361).
+  const labelled = binding.kind === "review" || opts.labelRequired === false || (opts.source === "local" ? adoptedBySource("local", entity, label) : hasLabel(entity, label));
   const mine = assignedTo(entity, opts.owner ?? null);
   if (binding.endedAt !== null) {
     if (terminal || !labelled || binding.manualDetach) return { kind: "stay-ended" };
@@ -853,7 +979,7 @@ export function lifecycle(binding: Pick<Binding, "kind" | "endedAt" | "endReason
     // team now owns the entity (BB-318).
     if (opts.projectWatches === false) return { kind: "stay-ended" };
     if (binding.endReason === "terminal") return { kind: "reopen", why: `reopened: now ${entity.state}` };
-    if (binding.endReason === "detach") return { kind: "reopen", why: `the ${label} label is back` };
+    if (binding.endReason === "detach") return { kind: "reopen", why: opts.source === "local" ? `the ticket is ${entity.state} again` : `the ${label} label is back` };
     // A ticket released on reassignment comes back when it is assigned here
     // again; one still assigned elsewhere stays ended.
     if (binding.endReason === "reassigned") return mine ? { kind: "reopen", why: "reassigned to this server" } : { kind: "stay-ended" };
@@ -928,14 +1054,29 @@ export const advanced = (before: Binding["status"], after: { phase: string; summ
 
 /**
  * BB-293: the stall the shadow assessment derives from what the plugin can
- * observe, rather than the `noWakeSource` flag stored at report time. A
- * non-empty `waitingOn` with no live tracked source and no dated wait still
- * ahead is a stall the rows show on their own; the flag is the report path's
- * copy of the same fact.
+ * observe, rather than a flag stored at report time. A non-empty `waitingOn`
+ * with no live tracked source and no dated wait still ahead is a stall the rows
+ * show on their own; the report path's stored flag was its copy of the same
+ * fact, and BB-414 retires that flag.
  */
 export function observedStall(binding: Pick<Binding, "status" | "requeueUntil">, live: boolean, now: number): boolean {
   if ((binding.status?.waitingOn ?? "").trim() === "") return false;
   if (live) return false;
   if (binding.requeueUntil !== null && binding.requeueUntil > now) return false;
   return true;
+}
+
+/**
+ * BB-414 (C4): the derived stalled value for a binding, the one helper every
+ * surface reads. A binding with a stored typed wait takes the stall the
+ * reconcile derived for it (the joined assessment's `liveness.stalled`); an ops
+ * binding (no snapshot, so no assessment) and a binding with no stored
+ * assessment keep today's free-text `observedStall` rule computed on read, with
+ * the stored assessment's composed `live` source. The retired
+ * `no_wake_source` column is never read.
+ */
+export function derivedStalled(binding: Pick<Binding, "status" | "requeueUntil" | "assessedLiveness"> & { wait?: Binding["wait"] }, now: number): boolean {
+  const stored = binding.assessedLiveness;
+  if (binding.wait != null && stored != null) return stored.stalled;
+  return observedStall(binding, stored?.live ?? false, now);
 }

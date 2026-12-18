@@ -46,7 +46,7 @@ import { usePortalScopeProps } from "./lib/portal-scope.js";
 import { setBoardRoute, useBoardRoute } from "./board-route.js";
 import { setStewardsSidebarCommand, getStewardsSidebarCommand } from "./sidebar-command.js";
 import { readLastPlace, writeLastPlace } from "./last-place.js";
-import { buildSidebar, compareBlocked, compareEfforts, compareInflight, countThreads, deploymentPhrase, effortHasUnread, effortPhrase, effortSection, effortState, effortTitle, familySection, hasUnread, isBusy, isUnread, type EffortStatus, type SidebarChild, type SidebarChildRole, type SidebarEffort, type SidebarEffortState, type SidebarSection, type SidebarTab } from "./sidebar.js";
+import { buildSidebar, compareBlocked, compareEfforts, compareInflight, countThreads, deploymentPhrase, effortHasUnread, effortPhrase, effortSection, effortState, effortTitle, familySection, hasUnread, idleInitiativeChip, isBusy, isUnread, type EffortStatus, type SidebarChild, type SidebarChildRole, type SidebarEffort, type SidebarEffortState, type SidebarSection, type SidebarTab } from "./sidebar.js";
 import {
   AUTOMATIC_NAVIGATION_PROVIDER,
   AUTOMATIC_THREAD_LIST_PROVIDER,
@@ -374,10 +374,10 @@ function ThreadLink({ threadId, children }: { threadId: string; children: ReactN
   );
 }
 
-function Badge({ children, tone = "muted" }: { children: ReactNode; tone?: "muted" | "warn" | "bad" }) {
+function Badge({ children, tone = "muted", title }: { children: ReactNode; tone?: "muted" | "warn" | "bad"; title?: string }) {
   const colors =
     tone === "bad" ? "border-destructive/40 text-destructive" : tone === "warn" ? "border-amber-500/40 text-attention" : "border-border text-muted-foreground";
-  return <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] ${colors}`}>{children}</span>;
+  return <span title={title} className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] ${colors}`}>{children}</span>;
 }
 
 function EntityLink({ entityKey, url }: { entityKey: string; url: string | null }) {
@@ -671,7 +671,10 @@ function overviewEffortStatus(s: Steward): EffortStatus {
     deployment: s.deployment,
     pending: s.pending,
     requeueAt: s.requeueAt,
-    noWakeSource: s.noWakeSource,
+    stalled: s.stalled,
+    reviewerRoundMissing: s.reviewerRoundMissing ?? false,
+    idleInitiativeSince: s.idleInitiativeSince,
+    idleInitiativeUnmet: s.idleInitiativeUnmet,
     wakeFailure: s.wakeFailure,
   };
 }
@@ -709,6 +712,7 @@ function StewardRow({ steward: s, now }: { steward: Steward; now: number }) {
   const status = overviewEffortStatus(s);
   const state = effortState(status);
   const phrase = effortPhrase(status, now);
+  const idle = idleInitiativeChip(status, now);
   return (
     <li className="flex flex-col gap-1 p-3">
       <StewardHeader
@@ -723,6 +727,7 @@ function StewardRow({ steward: s, now }: { steward: Steward; now: number }) {
           <>
             {s.roles !== undefined && s.roles.length > 0 ? <Badge tone="muted">role {s.roles.join(", ")}</Badge> : null}
             {s.priority !== null && s.priority !== "normal" ? <Badge tone={s.priority === "urgent" ? "bad" : "muted"}>{s.priority}</Badge> : null}
+            {idle === null ? null : <Badge tone="warn" title={idle.title}>{idle.text}</Badge>}
             {s.ending !== null ? <Badge tone="warn">{s.ending === "detach" ? "detaching" : "wrapping up"}</Badge> : null}
             {s.escalations.length > 0 ? <Badge tone={mine.length > 0 ? "bad" : "warn"}>{s.escalations.length === 1 ? "1 escalation" : `${s.escalations.length} escalations`}</Badge> : null}
           </>
@@ -1321,7 +1326,10 @@ function boardEffortStatus(s: BoardSteward): EffortStatus {
     deployment: s.deployment,
     pending: s.pending,
     requeueAt: s.requeueAt,
-    noWakeSource: s.noWakeSource,
+    stalled: s.stalled,
+    reviewerRoundMissing: s.reviewerRoundMissing ?? false,
+    idleInitiativeSince: s.idleInitiativeSince,
+    idleInitiativeUnmet: s.idleInitiativeUnmet,
     wakeFailure: s.wakeFailure,
   };
 }
@@ -1587,7 +1595,8 @@ function EffortDetail({ board: b, effortKey, refetch }: { board: Board; effortKe
   const delegateStuck = stuckEntries.find((x) => x.kind === "delegate") ?? null;
   return (
     <>
-      <EffortHeading board={b} effort={effort} />
+      <EffortHeading board={b} effort={effort} now={now} />
+      <LocalTicketDetail effortKey={effortKey} />
       <Section title="Needs you" count={effort.items.length}>
         {effort.items.length === 0 ? (
           <None>Nothing is waiting on you for this effort.</None>
@@ -1664,10 +1673,98 @@ function EffortDetail({ board: b, effortKey, refetch }: { board: Board; effortKe
   );
 }
 
+/**
+ * BB-361: a local ticket's own controls on its detail view: the description
+ * editor (the spec hash covers the description, so the owner revises it before
+ * approving), the state control, and the owner's comment box -- the one path
+ * an owner-entered local comment counts as the user's own spec words.
+ */
+function LocalTicketDetail({ effortKey }: { effortKey: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const { data, refetch } = usePolled(useCallback(() => rpc.call("stewardsLocalTicket", { key: effortKey }), [rpc, effortKey]));
+  const [description, setDescription] = useState<string | null>(null);
+  const [comment, setComment] = useState("");
+  const [busy, setBusy] = useState<"idle" | "saving" | { error: string }>("idle");
+  const ticket = data?.ticket ?? null;
+  useEffect(() => {
+    setDescription(ticket === null ? null : ticket.description);
+  }, [ticket?.key, ticket?.updatedAt]);
+  if (ticket === null) return null;
+  const run = (p: Promise<unknown>) => {
+    setBusy("saving");
+    p.then(
+      () => {
+        setBusy("idle");
+        refetch();
+      },
+      (e: unknown) => setBusy({ error: message(e) }),
+    );
+  };
+  const button = "w-fit rounded-md border border-input px-3 py-1 text-xs hover:bg-state-hover disabled:opacity-50";
+  return (
+    <Section title="Local ticket">
+      <div className="flex flex-col gap-2 rounded-lg border border-border p-3 text-xs">
+        <p className="text-muted-foreground">
+          {ticket.key} · playbook {ticket.playbook}
+          {ticket.parent === null ? "" : ` · parent ${ticket.parent}`}
+        </p>
+        <label className="text-muted-foreground" htmlFor={`local-state-${ticket.key}`}>State</label>
+        <select
+          id={`local-state-${ticket.key}`}
+          value={ticket.state}
+          disabled={busy === "saving"}
+          onChange={(e) => run(rpc.call("stewardsLocalSetState", { key: ticket.key, state: e.target.value }))}
+          className="w-fit rounded-md border border-input bg-transparent px-2 py-1"
+        >
+          {["Backlog", "Ready", "In Progress", "In Review", "Done", "Canceled"].map((s) => (
+            <option key={s} value={s}>{s}</option>
+          ))}
+        </select>
+        <label className="text-muted-foreground" htmlFor={`local-description-${ticket.key}`}>Description</label>
+        <textarea
+          id={`local-description-${ticket.key}`}
+          value={description ?? ""}
+          onChange={(e) => setDescription(e.target.value)}
+          rows={6}
+          aria-label={`Description of ${ticket.key}`}
+          className="min-w-0 rounded-md border border-input bg-transparent px-2 py-1"
+        />
+        <button type="button" className={button} disabled={busy === "saving" || description === null || description === ticket.description} onClick={() => run(rpc.call("stewardsLocalEditDescription", { key: ticket.key, description: description ?? "" }))}>
+          Save description
+        </button>
+        <label className="text-muted-foreground" htmlFor={`local-comment-${ticket.key}`}>Your comment</label>
+        <textarea
+          id={`local-comment-${ticket.key}`}
+          value={comment}
+          onChange={(e) => setComment(e.target.value)}
+          rows={2}
+          placeholder="Starts a spec comment with **Spec:**"
+          aria-label={`Comment on ${ticket.key}`}
+          className="min-w-0 rounded-md border border-input bg-transparent px-2 py-1"
+        />
+        <button type="button" className={button} disabled={busy === "saving" || comment.trim() === ""} onClick={() => run(rpc.call("stewardsLocalComment", { key: ticket.key, body: comment.trim() }).then(() => setComment("")))}>
+          Comment as the owner
+        </button>
+        {typeof busy === "object" ? <span className="text-destructive">{busy.error}</span> : null}
+        {data !== null && data.comments.length > 0 ? (
+          <ul className="flex flex-col gap-1">
+            {data.comments.map((c) => (
+              <li key={c.id}>
+                <span className="text-muted-foreground">{c.owner ? "you" : c.author}:</span> {c.body}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+    </Section>
+  );
+}
+
 /** The detail heading: the sidebar's two-line effort row one size up, with a crumb back. */
-function EffortHeading({ board: b, effort }: { board: Board; effort: BoardEffort }) {
+function EffortHeading({ board: b, effort, now }: { board: Board; effort: BoardEffort; now: number }) {
   const navigate = useBbNavigate();
   const s = effort.steward;
+  const idle = idleInitiativeChip(boardEffortStatus(s), now);
   return (
     <div className="flex flex-col gap-2">
       <button
@@ -1683,6 +1780,7 @@ function EffortHeading({ board: b, effort }: { board: Board; effort: BoardEffort
           <EntityLink entityKey={shortBindingKey(s.key)} url={s.url} />
           {s.title === null ? null : <span className="min-w-0 flex-1 truncate text-lg font-medium">{s.title}</span>}
           {s.priority !== null && s.priority !== "normal" ? <Badge tone={s.priority === "urgent" ? "bad" : "muted"}>{s.priority}</Badge> : null}
+          {idle === null ? null : <Badge tone="warn" title={idle.title}>{idle.text}</Badge>}
           {s.ending !== null ? <Badge tone="warn">{s.ending === "detach" ? "detaching" : "wrapping up"}</Badge> : null}
           {/* BB-303: the binding's own board row starts a stand-up scoped to it. */}
           {b.standup?.available === true ? <StandupButton projectId={b.projectId} binding={s.key} /> : null}
@@ -2713,6 +2811,7 @@ const SidebarEffortRow = memo(function SidebarEffortRow({
   const count = countThreads(effort.children);
   const hasChildren = count > 0 || effort.nested.length > 0;
   const mine = needs.filter((item) => item.bindingKey !== null && item.bindingKey === key);
+  const idle = idleInitiativeChip(effort, Date.now());
   const selected = activeKey !== null && activeKey === key;
   const revealed = openThreads.has(effort.rootThreadId);
   useEffect(() => {
@@ -2768,6 +2867,7 @@ const SidebarEffortRow = memo(function SidebarEffortRow({
         {effort.phase !== null ? ` · ${effort.phase}` : ""}
         {" · "}
         <span className={phraseClass(effort.state)}>{effort.phrase}</span>
+        {idle === null ? null : <span title={idle.title} className="ml-1 inline-flex items-center rounded-full border border-amber-500/40 px-1.5 text-[10px] text-attention">{idle.text}</span>}
         {effort.parentTitle !== null ? <span className="text-muted-foreground"> · in {effort.parentTitle}</span> : null}
       </p>
     </div>

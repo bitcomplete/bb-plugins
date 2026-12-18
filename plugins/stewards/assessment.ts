@@ -2,22 +2,24 @@
 // binding for the merge gate (with the decide-list mark and the recorded
 // project approvals the approvals.ts path omits), the worker state (an
 // explicit `parked`, distinct from `running`) and the wait liveness (wake
-// source, idle and stall derived from what the plugin observes, not the
-// report-time `noWakeSource` flag).
+// source, idle and stall derived from what the plugin observes, not a flag
+// stored at report time; BB-414 retires the last such flag, the
+// `no_wake_source` column). BB-400 (C5) makes the composer the one place idle
+// and stall are derived: `assess()` reads them from the composed answer.
 //
 // It is pure: it reads only the rows a reconcile already has in hand and
 // decides nothing. `compare` runs the predicates the assessment will replace
 // over the same rows and returns every place the old answer and the assessment
 // disagree, so the divergence log can be read for several days before any
 // consumer reads the assessment.
-import { assessedPullGate, gateInputKey, pullGate } from "./assessed-gate.js";
+import { composeAssessment, contributionText, inProcessContributor, pullGate, type ComposedAssessment } from "./contribution.js";
 import { latestReviewMarker, type PrGate, type ProjectApprovalRecord } from "./gate.js";
 import { parsePullRef } from "./github.js";
 import { gateState } from "./ready-gate.js";
-import { anyWorkerInFlight, idleInActiveStage, observedStall, productGateOptions, runningWorkerReason, stuckDue, type IdleBinding } from "./reconcile.js";
-import { hasLiveWakeSource, type WakeSourceInput } from "./wake-source.js";
-import { waitBudgetMs, type Playbook, type WaitBudgetKind } from "./config.js";
-import type { EntitySnapshot } from "./source-contract.js";
+import { CONTRIBUTED_REASON_CODES, isNonActionCode } from "./non-actions.js";
+import { anyWorkerInFlight, productGateOptions, runningWorkerReason, stuckDue } from "./reconcile.js";
+import { isStartStage, waitBudgetMs, type Playbook, type WaitBudgetKind } from "./config.js";
+import type { Contribution, EntitySnapshot } from "./source-contract.js";
 import type { Binding, Escalation, Need, Observed, Worker } from "./store.js";
 import type { Wait, WaitKind } from "./wait.js";
 
@@ -59,7 +61,7 @@ export type AssessedWorker = {
 };
 
 export type AssessedLiveness = {
-  /** `hasLiveWakeSource` over the observable rows. */
+  /** The composed live-source answer (BB-413): a live wake resource or hold. */
   live: boolean;
   /** The stored typed wait's own liveness (BB-333); null when the binding has no typed wait. */
   waitLive: boolean | null;
@@ -69,16 +71,14 @@ export type AssessedLiveness = {
    * when the ref could not be read; JSON, never the raw snapshot.
    */
   waited: string | null;
-  /** `idleInActiveStage` before the typed wait is applied: what the consumer's idle wake reads (BB-333). */
+  /** The composer's `idleInActiveStage` before the typed wait is applied: what the consumer's idle wake reads (BB-333, BB-400). */
   idleBase: boolean;
-  /** `idleInActiveStage`. */
+  /** The composer's idle: `idleBase` with a live typed wait suppressing it. */
   idle: boolean;
   /** `stuckDue`: the phase backstop. */
   stuck: boolean;
   /** A free-text wait with no tracked source and no dated wait ahead, recomputed from the rows. */
   stalled: boolean;
-  /** The report-time flag the assessment replaces. */
-  reportedNoWakeSource: boolean;
   /** BB-351: the stored wait is live and past its kind's budget. */
   overdue: boolean;
   /** BB-351: the wait's age in ms when `overdue`, for the `, overdue <duration>` phrase; null otherwise. */
@@ -115,8 +115,8 @@ export type Assessment = {
 export type AssessmentInput = {
   binding: Pick<
     Binding,
-    "id" | "entityKey" | "kind" | "ready" | "stage" | "ending" | "hold" | "deployments" | "requeueUntil" | "noWakeSource" | "status" | "createdAt" | "advancedAt" | "phase"
-  > & { wait?: Binding["wait"]; waitSince?: number | null };
+    "id" | "entityKey" | "kind" | "ready" | "stage" | "ending" | "hold" | "deployments" | "requeueUntil" | "status" | "createdAt" | "advancedAt" | "phase"
+  > & { wait?: Binding["wait"]; waitSince?: number | null; holdBehind?: Binding["holdBehind"]; holdStack?: Binding["holdStack"]; mergeBehind?: Binding["mergeBehind"] };
   /**
    * Fresh snapshots of the binding's waited `pull`/`review` refs (BB-333),
    * keyed by lowercased `owner/repo#N`. Read by the look, never stored in the
@@ -137,6 +137,13 @@ export type AssessmentInput = {
    * `ownPulls`, so a caller that does not need the broader set is unchanged.
    */
   gatePulls?: ReadonlySet<string>;
+  /**
+   * The pulls the wake pull watch counts (BB-413, C7): the observed pulls that
+   * belong to the binding (`pullBelongsToTicket`), so a pull handed to another
+   * binding is excluded even while it is still worker-owned. Defaults to
+   * `gatePulls`.
+   */
+  watchedPulls?: ReadonlySet<string>;
   /** The decide-list mark for each own pull, from the files the snapshot already carries. */
   decisions: ReadonlyMap<string, DecideMark>;
   /** The plugin's recorded project approvals for the binding. */
@@ -158,30 +165,54 @@ export type AssessmentInput = {
   workers: readonly Worker[];
   escalations: readonly Escalation[];
   needs: readonly Need[];
-  /** The wake sources the report path already assembles (BB-154). */
-  sources: WakeSourceInput;
   playbook: Playbook;
   /** BB-351: the project's `waitBudgets` overrides; omitted reads as the defaults. */
   waitBudgets?: Partial<Record<WaitBudgetKind, number | null>>;
   /** The spec hash the ready gate compares its approval against. */
   currentSpecHash: string;
+  /**
+   * BB-418 (BB-291 C10): the contributions a source served beside its snapshot,
+   * already validated against `source-contract.ts`. A source present here is
+   * composed from this list and never falls back to its in-process contributor;
+   * a source absent here uses its in-process contributor. Omitted reads as no
+   * served contribution, exactly as today.
+   */
+  served?: readonly Contribution[];
   now: number;
 };
 
 const lc = (s: string | null | undefined): string => (s ?? "").toLowerCase();
 
-/** The remembered requesters for one pull request, by its lowercased key or URL (BB-327). */
-function rememberedFor(map: ReadonlyMap<string, readonly string[]> | undefined, e: EntitySnapshot): readonly string[] {
-  if (map === undefined) return [];
-  return map.get(lc(e.key)) ?? (e.url === null ? [] : map.get(lc(e.url)) ?? []);
+/**
+ * BB-412 (C6): the lowercased pull keys leased to a binding as linked pulls:
+ * a ticket's open linked pulls, read from the observation the look already
+ * holds. It mirrors `leasedPulls` in server.ts, which reads the stored
+ * snapshot; the composer and `compare` both derive from it so a drift is a
+ * composer bug, never a second data source.
+ */
+export function leasedLinkedPullKeys(input: Pick<AssessmentInput, "binding" | "observed">): string[] {
+  if (input.binding.kind !== "ticket") return [];
+  const pulls = input.observed.pulls;
+  const keys = new Set<string>(pulls.map((p) => p.key));
+  for (const l of input.observed.entity.linkedPulls) if (l.key !== null) keys.add(l.key);
+  return [...keys].filter((k) => {
+    const seen = pulls.find((p) => lc(p.key) === lc(k));
+    return seen === undefined || !["closed", "merged"].includes(lc(seen.state));
+  });
+}
+
+/** BB-412 (C6): the lowercased pull key a `pull`/`review` typed wait leases, or null. */
+export function waitedPullKey(wait: Wait | null): string | null {
+  if (wait === null || (wait.kind !== "pull" && wait.kind !== "review")) return null;
+  return waitPullKey(wait.ref);
 }
 
 /** Whether an observed entity is one of the binding's own pull requests (BB-52 rule 0). */
-const isOwn = (e: EntitySnapshot, own: ReadonlySet<string>): boolean =>
+export const isOwn = (e: EntitySnapshot, own: ReadonlySet<string>): boolean =>
   (e.key !== "" && own.has(lc(e.key))) || (e.url !== null && e.url !== "" && own.has(lc(e.url)));
 
 /** A pull request the plugin can see is still open (not merged or closed). */
-const pullIsOpen = (e: EntitySnapshot): boolean => e.pull !== null && e.state !== "merged" && e.state !== "closed" && e.pull.merged !== true;
+export const pullIsOpen = (e: EntitySnapshot): boolean => e.pull !== null && e.state !== "merged" && e.state !== "closed" && e.pull.merged !== true;
 
 /** Whether a pull request's review has been given: an approved review or marker at its head (BB-333). */
 function reviewGiven(e: EntitySnapshot): boolean {
@@ -204,7 +235,7 @@ function waitPullKey(ref: string): string | null {
  * wakes the binding without storing the snapshot. Null for another kind or a
  * ref the look could not read.
  */
-function waitFingerprint(wait: Wait | null, input: AssessmentInput): string | null {
+export function waitFingerprint(wait: Wait | null, input: AssessmentInput): string | null {
   if (wait === null || (wait.kind !== "pull" && wait.kind !== "review")) return null;
   const key = waitPullKey(wait.ref);
   const e = key === null ? undefined : input.waitedPulls?.get(key);
@@ -248,9 +279,9 @@ function waitReviewers(wait: Wait | null, input: AssessmentInput): readonly stri
  * Whether the stored typed wait is live, resolved against the rows the look
  * holds (BB-333): the freshly read waited pull, the deployment watches, the
  * workers, the other bindings, the page items and the date. The typed wait is
- * judged by its own kind, never by `hasLiveWakeSource`.
+ * judged by its own kind, never by the row live-source predicate.
  */
-function typedWaitLive(wait: Wait, input: AssessmentInput): boolean {
+export function typedWaitLive(wait: Wait, input: AssessmentInput): boolean {
   switch (wait.kind) {
     case "pull":
     case "review": {
@@ -264,7 +295,10 @@ function typedWaitLive(wait: Wait, input: AssessmentInput): boolean {
       return key !== null && Object.values(input.binding.deployments).some((w) => lc(w.key) === key && (w.state === "merged" || w.state === "deploying"));
     }
     case "worker":
-      return input.workers.some((w) => w.threadId === wait.ref && w.status === "running");
+      // BB-389: a parked worker is still waiting, so a `worker` wait naming it
+      // is live until its next turn clears the park. A plainly finished, failed
+      // or stopped worker is not.
+      return input.workers.some((w) => w.threadId === wait.ref && (w.status === "running" || (w.status === "finished" && w.parkedWaitingOn !== null)));
     case "binding":
       return input.hasOpenBinding?.(wait.ref) ?? false;
     case "date":
@@ -279,17 +313,6 @@ function typedWaitLive(wait: Wait, input: AssessmentInput): boolean {
     case "external":
       return false;
   }
-}
-
-/**
- * Whether the project steward forwarded this pull request's approval escalation
- * to the owner (BB-192): an open `approval` escalation for the pull, routed to
- * the user with `resolutionKind: "approve-decline"`. A `project`-entry pull is
- * the owner's from the forward on (BB-322 blocker 1).
- */
-function forwardedToOwner(escalations: readonly Escalation[], e: EntitySnapshot): boolean {
-  const url = lc(e.url ?? e.key);
-  return escalations.some((x) => x.status === "open" && x.kind === "approval" && x.route === "user" && x.resolutionKind === "approve-decline" && lc(x.url) === url);
 }
 
 /** Every own pull request the binding's workers opened, the binding's own entity first. */
@@ -311,88 +334,39 @@ export function assessWorker(workers: readonly Worker[]): AssessedWorker {
   return { state, inFlight: anyWorkerInFlight(workers), running, parked, reason: runningWorkerReason(workers) };
 }
 
-/**
- * The idle answer (BB-83), in one place: `assess` and the reconcile's idle
- * wake both call it, so no surface calls `idleInActiveStage` directly.
- */
-export function assessIdle(idleBinding: IdleBinding, observed: Observed, now: number = Date.now()): boolean {
-  return idleInActiveStage(idleBinding, observed, now);
-}
-
-/**
- * The live-wake-source answer (BB-154), in one place: `assess` and the report
- * path's `liveWakeSourceFor` both call it, so no surface calls
- * `hasLiveWakeSource` directly.
- */
-export function assessLiveWakeSource(sources: WakeSourceInput): boolean {
-  return hasLiveWakeSource(sources);
-}
-
 /** Derive the one assessment for a binding from the rows the reconcile already read. */
-export function assess(input: AssessmentInput): Assessment {
-  const { binding, observed, ownPulls, decisions, projectApprovals, workers, escalations, needs, sources, playbook, currentSpecHash, now } = input;
-  const pulls: AssessedGate[] = [];
-  const gatePulls = input.gatePulls ?? ownPulls;
-  for (const e of ownPullEntities(observed, gatePulls)) {
-    // BB-322 blocker 1: a `project` entry the project steward forwarded to the
-    // owner (BB-192) is the owner's from the moment of the forward, not only
-    // after they approve. The forward is an open `approval` escalation routed
-    // to the user with the pull's url and `resolutionKind: "approve-decline"`
-    // (a normal owner-lane approval is the same shape but the mark is already
-    // `user`). Without this the gate says `project`, the page refuses the
-    // owner's approval and the reconcile reroutes the escalation back.
-    const decideMark = decisions.get(lc(e.key)) ?? "user";
-    const mark: DecideMark = decideMark === "project" && forwardedToOwner(escalations, e) ? "user" : decideMark;
-    const remembered = rememberedFor(input.rememberedRequesters, e);
-    const reRequested = rememberedFor(input.reRequestedDelegates, e);
-    const g = assessedPullGate(binding, e, mark, projectApprovals, remembered, reRequested);
-    pulls.push({ ...g, pull: e.key, met: g.gateMet, key: gateInputKey(binding, e, g.decision, projectApprovals, remembered, reRequested) });
-  }
-  const idleBinding: IdleBinding = {
-    stage: binding.stage,
-    ending: binding.ending,
-    hold: binding.hold,
-    deployments: binding.deployments,
-    requeueUntil: binding.requeueUntil,
-    workers,
-    ownPulls,
-    // BB-322: derived from the one assessment, so no surface computes the gate
-    // again; the old `gateMetPulls` input is retired.
-    gateMetPulls: new Set(pulls.filter((p) => p.met).map((p) => p.pull.toLowerCase())),
-    escalations,
-    needs,
-  };
-  const live = assessLiveWakeSource(sources);
+export function assess(input: AssessmentInput, composed?: ComposedAssessment): Assessment {
+  const { binding, workers, escalations, playbook, now } = input;
+  // BB-387 (C3): the merge gate is the github contributor's `merge` items,
+  // folded by core. BB-400 (C5): the idle/stall liveness is the composer's,
+  // too, so `assess()` names no pull-specific or typed-wait derivation. A
+  // caller that already composed the answer passes it in, so the reconcile
+  // does not compose twice.
+  const answer = composed ?? composeAssessment(input);
+  const gate = answer.gate;
   // BB-333: the typed wait is judged by its own kind, on every reconcile,
-  // never from a flag stored at report time. A no-kind report keeps today's
-  // free-text rule exactly.
+  // never from a flag stored at report time.
   const wait = binding.wait ?? null;
   const waitLive = wait === null ? null : typedWaitLive(wait, input);
-  const dateAhead = binding.requeueUntil !== null && binding.requeueUntil > now;
   const overdueMs = waitLive === true ? waitOverdueMs(wait, binding.waitSince ?? null, input.waitBudgets ?? {}, now) : null;
-  const idleBase = assessIdle(idleBinding, observed, now);
   return {
     bindingId: binding.id,
     entityKey: binding.entityKey,
-    gate: {
-      pulls,
-      met: pulls.every((p) => p.met),
-      decision: pulls[0]?.decision ?? "user",
-      missing: pulls.find((p) => !p.met)?.missing ?? null,
-      readyPassed: gateState(playbook, binding.ready, currentSpecHash).passed,
-    },
+    gate,
     worker: assessWorker(workers),
     liveness: {
-      live,
+      // BB-413 (C7): the live-source answer is the composed resources and
+      // holds, computed once by `composeLiveness`.
+      live: answer.liveness.live,
       waitLive,
       waited: waitFingerprint(wait, input),
-      idleBase,
-      // A live typed wait is something the plugin waits on, so it suppresses
-      // the idle wake; a stalled or external one does not (BB-333).
-      idle: wait !== null && waitLive === true ? false : idleBase,
+      // BB-400 (C5): the idle base, the idle answer and the stall are the
+      // composer's, computed once and read here. The inline typed-wait
+      // derivation is deleted, not kept beside it.
+      idleBase: answer.liveness.idleBase,
+      idle: answer.liveness.idle,
       stuck: stuckDue(binding, playbook, [...escalations], now) !== null,
-      stalled: wait === null ? observedStall(binding, live, now) : waitLive !== true && !dateAhead,
-      reportedNoWakeSource: binding.noWakeSource,
+      stalled: answer.liveness.stalled,
       overdue: overdueMs !== null,
       overdueMs,
     },
@@ -419,21 +393,46 @@ const verdict = (met: boolean, missing: string | null): string => (met ? "met" :
  * Every place the predicates the assessment will retire answer differently
  * from it, over the same rows. The surfaces:
  *
- * - `workerInFlight`, `runningWorkerReason`, `idleInActiveStage`,
- *   `hasLiveWakeSource`: a parked `finished` worker is in flight to the first
- *   and not mid-turn, idle and not a live source to the others (BB-292 #1).
+ * - `workerInFlight`, `runningWorkerReason`, `idleInActiveStage`: a parked
+ *   `finished` worker is in flight to the first and not mid-turn to the second,
+ *   and idle to the third (BB-292 #1).
  * - `approvals.gate`: the old surface gate, built without the decide mark or
  *   the recorded project approvals, against the assessment (BB-292 #2).
  * - `approvals.pageRefusal`: the page action's refusal on a met gate (BB-292 #3).
- * - `noWakeSource`: the report-time flag against the stall recomputed from
- *   the observable rows.
+ *
+ * BB-414 (C4) retires the `noWakeSource` surface with the column it compared:
+ * the flag is no longer written, and the derived stall is the one answer every
+ * surface reads through `derivedStalled`.
  *
  * BB-322 keeps the gate comparison as the soak's evidence that the consumer's
  * answer still matches the predicate it retired; a new `approvals.gate` row is
  * a real difference, not a fixture. It is read through `pullGate`, the same
  * single `prGate` site, so no second call site appears.
+ *
+ * BB-380 (C2) adds the shadow composer's own surfaces: `compose.waits` and
+ * `compose.holds` (BB-387/C3 retired `compose.gate`, since the gate now comes
+ * from the composed answer and cannot diverge from it; BB-400/C5 retired
+ * `compose.liveness`, since `assess()` now reads idle and stalled from the
+ * composed answer and they cannot diverge either). BB-412 (C6) completes
+ * `compose.holds` and adds `compose.resources`. The composed answer is a
+ * refactor of today's derivation, so a row on one of them is a defect, not a
+ * fixture. BB-415 (C8) adds `compose.reasons`: the reason codes the look
+ * declined against the composed codes, both sorted. The recorded side is the
+ * codes `decline()` wrote in the same look, not the binding's whole
+ * non-action history (whose store merge never removes a code), and both sides
+ * are restricted to `CONTRIBUTED_REASON_CODES`, the codes a contributor owns.
+ * A row here is expected evidence, not a defect: the composer derives only the
+ * reasons the rows in hand can express, so an owned code that needs a source
+ * call or a merge race shows as a divergence until the consumer slice gives it
+ * a home. The `declined` set is passed by the reconcile once the look ends,
+ * because the per-pull declines happen after `assess()` composes.
+ * Each old side is derived here from the raw rows (the binding, the
+ * snapshot, the deployments and the workers), never from the composer's own
+ * output. The comparison runs only when the caller passes the composed
+ * answer; the C1 characterization tests call `compare` without one and see the
+ * seven surfaces they pin.
  */
-export function compare(input: AssessmentInput, assessment: Assessment): Divergence[] {
+export function compare(input: AssessmentInput, assessment: Assessment, composed?: ComposedAssessment, declined?: ReadonlySet<string>): Divergence[] {
   const { binding, observed, ownPulls, projectApprovals, workers } = input;
   const out: Divergence[] = [];
   const add = (surface: string, old: string, next: string, inputs: Divergence["inputs"]): void => {
@@ -447,7 +446,6 @@ export function compare(input: AssessmentInput, assessment: Assessment): Diverge
     if (anyWorkerInFlight(workers)) add("workerInFlight", "in-flight", "parked", workerInputs);
     if (runningWorkerReason(workers) === null) add("runningWorkerReason", "not-mid-turn", "parked", workerInputs);
     if (assessment.liveness.idleBase) add("idleInActiveStage", "idle", "parked", workerInputs);
-    if (!assessment.liveness.live) add("hasLiveWakeSource", "no-live-source", "parked", workerInputs);
   }
 
   // (2) The gate inputs, and (3) the page's refusal text.
@@ -469,22 +467,157 @@ export function compare(input: AssessmentInput, assessment: Assessment): Diverge
     if (pageRefusal !== null && assessed.met) add("approvals.pageRefusal", pageRefusal, "met", gateInputs);
   }
 
-  // (4) The report-time no-wake-source flag against the stall recomputed from
-  // the rows. `hasLiveWakeSource`, `idleInActiveStage` and `stuckDue` are the
-  // assessment's own derivation, so they are compared by construction; only
-  // the flag and the observed stall can disagree.
-  add("noWakeSource", binding.noWakeSource ? "no-wake-source" : "source-or-no-wait", assessment.liveness.stalled ? "no-wake-source" : "source-or-no-wait", {
-    binding: binding.id,
-    live: assessment.liveness.live,
-    idle: assessment.liveness.idle,
-    stuck: assessment.liveness.stuck,
-    readyPassed: assessment.gate.readyPassed,
-    requeueUntil: binding.requeueUntil,
-    phase: binding.phase,
-    // The row the predicates read, as a boolean, never the wait text.
-    hasWait: (binding.status?.waitingOn ?? "").trim() !== "",
-    waitKind: binding.wait?.kind ?? null,
-    waitLive: assessment.liveness.waitLive === true,
-  });
+  // (4) BB-380 (C2): the shadow composer's waits and holds against the
+  // assessment. The composed answer is computed from the same rows by the
+  // in-process contributors; a difference here is a defect in the refactor, so
+  // the row is the evidence the next slice's consumer can rely on the
+  // composed answer. Nothing reads the composed answer yet. BB-387 (C3)
+  // retired the `compose.gate` comparison: the gate now comes from the composed
+  // answer, so it cannot diverge.
+  if (composed !== undefined) {
+    // BB-418 (BB-291 C10): the existing `compose.*` surfaces compare the
+    // in-process answer against the rows. A contribution served for a source
+    // with no in-process contributor is new and not derivable from those rows,
+    // so it is left to `compose.served` below; a served contribution for a
+    // built-in source is never folded, so it is not in `composed` either. The
+    // in-process-only composition is the same object when nothing is served.
+    const core = input.served === undefined || input.served.length === 0 ? composed : composeAssessment({ ...input, served: undefined });
+    // The typed wait the assessment derived, against the composed item. A
+    // binding has at most one stored typed wait, so the match is by kind and ref.
+    const composedWait = core.waits.find((w) => w.kind === (assessment.wait?.kind ?? "") && w.ref === (assessment.wait?.ref ?? "")) ?? null;
+    if (assessment.wait === null) {
+      if (core.waits.length > 0) add("compose.waits", "none", core.waits.map((w) => `${w.kind} ${w.ref}`).join(","), { binding: binding.id });
+    } else if (composedWait === null) {
+      add("compose.waits", `${assessment.wait.kind} ${assessment.wait.ref}`, "none", { binding: binding.id });
+    } else {
+      const composedWaitText = `${composedWait.live}|${composedWait.fingerprint ?? ""}|${composedWait.overdueMs ?? ""}`;
+      const assessedWaitText = `${assessment.liveness.waitLive}|${assessment.liveness.waited ?? ""}|${assessment.liveness.overdueMs ?? ""}`;
+      if (composedWaitText !== assessedWaitText) add("compose.waits", assessedWaitText, composedWaitText, { binding: binding.id, kind: assessment.wait.kind });
+    }
+
+    // BB-412 (C6): the binding's holds, derived from the raw fields. The
+    // ready-gate hold is held while the binding is in the spec stage (the
+    // playbook's Todo) and the ready gate has not passed.
+    const holdBehind = binding.holdBehind ?? [];
+    const holdStack = binding.holdStack ?? [];
+    const mergeBehind = binding.mergeBehind ?? [];
+    const readyPassed = gateState(input.playbook, binding.ready, input.currentSpecHash).passed;
+    const assessedHolds = [
+      `hold:${binding.hold !== null}`,
+      `ending:${binding.ending !== null}`,
+      `requeue:${binding.requeueUntil !== null && binding.requeueUntil > input.now}`,
+      `behind:${holdBehind.length > 0}`,
+      `stack:${holdStack.length > 0}`,
+      `merge-behind:${mergeBehind.length > 0}`,
+      `ready-gate:${isStartStage(input.playbook.stages, binding.stage) && !readyPassed}`,
+    ].join(",");
+    const composedHolds = core.holds.map((h) => `${h.id}:${h.held}`).join(",");
+    if (assessedHolds !== composedHolds) {
+      add("compose.holds", assessedHolds, composedHolds, {
+        binding: binding.id,
+        hold: binding.hold !== null,
+        ending: binding.ending !== null,
+        requeue: binding.requeueUntil !== null && binding.requeueUntil > input.now,
+        behind: holdBehind.join(","),
+        stack: holdStack.join(","),
+        mergeBehind: mergeBehind.join(","),
+        readyPassed,
+        stage: binding.stage,
+      });
+    }
+
+    // BB-412 (C6): the composed resources against the rows. `active` is
+    // whether the resource is live; the idle wake still reads the own-pull
+    // (`open-pull`) resources, so a linked pull no worker reported, a parked
+    // worker, an unsettled deployment and a live waited pull are resources
+    // whose effect on idle is the named fixture, not a divergence. The two
+    // sides are sorted so contributor order never reads as a difference.
+    const gateMetByPull = new Map(assessment.gate.pulls.map((p) => [lc(p.pull), p.met]));
+    const watchedPulls = input.watchedPulls ?? input.gatePulls ?? ownPulls;
+    const assessedResources: string[] = [];
+    let pullWatch = false;
+    for (const e of ownPullEntities(observed, input.gatePulls ?? ownPulls)) {
+      const open = pullIsOpen(e) && !(gateMetByPull.get(lc(e.key)) ?? false);
+      assessedResources.push(`open-pull:${lc(e.key)}:${open && isOwn(e, ownPulls)}`);
+      if (binding.kind === "ticket" && watchedPulls.has(lc(e.key)) && open) pullWatch = true;
+    }
+    if (binding.kind === "ticket") assessedResources.push(`pull-watch:${pullWatch}`);
+    for (const key of leasedLinkedPullKeys(input)) assessedResources.push(`linked-pull:${lc(key)}:true`);
+    const waitedKey = waitedPullKey(binding.wait ?? null);
+    if (waitedKey !== null) assessedResources.push(`waited-pull:${waitedKey}:${typedWaitLive(binding.wait!, input)}`);
+    for (const [key, w] of Object.entries(binding.deployments)) assessedResources.push(`deployment:${lc(key)}:${w.state === "merged" || w.state === "deploying"}`);
+    assessedResources.push(`workers:${workers.some((w) => w.status === "running" || (w.status === "finished" && w.parkedWaitingOn !== null))}`);
+    assessedResources.push(`parked-workers:${workers.some((w) => w.status === "finished" && w.parkedWaitingOn !== null)}`);
+    assessedResources.push(`escalations:${input.escalations.length > 0}`);
+    assessedResources.push(`needs:${input.needs.length > 0}`);
+    const composedResources = core.resources.map((r) => `${r.id}:${r.active}`);
+    assessedResources.sort();
+    composedResources.sort();
+    if (assessedResources.join(",") !== composedResources.join(",")) {
+      add("compose.resources", assessedResources.join(","), composedResources.join(","), {
+        binding: binding.id,
+        resources: core.resources.length,
+        workers: workers.length,
+        deployments: Object.keys(binding.deployments).length,
+        linkedPulls: leasedLinkedPullKeys(input).length,
+        waitKind: binding.wait?.kind ?? null,
+      });
+    }
+
+    // BB-415 (C8): the codes this look declined against the composed codes.
+    // Both sides are sorted, so contributor order is not a difference, and both
+    // are restricted to the codes a contributor owns: the reconcile-level codes
+    // (`nothing-to-do`, `worker-busy`, ...) are not a composer concern and would
+    // otherwise make the surface never run clean. `declined` is the codes
+    // `decline()` wrote in this look, so a stale code from an earlier look is
+    // not compared. `inputs` carries counts and the codes, never free text.
+    //
+    // BB-416: both sides key the distinct code set, not occurrences. The
+    // recorded side is a `Set`, so a code is held once however many pulls
+    // declined it; the composer deliberately emits one `Reason` per pull (the
+    // detail names the pull), so several foreign-owner pulls compose
+    // `pull-foreign-owner` once per pull. Comparing occurrences read as
+    // recorded 1 vs composed 14 on a binding with fourteen foreign pulls, and
+    // would never clear. The Reason shape is unchanged; only this comparison
+    // dedupes.
+    if (declined !== undefined) {
+      const recordedReasons = [...declined].filter((c) => isNonActionCode(c) && CONTRIBUTED_REASON_CODES.has(c)).sort();
+      // `deferred` is the one local reason the composer approximates: it
+      // composes it whenever the binding is on hold. The reconcile declines
+      // `nothing-to-do` or `worker-busy` before it ever reaches its own defer
+      // check, so a held binding with nothing changed or a busy steward would
+      // otherwise read as `""` against `deferred` on most looks.
+      const composedReasons = [
+        ...new Set(
+          core.reasons
+            .filter((r) => r.code !== "deferred" || (!declined.has("nothing-to-do") && !declined.has("worker-busy")))
+            .map((r) => r.code),
+        ),
+      ].sort();
+      if (recordedReasons.join(",") !== composedReasons.join(",")) {
+        add("compose.reasons", recordedReasons.join(","), composedReasons.join(","), {
+          binding: binding.id,
+          recorded: recordedReasons.length,
+          composed: composedReasons.length,
+        });
+      }
+    }
+
+    // BB-418 (BB-291 C10): the contribution a source served over the source
+    // contract, against what the in-process contributor would have said. A
+    // source with an in-process contributor is shadowed here and never folded
+    // by `composeAssessment`, so it cannot set or remove the core's items; a
+    // source with no in-process contributor has nothing to compare and folds
+    // additively instead. There is no live source serving in production, so
+    // this surface is empty there. Both sides are canonical text, so
+    // contributor order is not a difference.
+    for (const served of input.served ?? []) {
+      const inProcess = inProcessContributor(served.source);
+      if (inProcess === null) continue;
+      const expected = contributionText(inProcess.contribute(input));
+      const actual = contributionText(served);
+      if (expected !== actual) add("compose.served", expected, actual, { binding: binding.id, source: served.source });
+    }
+  }
   return out;
 }

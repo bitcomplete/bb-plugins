@@ -22,6 +22,7 @@ import { z } from "zod";
 import { WATCHES_CHANGED } from "./channels.js";
 import { createGhTokenReader, type TokenReader } from "./gh.js";
 import {
+  BACKLOG_ISSUES_QUERY,
   DEPENDENCY_GRAPH_QUERY,
   FILE_AT_REF_QUERY,
   GITHUB_API_URL,
@@ -43,6 +44,7 @@ import {
   kindName,
   labelAlreadyExists,
   labelPath,
+  parseBacklogIssues,
   parseCompare,
   parseCreatedComment,
   parseCreatedIssue,
@@ -77,9 +79,9 @@ import {
 } from "./github.js";
 import { createHooksLoop, HOOKS_URL_ENV, type Lease, type Rejection } from "./hooks-client.js";
 import { createPoller, DEFAULT_POLL_TIMING, RateLimitError, type PollResult, type Poller, type PollerTiming } from "./poller.js";
-import { deploymentSchema, ringStewards, signedBy, sourceContract, STEWARDS_PLUGIN_ID, workflowRunSchema, type AdoptableEntity, type Deployment, type EntitySnapshot, type SearchIssue, type WorkflowRun } from "./source-contract.js";
+import { deploymentSchema, ringStewards, signedBy, sourceContract, STEWARDS_PLUGIN_ID, workflowRunSchema, type AdoptableEntity, type BacklogIssue, type Deployment, type EntitySnapshot, type SearchIssue, type WorkflowRun } from "./source-contract.js";
 import { buildUsage, createRefusals, formatUsage, usageViewSchema, type InterestView } from "./usage.js";
-import { compare, createCheckQueue, createWatchStore, initialCursors, snapshotOf, WATCH_MIGRATIONS, type WatchRow } from "./watch.js";
+import { compare, createCheckQueue, createWatchStore, initialCursors, initialNoChecks, NO_CHECKS_GRACE_MS, snapshotOf, WATCH_MIGRATIONS, type WatchRow } from "./watch.js";
 
 export { WATCHES_CHANGED };
 
@@ -120,6 +122,10 @@ export const RATE_LIMIT_FLOOR = 10;
 
 /** How many deployments one poll reads the status of per repository, newest first. */
 export const DEPLOYMENTS_PER_POLL = 20;
+
+/** One page of a repository's open backlog, and the most one `sourceBacklog` call returns in all (BB-396). */
+const BACKLOG_PAGE = 100;
+const BACKLOG_MAX = 1000;
 
 /** How many entity cursors the poller remembers before it drops the oldest. */
 export const INTEREST_CURSOR_MAX = 5000;
@@ -355,7 +361,10 @@ export function createGitHubPlugin(deps: GitHubPluginDeps): (bb: BbPluginApi) =>
     /** Read the target once and settle every watch on it against what it remembers. */
     async function checkKey(key: string): Promise<void> {
       const watching = watches.forKey(key);
-      if (watching.length === 0) return;
+      if (watching.length === 0) {
+        clearNoChecksTimer(key);
+        return;
+      }
       const ref = parseRefKey(key);
       let target: Target | null;
       try {
@@ -371,7 +380,7 @@ export function createGitHubPlugin(deps: GitHubPluginDeps): (bb: BbPluginApi) =>
           await dropInvisible(watch);
           continue;
         }
-        const outcome = compare(watch, target);
+        const outcome = compare(watch, target, deps.now());
         if (outcome.message === null) {
           watches.advance(watch.threadId, watch.key, outcome, false);
           continue;
@@ -381,10 +390,64 @@ export function createGitHubPlugin(deps: GitHubPluginDeps): (bb: BbPluginApi) =>
         else if (sent === "sent") watches.advance(watch.threadId, watch.key, outcome, true);
         if (sent !== "failed") announceWatches();
       }
+      scheduleNoChecks(key);
     }
 
     const checks = createCheckQueue(checkKey, { onError: (key, error) => bb.log.warn(`GitHub watch check of ${key} failed: ${errorMessage(error)}`) });
     bb.onDispose(() => checks.stop());
+
+    // A head with no checks produces no doorbell after the push, and the
+    // baseline sweep can be up to ten minutes late, so a one-shot timer rings
+    // the key at `since + grace`. It is re-armed after every check from the
+    // stored rows, and at start for any row already pending; the baseline and
+    // down sweeps are the backstop when the timer has already fired and the
+    // wake could not be sent.
+    const noChecksTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+    function clearNoChecksTimer(key: string): void {
+      const timer = noChecksTimers.get(key);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        noChecksTimers.delete(key);
+      }
+    }
+
+    /** The soonest `since + grace` among a key's watches with a pending, unwoken no-checks head. */
+    function noChecksDue(key: string): number | null {
+      let due: number | null = null;
+      for (const watch of watches.forKey(key)) {
+        const since = watch.noChecksSince;
+        if (since === null || watch.noChecksWoken === since.sha) continue;
+        const at = since.at + NO_CHECKS_GRACE_MS;
+        if (due === null || at < due) due = at;
+      }
+      return due;
+    }
+
+    /** Arm the one-shot check at the grace. `past` arms a stored row already past it (plugin start). */
+    function scheduleNoChecks(key: string, past = false): void {
+      clearNoChecksTimer(key);
+      const due = noChecksDue(key);
+      if (due === null) return;
+      const now = deps.now();
+      if (!past && now >= due) return; // the grace was just checked; the sweep is the backstop
+      noChecksTimers.set(
+        key,
+        setTimeout(() => {
+          noChecksTimers.delete(key);
+          checks.ring(key);
+        }, Math.max(0, due - now)),
+      );
+    }
+
+    bb.onDispose(() => {
+      for (const timer of noChecksTimers.values()) clearTimeout(timer);
+      noChecksTimers.clear();
+    });
+
+    // A row that was already waiting when the server restarted: ring it now
+    // when its grace has passed, or at the grace when it has not.
+    for (const key of watches.keys()) scheduleNoChecks(key, true);
 
     async function sweep(reason: string): Promise<void> {
       const expired = watches.expire();
@@ -1008,11 +1071,30 @@ export function createGitHubPlugin(deps: GitHubPluginDeps): (bb: BbPluginApi) =>
         return { issues: issues.slice(0, limit), unsupported: false, errors };
       },
 
-      // A team's whole backlog is a Linear read; GitHub has no such notion.
-      // Stewards tells "this source cannot do it" apart from an empty list
-      // and from a read error, so this is a typed answer, not a throw.
-      async sourceBacklog() {
-        return { issues: [], unsupported: true, truncated: false, errors: [] };
+      // A repository's whole open backlog (BB-396), read-only: every open
+      // issue, unlabelled and unassigned included, oldest first. The `team`
+      // input carries the repository (`owner/repo`) on this source. Pull
+      // requests are not in GitHub's `issues` connection, so none are read.
+      // Pages stop at the cap and `truncated` says the cap cut the list rather
+      // than the list having ended; a repository that cannot be read is an
+      // error, never an empty-but-successful list.
+      async sourceBacklog({ team }) {
+        const repo = parseRepo(team);
+        if (repo === null) return { issues: [], unsupported: false, truncated: false, errors: [`${team}: not owner/repo`] };
+        try {
+          const issues: BacklogIssue[] = [];
+          let after: string | null = null;
+          do {
+            const page = parseBacklogIssues(await query(BACKLOG_ISSUES_QUERY, { ...repo, first: BACKLOG_PAGE, after }, checkSignal()));
+            if (page === null) return { issues: [], unsupported: false, truncated: false, errors: [`${team}: no such repository, or it is not visible to the signed-in GitHub user`] };
+            issues.push(...page.issues);
+            after = page.next;
+          } while (after !== null && issues.length < BACKLOG_MAX);
+          const truncated = after !== null || issues.length > BACKLOG_MAX;
+          return { issues: issues.slice(0, BACKLOG_MAX), unsupported: false, truncated, errors: [] };
+        } catch (error) {
+          return { issues: [], unsupported: false, truncated: false, errors: [`${team}: ${errorMessage(error)}`] };
+        }
       },
 
       // BB-360: the source-neutral ticket_update. GitHub issues carry labels
@@ -1387,9 +1469,9 @@ export function createGitHubPlugin(deps: GitHubPluginDeps): (bb: BbPluginApi) =>
     bb.agents.registerTool({
       name: "github_watch",
       description:
-        "Watch a GitHub pull request or issue from this thread: when it is merged, closed or reopened, when a review is submitted or requested, when its checks finish or fail, when commits are pushed, when labels, assignees or title change, or when someone else comments, this thread is sent a message describing the change (which starts a new turn if the thread is idle). Use it when there is nothing to do until the PR or issue moves, then end the turn instead of polling. A thread can watch up to 10; a watch nobody has woken in a week is dropped.",
+        "Watch a GitHub pull request or issue from this thread: when it is merged, closed or reopened, when a review is submitted or requested, when its checks finish or fail, when an open head has had no checks for a while, when commits are pushed, when labels, assignees or title change, or when someone else comments, this thread is sent a message describing the change (which starts a new turn if the thread is idle). Use it when there is nothing to do until the PR or issue moves, then end the turn instead of polling. A thread can watch up to 10; a watch nobody has woken in a week is dropped.",
       instructions:
-        "This bb server is signed in to GitHub as the user; use gh on the machine for reading and writing GitHub. When nothing can be done until a pull request or issue changes (a review you asked for, checks you are waiting on, a question you asked in a comment), call github_watch with its URL or owner/repo#number and end the turn rather than polling: the thread is messaged when it changes.",
+        "This bb server is signed in to GitHub as the user; use gh on the machine for reading and writing GitHub. When nothing can be done until a pull request or issue changes (a review you asked for, checks you are waiting on, a question you asked in a comment), call github_watch with its URL or owner/repo#number and end the turn rather than polling: the thread is messaged when it changes. A step that waits mid-flow — checks after a push, a reviewer's verdict — may span a turn boundary: the wake carries the changed fields, including the checks rollup and the failing check names, so the step resumes from it with nothing lost. Do not hold the turn in a sleep loop over gh pr checks or gh pr view, and do not run gh pr checks --watch, when this tool is present.",
       presentation: { label: { pending: "Watching on GitHub", completed: "Watching on GitHub" } },
       parameters: z.object({ ref: refInput }),
       async execute({ ref: input }, { threadId, projectId, signal }) {
@@ -1404,6 +1486,8 @@ export function createGitHubPlugin(deps: GitHubPluginDeps): (bb: BbPluginApi) =>
             key: target.key,
             kind: target.kind,
             snapshot: snapshotOf(target),
+            noChecksSince: initialNoChecks(target, deps.now()),
+            noChecksWoken: null,
             ...initialCursors(target, new Date(deps.now()).toISOString()),
           });
           const what = `${kindName(target.kind)} ${target.key}: ${target.title ?? "(untitled)"}`;
@@ -1412,6 +1496,7 @@ export function createGitHubPlugin(deps: GitHubPluginDeps): (bb: BbPluginApi) =>
           }
           if (added.outcome === "already") return `Already watching ${what}. This thread will be messaged when it changes; you can end the turn.`;
           announceWatches();
+          scheduleNoChecks(target.key);
           if (hooksUrl === "") {
             // No hooks service: the watch is picked up by the poller's next
             // round. Poke it so a watch added just after a poll is not left

@@ -75,6 +75,13 @@ what they did (commented, approved, requested changes, commented on
 `path`) and body (long bodies trimmed). One message carries everything
 since the thread last looked, however many webhooks it took.
 
+A head with no CI: an open pull request whose head commit has had no
+check runs and no statuses for five minutes wakes the thread once, with a
+message naming the head and how long it has been and saying the
+`pull_request` workflow may not have run. A check or status appearing, or
+a new head, resets it; a closed or merged pull request and an issue never
+wake this way. The grace is a fixed five minutes.
+
 A thread's own comments: `gh` comments as the developer, so the plugin
 cannot tell a thread's comment from the developer's by author. The skill
 asks a thread to end any comment it posts with
@@ -146,7 +153,11 @@ a change to one belongs in the other.
 
 `BB_HOOKS_URL` is the address of the hooks service. It is read from the
 server's environment only; there is no setting. With it, `github_watch`
-leases the target on the hooks service and is woken by a doorbell.
+leases the target on the hooks service and is woken by a doorbell. When the
+service is configured with a subscriber bearer token, set `BB_HOOKS_TOKEN`
+beside it: every subscriber request carries `Authorization: Bearer <token>`,
+and with it unset none is sent. The wire contract is
+[hooks-service/docs/hooks.md](https://github.com/bitcomplete/bb-plugins/blob/main/hooks-service/docs/hooks.md).
 
 Without it the plugin runs in **polling mode**: `github_watch` still
 succeeds, and a plain timer (`poller.ts`, five minutes by default)
@@ -160,7 +171,9 @@ settings page. Polling needs no hooks service and no new credential: it
 uses the same `gh` login.
 
 The webhook itself is configured once per GitHub organization, by hand,
-in the hooks service; the hooks contract has the steps and the event list.
+in the hooks service; the [hooks
+contract](https://github.com/bitcomplete/bb-plugins/blob/main/hooks-service/docs/hooks.md)
+has the steps and the event list.
 
 ## Development
 

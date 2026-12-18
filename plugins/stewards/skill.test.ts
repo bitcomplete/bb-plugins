@@ -54,6 +54,14 @@ describe("the shipped pr-reviewer skill's product ack (BB-207)", () => {
 const stewardsSkill = readFileSync(fileURLToPath(new URL("./skills/stewards/SKILL.md", import.meta.url)), "utf8");
 const onboardingSkill = readFileSync(fileURLToPath(new URL("./skills/onboarding/SKILL.md", import.meta.url)), "utf8");
 
+// BB-405: the shipped skill text states project-specific restart details
+// generically, so it reads for any project.
+describe("the shipped stewards skill names no project-specific restart detail (BB-405)", () => {
+  it("keeps bb-gate, the router probe and the pod's commit file out of the shipped text", () => {
+    expect(stewardsSkill).not.toMatch(/bb-gate|_bb-gate|\/opt\/bb-plugins-commit|quiet window/u);
+  });
+});
+
 describe("the shipped stewards skill's child filing (BB-250, BB-360)", () => {
   it("files a child through the source-neutral ticket_file, naming the parent", () => {
     expect(stewardsSkill).toContain("### Filing a child");
@@ -100,21 +108,25 @@ describe("the shipped skills' stacked-PR rule (BB-264)", () => {
   });
 });
 
-// BB-267: a by-hand step outside the repos that a feature needs (an app scope,
-// a webhook, a registry entry, a firewall rule) is a configure escalation, and
-// the project steward fails item 5 on a spec that leaves it as a README line
-// or a follow-up.
-describe("the shipped stewards skill's by-hand configure step (BB-267)", () => {
-  it("raises it as an escalation, not a README line, and fails item 5 when a spec leaves it undocumented", () => {
+// BB-267 / BB-368: a by-hand step outside the repos that a feature needs (an
+// app scope, a webhook, a registry entry, a firewall rule) is named in the
+// spec turn with the trigger that makes it doable and escalated when that
+// trigger has happened; the project steward meets item 5 on a named step and
+// fails it on a README line or a follow-up with no trigger.
+describe("the shipped stewards skill's by-hand configure step (BB-267, BB-368)", () => {
+  it("names the step with its trigger in the spec, escalates at the trigger, and meets item 5 on the name", () => {
     expect(stewardsSkill).toContain("A by-hand step outside the repos the feature needs to work");
-    expect(stewardsSkill).toMatch(/an app scope, a webhook, a registry entry, a firewall rule/u);
-    expect(stewardsSkill).toMatch(/a `configure`\s+escalation raised in the spec turn/u);
+    expect(stewardsSkill).toMatch(/an\s+app scope, a webhook, a registry entry, a firewall rule/u);
+    expect(stewardsSkill).toMatch(/Name it in the spec turn with the\s+trigger that makes it doable/u);
+    expect(stewardsSkill).toMatch(/a pull request opening, a merge, a deploy/u);
+    expect(stewardsSkill).toMatch(/raise the escalation when that trigger has happened/u);
     expect(stewardsSkill).toMatch(/kind:\s+"decision"/u);
     expect(stewardsSkill).toMatch(/never a README\s+line or a closing-comment follow-up/u);
     expect(stewardsSkill).toMatch(/raise that step again/u);
     expect(stewardsSkill).toMatch(/the user's to grant/u);
-    expect(stewardsSkill).toMatch(/never decides it itself/u);
-    expect(stewardsSkill).toMatch(/Fail checklist item 5/u);
+    expect(stewardsSkill).toMatch(/never\s+decides it itself/u);
+    expect(stewardsSkill).toMatch(/Checklist item 5 is met\s+when the spec names a by-hand step/u);
+    expect(stewardsSkill).toMatch(/do not decline a\s+spec for deferring it to its trigger/u);
     expect(stewardsSkill).toMatch(/must be raised again\s+rather than settling/u);
   });
 });
@@ -160,5 +172,38 @@ describe("the shipped build-tickets skill's cleanup report (BB-357)", () => {
   it("asks the worker's final message to list left-behind cleanup and whether its ticket exists", () => {
     expect(buildTicketsSkill).toMatch(/List any cleanup the pull request leaves behind/u);
     expect(buildTicketsSkill).toMatch(/in this ticket's\nscope or a filed follow-up ticket, naming its key/u);
+  });
+});
+
+// BB-362: a local-only project has no label, so the onboarding skill asks
+// about `bb-managed` only when a label-based source is in use.
+describe("the onboarding skill's label question (BB-362)", () => {
+  it("asks about the label only when the project lists a Linear team or a GitHub issue repo", () => {
+    expect(onboardingSkill).toMatch(/ask only when the\s+project lists a Linear team or a GitHub repo it files issues in/u);
+    expect(onboardingSkill).toMatch(/a\s+local-only project adopts by state and needs no label/u);
+  });
+});
+
+// BB-364: the onboarding skill must work on a stock bb with no Linear plugin
+// and no repos.json: the survey reports Linear `available: false` without
+// derailing the interview, the interview asks for the time zone and the local
+// prefix, and it never asks about Linear teams or labels when there is no
+// Linear.
+describe("the onboarding skill's stock-install path (BB-364)", () => {
+  it("handles a no-Linear survey, asks for the zone and prefix, and never assumes repos.json", () => {
+    expect(onboardingSkill).toMatch(/the Linear section reads `available: false`/u);
+    expect(onboardingSkill).toMatch(/do not ask about Linear teams or\s+labels at all/u);
+    expect(onboardingSkill).toMatch(/the local ticket key prefix/u);
+    expect(onboardingSkill).toMatch(/no\s+`repos\.json`/u);
+    // init is told not to ask Linear on a stock install.
+    expect(onboardingSkill).toMatch(/run `init` with no `--teams`/u);
+    expect(onboardingSkill).toMatch(/--timezone[\s\S]*?--prefix/u);
+  });
+
+  it("splits the guidance landing and decide-list paths for a native single-repo project", () => {
+    expect(onboardingSkill).toMatch(/on a native single-repo project commit the\s+branch and open the guidance pull request on the repo yourself/u);
+    expect(onboardingSkill).toMatch(/the paths are relative to the repo root/u);
+    // The bare multi-repo-only instruction is gone.
+    expect(onboardingSkill).not.toMatch(/publish with `workspace_publish_guidance`, and open a\s+pull request/u);
   });
 });

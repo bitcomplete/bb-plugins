@@ -2,16 +2,17 @@ import Database from "better-sqlite3";
 import { makePluginAgentConfigurationContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it, vi } from "vitest";
 import { PROJECT_CHANGED } from "./channels.js";
-import { PROJECT_FILE, playbookPath } from "./config.js";
+import { PROJECT_FILE, parsePlaybook, playbookPath } from "./config.js";
 import { ROLES_FILE } from "./roles.js";
 import { comment, crashingPod, githubIssue, issue, parkedWorker, pull, warningEvent } from "./fixtures.js";
 import { kubectlRefusal, type KubectlResult } from "./kubectl.js";
 import { retiredLessonAnchor, withLessonAnchor } from "./lessons.js";
 import { guidanceUnitId } from "./guidance.js";
 import { parseDotenvValue, refreshPrompt, secretVariable, STEWARDS_SKILLS } from "./server.js";
+import { derivedStalled, specHash, specText } from "./reconcile.js";
 import { SOURCE_PLUGIN_IDS, type EntitySnapshot } from "./source-contract.js";
 import { MIGRATIONS, ESCALATED_NEED_KINDS, NEEDS_KINDS, STEWARD_NEED_KINDS, needChoices, type Binding } from "./store.js";
-import { GITHUB_ISSUES, GITHUB_PRS, GITHUB_REVIEWS, LINEAR_TICKETS, OPS_WATCH, DEPS_ALERTS, DEPS_PRS, PLAYBOOK_TEMPLATES, projectFileTemplate, stampedTemplate } from "./templates.js";
+import { GITHUB_ISSUES, GITHUB_PRS, GITHUB_REVIEWS, INITIATIVE, LINEAR_TICKETS, LOCAL_TICKETS, OPS_WATCH, DEPS_ALERTS, DEPS_PRS, PLAYBOOK_TEMPLATES, projectFileTemplate, stampedTemplate } from "./templates.js";
 import { parseTemplateStamp, templateHash } from "./template-stamp.js";
 import { STANDING_RULES } from "./wake.js";
 import { setup, SHIPPED_SKILLS } from "./test-world.js";
@@ -523,6 +524,10 @@ describe("a Linear ticket steward", () => {
     expect(config.instructions).toContain(`your thread id is ${steward}`);
     expect(config.instructions).toContain(`_— from bb thread ${steward}_`);
     expect(config.instructions).toMatch(/add no signature to what you pass them/u);
+    // BB-362: a steward is told to use the neutral ticket tools, whatever its
+    // source.
+    expect(config.instructions).toMatch(/The ticket_ tools sign for you/u);
+    expect(config.instructions).not.toMatch(/linear_[a-z_]+/u);
   });
 
   it("says news that arrived while the steward was busy once", async () => {
@@ -1596,6 +1601,97 @@ describe("scheduling overlapping work", () => {
     expect(toProject().filter((s) => /scheduling requested/u.test(s.text))).toHaveLength(1);
   });
 
+  it("wakes a steward that reported a typed `binding` wait when the waited binding ends (BB-410)", async () => {
+    const { t, second, toSecond } = await two();
+    // ENG-13's steward waits on ENG-12 with a typed binding wait, no free text.
+    // The ref is lowercased: the match is case-insensitive.
+    await t.tool("steward_report", { ...building, wait: { kind: "binding", ref: "eng-12" } }, second);
+    const b13 = t.hooks.store.find("ENG-13")!;
+    expect(b13.wait).toEqual({ kind: "binding", ref: "eng-12" });
+    expect(b13.status?.waitingOn).toBeNull();
+    const wakes = toSecond().length;
+    // ENG-12 reaches Done with its pull request merged: the binding ends.
+    t.entities.set("acme/web#7", pull({ state: "merged" }, { merged: true }));
+    t.entities.set("uuid-12", issue({ state: "Done", stateType: "completed", ...linked }));
+    await t.ring("linear", "uuid-12");
+    expect(toSecond().length).toBe(wakes + 1);
+    const wake = toSecond().at(-1)!.text;
+    expect(wake).toMatch(/ENG-12, which you waited on, (reached Done|ended \(terminal\))/u);
+    expect(wake).toMatch(/The wait is cleared; report what you are waiting on next/u);
+    // The stale wait is cleared, so the next look cannot re-derive it live.
+    expect(t.hooks.store.find("ENG-13")!.wait).toBeNull();
+  });
+
+  it("wakes a typed `binding` wait when the waited binding merges all its pull requests (BB-410)", async () => {
+    const { t, second, toSecond } = await two();
+    await t.tool("steward_report", { ...building, wait: { kind: "binding", ref: "ENG-12" } }, second);
+    const wakes = toSecond().length;
+    t.entities.set("acme/web#7", pull({ state: "merged" }, { merged: true }));
+    await t.ring("github", "acme/web#7");
+    expect(toSecond().length).toBe(wakes + 1);
+    expect(toSecond().at(-1)!.text).toMatch(/ENG-12, which you waited on, merged its pull requests/u);
+    expect(t.hooks.store.find("ENG-13")!.wait).toBeNull();
+  });
+
+  it("wakes a steward that reported a typed `person` wait when its plain project question closes (BB-411)", async () => {
+    const { t, second, toSecond } = await two();
+    // A plain project question, no escalation and no binding: closing it wakes
+    // only the project steward today, so the binding that reported the wait
+    // must be released by the item-close hook.
+    const q = t.hooks.store.ask({ projectId: "p1", bindingId: null, escalationId: null, question: "Freeze on Friday?", context: null });
+    await t.tool("steward_report", { ...building, waitingOn: "the answer", wait: { kind: "person", ref: q.id } }, second);
+    expect(t.hooks.store.find("ENG-13")!.wait).toEqual({ kind: "person", ref: q.id });
+    const wakes = toSecond().length;
+    const res = await t.harness.callRpc("stewardsAnswerQuestion", { questionId: q.id, answer: "Yes." }, { experimental_caller: { kind: "client" } });
+    expect(res).toMatchObject({ ok: true, message: "Closed." });
+    await t.flush();
+    expect(toSecond().length).toBe(wakes + 1);
+    const wake = toSecond().at(-1)!.text;
+    expect(wake).toMatch(new RegExp(`${q.id}, which you waited on, closed\\.`, "u"));
+    expect(wake).toMatch(/The wait is cleared; report what you are waiting on next/u);
+    // The stale wait is cleared, so the next look cannot re-derive it live.
+    expect(t.hooks.store.find("ENG-13")!.wait).toBeNull();
+  });
+
+  it("wakes a typed `person` wait when the project steward closes the plain question from a thread (BB-411)", async () => {
+    const { t, project, second, toSecond } = await two();
+    const q = t.hooks.store.ask({ projectId: "p1", bindingId: null, escalationId: null, question: "Freeze on Friday?", context: null });
+    await t.tool("steward_report", { ...building, waitingOn: "the answer", wait: { kind: "person", ref: q.id } }, second);
+    expect(t.hooks.store.find("ENG-13")!.wait).toEqual({ kind: "person", ref: q.id });
+    const wakes = toSecond().length;
+    // The project steward closes it with `resolve`, not the page: the same
+    // release must run from `questionWrites`.
+    const res = await t.tool("steward_update", { resolve: q.id, answer: "Yes." }, project);
+    expect(res.error).toBe(false);
+    await t.flush();
+    expect(toSecond().length).toBe(wakes + 1);
+    expect(toSecond().at(-1)!.text).toMatch(new RegExp(`${q.id}, which you waited on, closed\\.`, "u"));
+    expect(t.hooks.store.find("ENG-13")!.wait).toBeNull();
+  });
+
+  it("does not double-note a `person` wait on the waiter's own forwarded escalation (BB-411)", async () => {
+    const { t, project, second, toSecond, toProject } = await two();
+    // ENG-13 escalates; the project steward forwards it as a question.
+    await t.tool("steward_report", { phase: "Todo", summary: "Scope unclear.", nextAction: "Wait", actor: "other", escalate: { kind: "scope", question: "Include SSO?", meanwhile: "Wait." } }, second);
+    const esc = /(esc_[\w-]+) from ENG-13/u.exec(toProject().at(-1)!.text)![1]!;
+    const forwarded = await t.tool("steward_update", { binding: "ENG-13", forward: esc }, project);
+    const qst = /(qst_[\w-]+)/u.exec(forwarded.text)![1]!;
+    // ENG-13's steward waits on its own forwarded question.
+    await t.tool("steward_report", { ...building, waitingOn: "the answer", wait: { kind: "person", ref: qst } }, second);
+    expect(t.hooks.store.find("ENG-13")!.wait).toEqual({ kind: "person", ref: qst });
+    const wakes = toSecond().length;
+    const res = await t.harness.callRpc("stewardsAnswerQuestion", { questionId: qst, answer: "Yes." }, { experimental_caller: { kind: "client" } });
+    expect(res).toMatchObject({ ok: true });
+    await t.flush();
+    // Exactly one wake: the escalation's own note. The person-wait release
+    // clears the stale wait without a second note.
+    expect(toSecond().length).toBe(wakes + 1);
+    const wake = toSecond().at(-1)!.text;
+    expect(wake).toMatch(/decided by the user: Yes\./u);
+    expect(wake).not.toMatch(/which you waited on, closed/u);
+    expect(t.hooks.store.find("ENG-13")!.wait).toBeNull();
+  });
+
   it("lets a ticket start on the project steward's word, asks again only for a new overlap, and lifts a hold when the work it waits behind ends", async () => {
     const { t, project, second, toProject } = await two();
     await t.tool("steward_report", ready, second);
@@ -2174,6 +2270,171 @@ describe("initiative endings end the binding (BB-243)", () => {
   });
 });
 
+// BB-408: an initiative's approval is pinned to its Outcome and Criteria, not
+// the whole description, and an approval stored in the old whole-description
+// form is re-pinned once its sections are unchanged.
+describe("an initiative's approval is re-pinned to its Outcome and Criteria (BB-408)", () => {
+  const description = [
+    "## Outcome",
+    "",
+    "Users can log in.",
+    "",
+    "## Criteria",
+    "",
+    "- [ ] Login works",
+    "- [ ] SSO works",
+    "",
+    "## Signals",
+    "",
+    "| Metric | Value |",
+    "| --- | --- |",
+    "| logins | 3 |",
+    "",
+    "## Calendar",
+    "",
+    "2027-01-01",
+  ].join("\n");
+  const initiativeEntity = (over: Partial<EntitySnapshot> = {}) => issue({ description, labels: ["bb-managed", "initiative"], state: "In Progress", stateType: "started", ...over });
+  const met = { checklist: [1, 2, 3, 4].map((item) => ({ item, met: true })), substantial: true };
+  /** The pre-BB-408 hash and text of the current description: the whole description plus spec comments. */
+  const legacy = (b: Binding, e: EntitySnapshot) => ({ specHash: specHash(e, b.threadId), approvedText: specText(e, b.threadId) });
+  const currentHash = (e: EntitySnapshot, b: Binding) => specHash(e, b.threadId, undefined, null, "initiative");
+  const currentText = (e: EntitySnapshot, b: Binding) => specText(e, b.threadId, undefined, null, "initiative");
+
+  async function initiative(over: Partial<EntitySnapshot> = {}) {
+    const t = await setup();
+    const file = JSON.parse(t.files[PROJECT_FILE]!) as { playbooks?: Record<string, string> };
+    file.playbooks = { ticket: "initiative" };
+    t.files[PROJECT_FILE] = JSON.stringify(file);
+    t.files[playbookPath("initiative")] = INITIATIVE;
+    t.entities.set("uuid-12", initiativeEntity(over));
+    await t.ring("linear", "uuid-12");
+    const steward = t.spawns[1]!.id;
+    await t.tool("steward_report", { phase: "In Progress", summary: "Specified.", nextAction: "Wait for approval", actor: "other", ready: met }, steward);
+    return t;
+  }
+
+  it("re-pins an unchanged old-form approval, files no item, and passes the gate", async () => {
+    const t = await initiative();
+    const b = t.hooks.store.find("ENG-12", "p1")!;
+    t.hooks.store.patch(b.id, { ready: { ...b.ready, approval: { at: 1, by: "user", ...legacy(b, initiativeEntity()) } } });
+    await t.ring("linear", "uuid-12");
+    const after = t.hooks.store.find("ENG-12", "p1")!;
+    expect(after.ready.approval!.specHash).toBe(currentHash(initiativeEntity(), b));
+    expect(after.ready.approval!.approvedText).toBe(currentText(initiativeEntity(), b));
+    expect(t.hooks.store.openNeeds(after.id).filter((n) => n.kind === "approve-spec")).toEqual([]);
+    expect(t.hooks.store.openEscalations(after.id).filter((x) => x.kind === "approval")).toEqual([]);
+  });
+
+  it("re-pins an old approval with no text when its legacy hash matches, and not a changed one", async () => {
+    const t = await initiative();
+    const b = t.hooks.store.find("ENG-12", "p1")!;
+    const old = legacy(b, initiativeEntity());
+    t.hooks.store.patch(b.id, { ready: { ...b.ready, approval: { at: 1, by: "user", specHash: old.specHash, approvedText: null } } });
+    await t.ring("linear", "uuid-12");
+    const after = t.hooks.store.find("ENG-12", "p1")!;
+    expect(after.ready.approval!.specHash).toBe(currentHash(initiativeEntity(), b));
+    expect(after.ready.approval!.approvedText).toBe(currentText(initiativeEntity(), b));
+
+    // A changed description with the same stored legacy hash stays stale and asks.
+    t.entities.set("uuid-12", initiativeEntity({ description: description.replace("Users can log in.", "Users can log in with SSO.") }));
+    t.hooks.store.patch(b.id, { ready: { ...t.hooks.store.find("ENG-12", "p1")!.ready, approval: { at: 1, by: "user", specHash: old.specHash, approvedText: null } } });
+    await t.ring("linear", "uuid-12");
+    const stale = t.hooks.store.find("ENG-12", "p1")!;
+    expect(stale.ready.approval!.specHash).toBe(old.specHash);
+    expect(t.hooks.store.openNeeds(stale.id).some((n) => n.kind === "approve-spec")).toBe(true);
+  });
+
+  it("re-pins an old-form declined hash, so a declined initiative is not asked again", async () => {
+    const t = await initiative();
+    const b = t.hooks.store.find("ENG-12", "p1")!;
+    const old = legacy(b, initiativeEntity());
+    t.hooks.store.patch(b.id, { ready: { ...b.ready, declinedSpecHash: old.specHash } });
+    await t.ring("linear", "uuid-12");
+    const after = t.hooks.store.find("ENG-12", "p1")!;
+    expect(after.ready.declinedSpecHash).toBe(currentHash(initiativeEntity(), b));
+    expect(t.hooks.store.openNeeds(after.id).filter((n) => n.kind === "approve-spec")).toEqual([]);
+  });
+
+  it("shows only the changed section in the re-approval diff", async () => {
+    const t = await initiative();
+    const b = t.hooks.store.find("ENG-12", "p1")!;
+    t.entities.set("uuid-12", initiativeEntity({ description: description.replace("Users can log in.", "Users can log in with SSO.") }));
+    t.hooks.store.patch(b.id, { ready: { ...b.ready, approval: { at: 1, by: "user", ...legacy(b, initiativeEntity()) } } });
+    await t.ring("linear", "uuid-12");
+    const need = t.hooks.store.openNeeds(b.id).find((n) => n.kind === "approve-spec")!;
+    expect(need.data.specDiff).toContain("-Users can log in.");
+    expect(need.data.specDiff).toContain("+Users can log in with SSO.");
+    expect(need.data.specDiff).not.toContain("| logins |");
+    expect(need.data.specDiff).not.toContain("2027-01-01");
+  });
+});
+
+// BB-406: the idle clock is written by the reconcile itself, not by a test's
+// `store.patch`, so these drive real reconcile passes and pin the flip.
+describe("the initiative idle clock is written on a reconcile (BB-406)", () => {
+  const INITIATIVE = LINEAR_TICKETS.replace("name: linear-tickets", "name: initiative");
+  const description = ["## Criteria", "", "- [ ] One", "- [ ] Two", "- [ ] Three"].join("\n");
+  const initiative = (over: Partial<EntitySnapshot> = {}) => issue({ labels: ["bb-managed", "initiative"], state: "In Progress", stateType: "started", description, ...over });
+  const met = (text: string, id: string) => comment({ id, body: `**Met:** ${text}` });
+  const child = { id: "c1", key: "ENG-13", title: "Child", state: "In Progress", stateType: "started", labels: [] };
+  async function idleInitiative() {
+    const t = await setup();
+    const file = JSON.parse(t.files[PROJECT_FILE]!) as { playbooks?: Record<string, string> };
+    file.playbooks = { ticket: "initiative" };
+    t.files[PROJECT_FILE] = JSON.stringify(file);
+    t.files[playbookPath("initiative")] = INITIATIVE;
+    t.entities.set("uuid-12", initiative());
+    await t.ring("linear", "uuid-12");
+    return t;
+  }
+
+  it("stamps on the first idle look, leaves the value on a second, and clears when the initiative stops being idle", async () => {
+    const t = await idleInitiative();
+    const b = () => t.hooks.store.find("ENG-12", "p1")!;
+    const first = b().idleInitiativeSince;
+    expect(first).toEqual(expect.any(Number));
+    // A second idle look leaves the same value: the clock is not rewritten.
+    t.advance(3_600_000);
+    await t.hooks.reconcilePass("p1");
+    expect(b().idleInitiativeSince).toBe(first);
+    // Every criterion carrying a `**Met:**` comment flips the predicate false.
+    t.entities.set("uuid-12", initiative({ comments: [met("One", "m1"), met("Two", "m2"), met("Three", "m3")] }));
+    await t.ring("linear", "uuid-12");
+    expect(b().idleInitiativeSince).toBeNull();
+    // Back to idle, then an open child flips it false and clears the column.
+    t.entities.set("uuid-12", initiative());
+    await t.ring("linear", "uuid-12");
+    expect(b().idleInitiativeSince).toEqual(expect.any(Number));
+    t.entities.set("uuid-12", initiative({ children: [child] }));
+    await t.ring("linear", "uuid-12");
+    expect(b().idleInitiativeSince).toBeNull();
+  });
+
+  it("clears the clock when a hold is set and when a live typed wait is reported", async () => {
+    const t = await idleInitiative();
+    const b = () => t.hooks.store.find("ENG-12", "p1")!;
+    expect(b().idleInitiativeSince).toEqual(expect.any(Number));
+    // The project steward sets and lifts the hold; a binding's own steward
+    // cannot lift its own hold. The set clears the clock at once.
+    const project = t.spawns[0]!.id;
+    await t.tool("steward_update", { binding: "ENG-12", hold: "a freeze" }, project);
+    expect(b().idleInitiativeSince).toBeNull();
+    // Lift the hold; the next look stamps a fresh clock.
+    await t.tool("steward_update", { binding: "ENG-12", hold: "" }, project);
+    await t.hooks.reconcilePass("p1");
+    const second = b().idleInitiativeSince;
+    expect(second).toEqual(expect.any(Number));
+    // A live typed wait reported through steward_report clears it too.
+    await t.tool("steward_report", { phase: "In Progress", summary: "Waiting.", nextAction: "Wait", actor: "steward", wait: { kind: "pull", ref: "acme/web#7" } }, t.spawns[1]!.id);
+    expect(b().idleInitiativeSince).toBeNull();
+    // A `date` wait is idle time and leaves a set clock alone.
+    t.hooks.store.patch(b().id, { idleInitiativeSince: second });
+    await t.tool("steward_report", { phase: "In Progress", summary: "Waiting.", nextAction: "Wait", actor: "steward", wait: { kind: "date", ref: "2027-01-01" } }, t.spawns[1]!.id);
+    expect(b().idleInitiativeSince).toBe(second);
+  });
+});
+
 describe("terminal states and follow-through", () => {
   /** A ticket in progress with its steward and one worker at work. */
   async function working() {
@@ -2298,6 +2559,24 @@ describe("terminal states and follow-through", () => {
     // thr_w1 finished and its report was consumed by the follow-through wake,
     // so it was archived then; the steward archives at the binding's end.
     expect(t.archives()).toEqual(["thr_w1", t.steward]);
+  });
+
+  it("still wakes a follow-through binding when its worker parks, with the quiet park note (BB-389)", async () => {
+    const t = await working();
+    await t.done();
+    await t.report({ followThrough: "thr_w1 is watching the deploy." });
+    await t.idle(t.steward);
+    const before = t.sends.length;
+    await t.tool("worker_park", { waitingOn: "the deploy" }, "thr_w1");
+    await t.idle("thr_w1", "Deploy 1206 is rolling out; waiting on it.");
+    // Follow-through is its own reason to wake, so the park only drops the
+    // hand-off wording: the note says the worker parked and does not tell the
+    // steward not to re-wait.
+    expect(t.sends).toHaveLength(before + 1);
+    const wake = t.sends.at(-1)!;
+    expect(wake.threadId).toBe(t.steward);
+    expect(wake.text).toMatch(/It parked, waiting on the deploy/u);
+    expect(wake.text).not.toMatch(/Do not re-wait on this worker/u);
   });
 
   it("ends a follow-through that runs out, stopping its workers and telling the project steward", async () => {
@@ -2459,6 +2738,9 @@ describe("terminal states and follow-through", () => {
   it("ends without a wrap-up wake when the steward's own last report already said Done", async () => {
     const t = await working();
     await t.report({ phase: "Done" });
+    // BB-386: a running worker is open work and takes the wrap-up wake; let it
+    // finish first, so this is the no-open-work case rule 4 covers.
+    await t.idle("thr_w1", "Implemented and merged.");
     const before = t.sends.length;
     await t.done();
     expect(t.sends).toHaveLength(before);
@@ -2494,6 +2776,401 @@ describe("terminal states and follow-through", () => {
     await t.ring("linear", "uuid-12");
     expect((await t.list())[0]).toMatchObject({ ended: true });
     expect(t.sends.slice(before).map((s) => s.text).some((text) => /Terminal: Done/u.test(text))).toBe(false);
+  });
+});
+
+// BB-386: a binding ends only when it holds no open work, or when every open
+// item is affirmatively finished, handed off or closed. The tracker's terminal
+// state starts the wrap-up; it does not finish it.
+describe("a binding never ends with open work (BB-386)", () => {
+  /** A ticket with a steward and a worker that opened two linked pull requests. */
+  async function twoPulls() {
+    const t = await setup();
+    const linked = [
+      { key: "acme/web#7", url: "https://github.com/acme/web/pull/7" },
+      { key: "acme/web#8", url: "https://github.com/acme/web/pull/8" },
+    ];
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }));
+    t.entities.set("acme/web#8", pull({ id: "acme/web#8", key: "acme/web#8", url: "https://github.com/acme/web/pull/8" }, { head: "bb/eng-12-retry-2" }));
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", linkedPulls: linked }));
+    await t.ring("linear", "uuid-12");
+    const steward = t.hooks.store.find("ENG-12")!.threadId!;
+    await t.created("thr_w1", steward, "ENG-12: two pull requests");
+    return { ...t, steward, linked };
+  }
+
+  it("does not end while a second opened pull request is still open", async () => {
+    const t = await twoPulls();
+    // The worker's own last message says it merged #7 and set the ticket Done.
+    await t.idle("thr_w1", "Merged acme/web#7 and opened acme/web#8; set ENG-12 to Done.");
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", state: "merged" }, { merged: true }));
+    t.entities.set("uuid-12", issue({ state: "Done", stateType: "completed", linkedPulls: t.linked }));
+    const before = t.sends.length;
+    await t.ring("linear", "uuid-12");
+    const b = t.hooks.store.find("ENG-12")!;
+    expect(b.endedAt).toBeNull();
+    expect(b.ending).toBe("terminal");
+    expect(b.followThrough).not.toBeNull();
+    expect(b.followThrough).toMatch(/acme\/web#8/);
+    const wake = t.sends.slice(before).map((s) => s.text).join("\n");
+    expect(wake).toMatch(/acme\/web#8/);
+    expect(wake).toMatch(/Open work/);
+  });
+
+  it("still ends immediately when it holds no open work (BB-52 rule 4)", async () => {
+    const t = await setup();
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started" }));
+    await t.ring("linear", "uuid-12");
+    const steward = t.hooks.store.find("ENG-12")!.threadId!;
+    await t.tool("steward_report", { phase: "Done", summary: "Merged.", nextAction: "Nothing", actor: "steward" }, steward);
+    t.entities.set("uuid-12", issue({ state: "Done", stateType: "completed" }));
+    const before = t.sends.length;
+    await t.ring("linear", "uuid-12");
+    expect(t.sends).toHaveLength(before);
+    expect(t.hooks.store.find("ENG-12")!.endedAt).not.toBeNull();
+  });
+
+  /** A: ENG-12 owns acme/web#7 by its worker branch; B: ENG-13 is an open binding. */
+  async function handoffWorld() {
+    const t = await setup();
+    const linked = { linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] };
+    // Only ENG-12 links #7: the target binding must find the handed-off pull
+    // request through the handoff, not the ticket's timeline.
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", ...linked }));
+    t.entities.set("uuid-13", issue({ id: "uuid-13", key: "ENG-13", title: "Add SSO", state: "In Progress", stateType: "started" }));
+    // A non-default base keeps the plugin from auto-merging, so the Merge item
+    // it files is visible.
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login", author: "jane", comments: [comment({ id: "r1", author: "jane", body: "<!-- bb-review round=1 sha=aaaaaaa1 verdict=approved lane=no-review -->", signedBy: "thr_reviewer", createdAt: "2026-10-14T16:00:00Z" })] }, { head: "bb/eng-12-retry", base: "release", checks: { state: "success", failing: [] } }));
+    await t.ring("linear", "uuid-12");
+    await t.ring("linear", "uuid-13");
+    const a = t.hooks.store.find("ENG-12")!;
+    const b = t.hooks.store.find("ENG-13")!;
+    const url = "https://github.com/acme/web/pull/7";
+    const aMerge = t.hooks.store.openNeeds(a.id).find((n) => n.kind === "merge" && n.url === url)!;
+    return { ...t, a, b, aMerge, url, project: t.spawns[0]!.id };
+  }
+
+  it("moves a pull request from one binding to another with steward_report handOff", async () => {
+    const t = await handoffWorld();
+    const handed = await t.tool("steward_report", { phase: "In Progress", summary: "Handing off.", nextAction: "Wait", actor: "steward", handOff: { pull: "acme/web#7", to: "ENG-13" } }, t.a.threadId!);
+    expect(handed.error).toBe(false);
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toMatchObject({ toBindingId: t.b.id, fromBindingId: t.a.id });
+    await t.ring("linear", "uuid-12");
+    await t.ring("linear", "uuid-13");
+    // A no longer owns it: its merge need is closed as foreign.
+    expect(t.hooks.store.need(t.aMerge.id)!.resolution).toBe("The pull request belongs to another ticket.");
+    // B owns it: it observes the handed-off pull request and files its own
+    // Merge item, not a foreign close.
+    expect(t.hooks.store.openNeeds(t.b.id).some((n) => n.kind === "merge" && n.url === t.url)).toBe(true);
+  });
+
+  it("adopts a pull request into a binding with the project steward's adoptPull", async () => {
+    const t = await handoffWorld();
+    const adopted = await t.tool("steward_update", { binding: "ENG-13", adoptPull: "acme/web#7" }, t.project);
+    expect(adopted.error).toBe(false);
+    expect(adopted.text).toMatch(/adopted acme\/web#7/);
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toMatchObject({ toBindingId: t.b.id });
+    await t.ring("linear", "uuid-12");
+    await t.ring("linear", "uuid-13");
+    expect(t.hooks.store.need(t.aMerge.id)!.resolution).toBe("The pull request belongs to another ticket.");
+    expect(t.hooks.store.openNeeds(t.b.id).some((n) => n.kind === "merge" && n.url === t.url)).toBe(true);
+  });
+
+  it("does not move a project-steward approval with the pull request, so the target asks again", async () => {
+    const t = await handoffWorld();
+    const sha = "aaaaaaa1";
+    t.hooks.store.recordProjectApproval({ bindingId: t.a.id, headSha: sha, entry: null, byThread: t.project });
+    const handed = await t.tool("steward_report", { phase: "In Progress", summary: "Handing off.", nextAction: "Wait", actor: "steward", handOff: { pull: "acme/web#7", to: "ENG-13" } }, t.a.threadId!);
+    expect(handed.error).toBe(false);
+    expect(handed.text).toMatch(/approval does not move/);
+    // The record stays with the binding that held it; the target has none, so
+    // its gate is unmet until the project steward approves it there.
+    expect(t.hooks.store.projectApproval(t.a.id, sha)).not.toBeNull();
+    expect(t.hooks.store.projectApproval(t.b.id, sha)).toBeNull();
+  });
+
+  it("refuses adoptPull for a pull request this server did not open", async () => {
+    const t = await handoffWorld();
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", author: "sam" }, { head: "feature/other" }));
+    const adopted = await t.tool("steward_update", { binding: "ENG-13", adoptPull: "acme/web#7" }, t.project);
+    expect(adopted.error).toBe(true);
+    expect(adopted.text).toMatch(/not opened by this server's GitHub login/u);
+  });
+
+  /** ENG-12 open, and acme/web#7 open, server-authored and linked to no ticket (BB-394). */
+  async function unlinkedPullWorld(over: Partial<EntitySnapshot> = {}, pullOver: Partial<NonNullable<EntitySnapshot["pull"]>> = {}) {
+    const t = await setup();
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started" }));
+    t.entities.set(
+      "acme/web#7",
+      pull(
+        { id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login", author: "jane", ...over },
+        { head: "bb/eng-12-retry", base: "release", checks: { state: "success", failing: [] }, ...pullOver },
+      ),
+    );
+    await t.ring("linear", "uuid-12");
+    const b = t.hooks.store.find("ENG-12")!;
+    return { ...t, b, url: "https://github.com/acme/web/pull/7" };
+  }
+
+  const approvedNoReview = [comment({ id: "r1", author: "jane", body: "<!-- bb-review round=1 sha=aaaaaaa1 verdict=approved lane=no-review -->", signedBy: "thr_reviewer", createdAt: "2026-10-14T16:00:00Z" })];
+
+  it("self-adopts an unobserved pull request when its steward files merge for it (BB-394)", async () => {
+    const t = await unlinkedPullWorld({ comments: approvedNoReview });
+    const report = await t.tool("steward_report", { phase: "In Progress", summary: "Merging.", nextAction: "Wait", actor: "steward", needs: [{ kind: "merge", url: t.url, what: "Merge acme/web#7" }] }, t.b.threadId!);
+    expect(report.error).toBe(false);
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toMatchObject({ toBindingId: t.b.id });
+    expect(t.hooks.store.openNeeds(t.b.id).some((n) => n.kind === "merge" && n.url === t.url)).toBe(true);
+    expect(report.text).toMatch(/acme\/web#7 was not observed and is now ENG-12's/u);
+  });
+
+  it("self-adopts an unobserved pull request when its steward files approve-pr for it (BB-394)", async () => {
+    const t = await unlinkedPullWorld({ comments: [comment({ id: "r1", author: "jane", body: "<!-- bb-review round=1 sha=aaaaaaa1 verdict=approved lane=owner-reviewed -->", signedBy: "thr_reviewer", createdAt: "2026-10-14T16:00:00Z" })] });
+    const report = await t.tool("steward_report", { phase: "In Progress", summary: "Asking for approval.", nextAction: "Wait", actor: "steward", needs: [{ kind: "approve-pr", url: t.url, what: "Approve acme/web#7 on GitHub" }] }, t.b.threadId!);
+    expect(report.error).toBe(false);
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toMatchObject({ toBindingId: t.b.id });
+    expect(t.hooks.store.openNeeds(t.b.id).some((n) => n.kind === "approve-pr" && n.url === t.url)).toBe(true);
+  });
+
+  it("adopts an unobserved pull request but keeps the review-loop refusal when the gate has no approving marker (BB-394)", async () => {
+    const t = await unlinkedPullWorld();
+    const report = await t.tool("steward_report", { phase: "In Progress", summary: "Asking for approval.", nextAction: "Wait", actor: "steward", needs: [{ kind: "approve-pr", url: t.url, what: "Approve acme/web#7 on GitHub" }] }, t.b.threadId!);
+    expect(report.error).toBe(false);
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toMatchObject({ toBindingId: t.b.id });
+    expect(report.text).toMatch(/no reviewer round yet/u);
+    expect(report.text).toMatch(/worker must run the build-tickets review loop first/u);
+    expect(report.text).not.toMatch(/not in a project repo|was not authored by this server|is owned by|is handed to|is closed/u);
+  });
+
+  it("refuses to self-adopt a pull request outside a project repo, naming the guard (BB-394)", async () => {
+    const t = await unlinkedPullWorld();
+    const report = await t.tool("steward_report", { phase: "In Progress", summary: "Merging.", nextAction: "Wait", actor: "steward", needs: [{ kind: "merge", url: "https://github.com/other/repo/pull/9", what: "Merge other/repo#9" }] }, t.b.threadId!);
+    expect(report.error).toBe(false);
+    expect(report.text).toMatch(/other\/repo is not in a project repo/u);
+    expect(report.text).toMatch(/steward_update \{ binding, adoptPull \}/u);
+    expect(report.text).not.toMatch(/build-tickets review loop/u);
+    expect(t.hooks.store.pullHandoff("other/repo#9")).toBeNull();
+  });
+
+  it("refuses to self-adopt a pull request this server did not author, naming the guard (BB-394)", async () => {
+    const t = await unlinkedPullWorld({ author: "sam", comments: approvedNoReview });
+    const report = await t.tool("steward_report", { phase: "In Progress", summary: "Merging.", nextAction: "Wait", actor: "steward", needs: [{ kind: "merge", url: t.url, what: "Merge acme/web#7" }] }, t.b.threadId!);
+    expect(report.error).toBe(false);
+    expect(report.text).toMatch(/was not authored by this server/u);
+    expect(report.text).toMatch(/steward_update \{ binding, adoptPull \}/u);
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toBeNull();
+  });
+
+  it("refuses to self-adopt a pull request another open binding owns, naming the guard (BB-394)", async () => {
+    const t = await setup();
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started" }));
+    t.entities.set("uuid-13", issue({ id: "uuid-13", key: "ENG-13", title: "Add SSO", state: "In Progress", stateType: "started" }));
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login", author: "jane" }, { head: "bb/eng-13-retry", base: "release", checks: { state: "success", failing: [] } }));
+    await t.ring("linear", "uuid-12");
+    await t.ring("linear", "uuid-13");
+    const b = t.hooks.store.find("ENG-12")!;
+    const report = await t.tool("steward_report", { phase: "In Progress", summary: "Merging.", nextAction: "Wait", actor: "steward", needs: [{ kind: "merge", url: "https://github.com/acme/web/pull/7", what: "Merge acme/web#7" }] }, b.threadId!);
+    expect(report.error).toBe(false);
+    expect(report.text).toMatch(/is owned by ENG-13/u);
+    expect(report.text).toMatch(/steward_update \{ binding, adoptPull \}/u);
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toBeNull();
+  });
+
+  it("refuses to self-adopt a pull request handed to another binding, naming the guard (BB-394)", async () => {
+    const t = await setup();
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started" }));
+    t.entities.set("uuid-13", issue({ id: "uuid-13", key: "ENG-13", title: "Add SSO", state: "In Progress", stateType: "started" }));
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login", author: "jane" }, { head: "bb/eng-13-retry", base: "release", checks: { state: "success", failing: [] } }));
+    await t.ring("linear", "uuid-12");
+    await t.ring("linear", "uuid-13");
+    const b12 = t.hooks.store.find("ENG-12")!;
+    const b13 = t.hooks.store.find("ENG-13")!;
+    t.hooks.store.handOffPull("acme/web#7", b13.id, null);
+    const report = await t.tool("steward_report", { phase: "In Progress", summary: "Merging.", nextAction: "Wait", actor: "steward", needs: [{ kind: "merge", url: "https://github.com/acme/web/pull/7", what: "Merge acme/web#7" }] }, b12.threadId!);
+    expect(report.error).toBe(false);
+    expect(report.text).toMatch(/is handed to ENG-13/u);
+    expect(report.text).toMatch(/steward_update \{ binding, adoptPull \}/u);
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toMatchObject({ toBindingId: b13.id });
+  });
+
+  it("refuses to self-adopt a closed pull request, naming the guard (BB-394)", async () => {
+    const t = await unlinkedPullWorld({ state: "closed" });
+    const report = await t.tool("steward_report", { phase: "In Progress", summary: "Merging.", nextAction: "Wait", actor: "steward", needs: [{ kind: "merge", url: t.url, what: "Merge acme/web#7" }] }, t.b.threadId!);
+    expect(report.error).toBe(false);
+    expect(report.text).toMatch(/is closed/u);
+    expect(report.text).toMatch(/steward_update \{ binding, adoptPull \}/u);
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toBeNull();
+  });
+
+  it("sees a handed pull request in the need sync without waiting for a reconcile (BB-394 freshObserved)", async () => {
+    const t = await handoffWorld();
+    const handed = await t.tool("steward_report", { phase: "In Progress", summary: "Handing off.", nextAction: "Wait", actor: "steward", handOff: { pull: "acme/web#7", to: "ENG-13" } }, t.a.threadId!);
+    expect(handed.error).toBe(false);
+    // No ring of uuid-13: only freshObserved, the report's need sync, can see #7.
+    await t.tool("steward_report", { phase: "In Progress", summary: "Continuing.", nextAction: "Wait", actor: "steward" }, t.b.threadId!);
+    expect(t.hooks.store.openNeeds(t.b.id).some((n) => n.kind === "merge" && n.url === t.url)).toBe(true);
+  });
+
+  it("does not re-home a teammate's pull request that merely names the ticket", async () => {
+    const t = await setup();
+    const linked = { linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] };
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", ...linked }));
+    t.entities.set("uuid-13", issue({ id: "uuid-13", key: "ENG-13", title: "Add SSO", state: "In Progress", stateType: "started" }));
+    // A teammate opened it; its title names ENG-12 and its body fixes ENG-13.
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login (ENG-12)", author: "sam", description: "Fixes ENG-13." }, { head: "feature/other", checks: { state: "success", failing: [] } }));
+    await t.ring("linear", "uuid-12");
+    await t.ring("linear", "uuid-13");
+    const a = t.hooks.store.find("ENG-12")!;
+    const b = t.hooks.store.find("ENG-13")!;
+    t.hooks.store.patch(a.id, { endedAt: t.now(), endReason: "terminal" });
+    await t.hooks.sweep();
+    await t.flush();
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toBeNull();
+    expect(t.hooks.store.openNeeds(b.id).some((n) => n.kind === "merge" && n.url === "https://github.com/acme/web/pull/7")).toBe(false);
+  });
+
+  it("does not re-read a teammate's or a closed orphan pull request on a later sweep", async () => {
+    const snapshots = (t: Awaited<ReturnType<typeof setup>>, id: string) => t.rpcCalls.filter((c) => c.method === "sourceSnapshot" && c.pluginId === SOURCE_PLUGIN_IDS.github && (c.input as { id?: string }).id === id).length;
+    // A teammate's pull request that names the ticket is never fetched by
+    // re-homing, so two sweeps cost the same reads.
+    const teammate = await setup();
+    teammate.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+    teammate.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login (ENG-12)", author: "sam" }, { head: "feature/other", checks: { state: "success", failing: [] } }));
+    await teammate.ring("linear", "uuid-12");
+    // Unconfigure the ticket and pause stewards, so adoption leaves the ended
+    // binding alone and only re-homing could read the pull request.
+    teammate.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", labels: [], linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+    await (teammate.hooks.settings as unknown as { experimental_set(v: Record<string, unknown>): Promise<unknown> }).experimental_set({ paused: true });
+    teammate.hooks.store.patch(teammate.hooks.store.find("ENG-12")!.id, { endedAt: teammate.now(), endReason: "terminal" });
+    await teammate.hooks.sweep();
+    await teammate.flush();
+    const teammateReads = snapshots(teammate, "acme/web#7");
+    await teammate.hooks.sweep();
+    await teammate.flush();
+    expect(snapshots(teammate, "acme/web#7")).toBe(teammateReads);
+
+    // A server-opened pull request that has since closed is read once and then
+    // recorded as handled.
+    const closed = await setup();
+    closed.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+    closed.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login", author: "jane" }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+    await closed.ring("linear", "uuid-12");
+    closed.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", labels: [], linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+    await (closed.hooks.settings as unknown as { experimental_set(v: Record<string, unknown>): Promise<unknown> }).experimental_set({ paused: true });
+    closed.hooks.store.patch(closed.hooks.store.find("ENG-12")!.id, { endedAt: closed.now(), endReason: "terminal" });
+    closed.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login", author: "jane", state: "closed" }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+    await closed.hooks.sweep();
+    await closed.flush();
+    const closedReads = snapshots(closed, "acme/web#7");
+    await closed.hooks.sweep();
+    await closed.flush();
+    expect(snapshots(closed, "acme/web#7")).toBe(closedReads);
+  });
+
+  it("re-homes a handed-off pull request whose new owner also ended, and names it", async () => {
+    const t = await handoffWorld();
+    const handed = await t.tool("steward_report", { phase: "In Progress", summary: "Handing off.", nextAction: "Wait", actor: "steward", handOff: { pull: "acme/web#7", to: "ENG-13" } }, t.a.threadId!);
+    expect(handed.error).toBe(false);
+    // The target observes the handed-off pull request before it ends.
+    await t.ring("linear", "uuid-13");
+    // Both bindings end, and no open binding fixes #7.
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", labels: [], linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+    t.entities.set("uuid-13", issue({ id: "uuid-13", key: "ENG-13", title: "Add SSO", state: "In Progress", stateType: "started", labels: [] }));
+    await (t.hooks.settings as unknown as { experimental_set(v: Record<string, unknown>): Promise<unknown> }).experimental_set({ paused: true });
+    t.hooks.store.patch(t.a.id, { endedAt: t.now(), endReason: "terminal" });
+    t.hooks.store.patch(t.b.id, { endedAt: t.now(), endReason: "terminal" });
+    await t.hooks.sweep();
+    await t.flush();
+    const need = t.hooks.store.openNeeds(t.b.id).find((n) => n.kind === "decide" && /has no steward/u.test(n.what) && /acme\/web#7/u.test(n.what));
+    expect(need).toBeDefined();
+  });
+
+  it("does not mark a re-homing read that failed, so the orphan is named on a later sweep", async () => {
+    const t = await setup();
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login", author: "jane" }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+    await t.ring("linear", "uuid-12");
+    const a = t.hooks.store.find("ENG-12")!;
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", labels: [] }));
+    await (t.hooks.settings as unknown as { experimental_set(v: Record<string, unknown>): Promise<unknown> }).experimental_set({ paused: true });
+    t.hooks.store.patch(a.id, { endedAt: t.now(), endReason: "terminal" });
+    // A failed read is not a handled orphan.
+    t.setSnapshotError("acme/web#7", true);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(t.hooks.store.pullRehomeMarked("acme/web#7", a.id)).toBe(false);
+    expect(t.hooks.store.openNeeds(a.id).some((n) => n.kind === "decide" && /has no steward/u.test(n.what))).toBe(false);
+    // Once the read succeeds, the orphan is named.
+    t.setSnapshotError("acme/web#7", false);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(t.hooks.store.openNeeds(a.id).some((n) => n.kind === "decide" && /has no steward/u.test(n.what))).toBe(true);
+  });
+
+  it("keeps follow-through on through a wrap-up report that does not settle the open pull request, and names the orphan on the overdue path", async () => {
+    const t = await setup();
+    const linked = { linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] };
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }, { head: "bb/eng-12-retry", checks: { state: "pending", failing: [] } }));
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", ...linked }));
+    await t.ring("linear", "uuid-12");
+    const steward = t.hooks.store.find("ENG-12")!.threadId!;
+    // The steward's own last report names Done, but the open pull request
+    // blocks the silent end: the binding takes its wrap-up turn.
+    await t.tool("steward_report", { phase: "Done", summary: "Merged the first.", nextAction: "Nothing", actor: "steward" }, steward);
+    t.entities.set("uuid-12", issue({ state: "Done", stateType: "completed", ...linked }));
+    await t.ring("linear", "uuid-12");
+    const b = t.hooks.store.find("ENG-12")!;
+    expect(b.ending).toBe("terminal");
+    expect(b.followThrough).toMatch(/acme\/web#7/);
+    // A wrap-up report that says nothing about #7 keeps follow-through on.
+    await t.tool("steward_report", { phase: "Done", summary: "Wrapping up.", nextAction: "Nothing", actor: "steward" }, steward);
+    expect(t.hooks.store.find("ENG-12")!.followThrough).toMatch(/acme\/web#7/);
+    await t.idle(steward);
+    expect(t.hooks.store.find("ENG-12")!.endedAt).toBeNull();
+    // The deadline is not a quiet end: it names the orphan in a need.
+    t.advance(6 * 3_600_000 + 60_000);
+    await t.hooks.sweep();
+    await t.flush();
+    const need = t.hooks.store.openNeeds(b.id).find((n) => n.kind === "decide" && /acme\/web#7/.test(`${n.what} ${n.how ?? ""}`));
+    expect(need).toBeDefined();
+  });
+
+  it("re-homes an open pull request whose owning binding ended, to a binding whose ticket it fixes", async () => {
+    const t = await setup();
+    const linked = { linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] };
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", ...linked }));
+    t.entities.set("uuid-13", issue({ id: "uuid-13", key: "ENG-13", title: "Add SSO", state: "In Progress", stateType: "started", ...linked }));
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login", author: "jane", description: "Fixes ENG-13." }, { head: "bb/eng-12-retry", checks: { state: "pending", failing: [] } }));
+    await t.ring("linear", "uuid-12");
+    await t.ring("linear", "uuid-13");
+    const a = t.hooks.store.find("ENG-12")!;
+    const b = t.hooks.store.find("ENG-13")!;
+    t.hooks.store.patch(a.id, { endedAt: t.now(), endReason: "terminal" });
+    await t.hooks.sweep();
+    await t.flush();
+    expect(t.hooks.store.pullHandoff("acme/web#7")).toMatchObject({ toBindingId: b.id, fromBindingId: a.id });
+  });
+
+  it("names a project-steward need for an orphan no open binding fixes", async () => {
+    const t = await setup();
+    const linked = { linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] };
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", ...linked }));
+    t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login", author: "jane", description: "No ticket." }, { head: "bb/eng-12-retry", checks: { state: "pending", failing: [] } }));
+    await t.ring("linear", "uuid-12");
+    const a = t.hooks.store.find("ENG-12")!;
+    t.hooks.store.patch(a.id, { endedAt: t.now(), endReason: "terminal" });
+    await t.hooks.sweep();
+    await t.flush();
+    const need = t.hooks.store.openNeeds(a.id).find((n) => n.kind === "decide" && /has no steward/u.test(n.what));
+    expect(need).toBeDefined();
+    expect(need!.what).toMatch(/adopt it under a ticket, or close it/u);
+  });
+
+  it("states the wrap-up rule in the ticket playbook templates", () => {
+    for (const text of [LINEAR_TICKETS, LOCAL_TICKETS, GITHUB_ISSUES]) {
+      expect(text).toMatch(/Reaching a terminal state starts the wrap-up/u);
+      expect(text).toMatch(/Never leave an open pull request/u);
+    }
   });
 });
 
@@ -3511,15 +4188,40 @@ describe("a GitHub issue ticket steward (BB-234)", () => {
     expect(check.exitCode).toBe(0);
   });
 
+  it("writes initiative.md from init with a template stamp, and prints it as a template (BB-405)", async () => {
+    const t = await setup();
+    delete t.files[PROJECT_FILE];
+    for (const name of Object.keys(PLAYBOOK_TEMPLATES)) delete t.files[playbookPath(name)];
+    const init = await t.harness.behavior.runCli(["init", "--teams", "ENG"], { threadId: "thr_me", projectId: "p1", cwd: "/w" });
+    expect(init.exitCode).toBe(0);
+    expect(init.stdout).toContain(`wrote ${playbookPath("initiative")}`);
+    const written = [...t.writtenContent.entries()].find(([p]) => p.endsWith(playbookPath("initiative")))?.[1];
+    expect(written).toBeDefined();
+    expect(written).toContain("template: initiative@");
+    const parsed = parsePlaybook(written!, "initiative");
+    expect(parsed.ok, parsed.ok ? "" : parsed.error).toBe(true);
+    // `bb stewards template initiative` prints the shipped text byte for byte.
+    const printed = await t.harness.behavior.runCli(["template", "initiative"], { threadId: "thr_me", projectId: "p1" });
+    expect(printed.exitCode).toBe(0);
+    expect(printed.stdout).toBe(INITIATIVE);
+    // An unknown name is refused and lists the valid names, initiative among them.
+    const unknown = await t.harness.behavior.runCli(["template", "nope"], { threadId: "thr_me", projectId: "p1" });
+    expect(unknown.exitCode).toBe(1);
+    expect(unknown.stdout).toContain("initiative");
+  });
+
   it("passes check for a no-teams project that carries only linear-tickets", async () => {
     const t = await setup({ timing: { debounceMs: 1, nightlyStaggerMs: 0, configTtlMs: 0 } });
     t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] } });
     // No github-issues file: linear-tickets is the only ticket playbook, and
     // an existing project like this must keep passing check (BB-234 review).
+    // BB-362: with no linear.teams the project does not list Linear, so the
+    // ticket line names only the sources it does list (local here).
     const check = await t.harness.behavior.runCli(["check", "--project", "p1"]);
     expect(check.exitCode).toBe(0);
     expect(check.stdout).not.toMatch(/problem:/u);
-    expect(check.stdout).toMatch(/ticket: linear-tickets@/u);
+    expect(check.stdout).toMatch(/ticket: local-tickets@/u);
+    expect(check.stdout).not.toMatch(/linear-tickets@/u);
     expect(check.stdout).not.toMatch(/github-issues\.md does not exist/u);
   });
 
@@ -3680,6 +4382,24 @@ describe("role-owned pull watches (BB-164)", () => {
     const list = await t.harness.behavior.runCli(["list", "--project", "p1"]);
     expect(list.stdout).toMatch(/adopted by sync-prs@acme\/web/);
     expect(list.stdout).toMatch(/role ops/);
+  });
+
+  it("refuses to self-adopt a pull request from a non-ticket binding, naming the guard (BB-394)", async () => {
+    const t = await setup({ timing: { debounceMs: 1, nightlyStaggerMs: 0, configTtlMs: 0 } });
+    t.files[ROLES_FILE] = roleWithWatch(watch);
+    t.files[playbookPath("sync-prs")] = SYNC_PRS;
+    t.entities.set("acme/web#7", syncPr());
+    await t.ring("github", "acme/web#7");
+    const b = t.hooks.store.find("acme/web#7")!;
+    expect(b.kind).toBe("pr");
+    // A second, unlinked server-authored PR with an approving marker: a ticket
+    // binding would adopt it, but a `pr` binding never observes a handed pull.
+    t.entities.set("acme/web#8", syncPr({ id: "acme/web#8", key: "acme/web#8", url: "https://github.com/acme/web/pull/8", comments: [comment({ id: "r1", author: "jane", body: "<!-- bb-review round=1 sha=aaaaaaa1 verdict=approved lane=no-review -->", signedBy: "thr_reviewer", createdAt: "2026-10-14T16:00:00Z" })] }, { head: "update-acme-prod-yaml-2", checks: { state: "success", failing: [] } }));
+    const report = await t.tool("steward_report", { phase: "open", summary: "Merging.", nextAction: "Wait", actor: "steward", needs: [{ kind: "merge", url: "https://github.com/acme/web/pull/8", what: "Merge acme/web#8" }] }, b.threadId!);
+    expect(report.error).toBe(false);
+    expect(report.text).toMatch(/only a ticket binding adopts a pull request/u);
+    expect(report.text).toMatch(/steward_update \{ binding, adoptPull \}/u);
+    expect(t.hooks.store.pullHandoff("acme/web#8")).toBeNull();
   });
 
   it("adopts a title/branch watch from the sweep's permissive list, not only from a doorbell", async () => {
@@ -4333,6 +5053,36 @@ describe("the status report actor (BB-97)", () => {
     expect(shown).not.toMatch(/Need need_/u);
   });
 
+  it("bb stewards show prints the stored composed resources and holds, and neither with no row (BB-412)", async () => {
+    const t = await bound();
+    // A binding with no reconcile yet has no assessment row: neither block.
+    const b = t.hooks.store.create({ projectId: "p1", source: "linear", entityId: "uuid-99", entityKey: "ENG-99", url: null, title: "No row", kind: "ticket", playbook: "linear-tickets", playbookVersion: "v1", parentBindingId: null, phase: "Todo", stage: "spec" });
+    const none = (await t.harness.behavior.runCli(["show", "ENG-99", "--project", "p1"])).stdout;
+    expect(none).not.toContain("Composed resources:");
+    expect(none).not.toContain("Composed holds:");
+
+    t.hooks.store.recordAssessment({
+      bindingId: b.id,
+      at: t.now(),
+      gate: {},
+      worker: {},
+      liveness: {},
+      resources: [
+        { source: "github", id: "open-pull:acme/web#7", active: true, subject: { kind: "pull", id: "acme/web#7" } },
+        { source: "github", id: "linked-pull:acme/web#8", active: false, subject: { kind: "pull", id: "acme/web#8" } },
+      ],
+      holds: [
+        { source: "linear", id: "merge-behind", held: true, behind: ["ENG-13"] },
+        { source: "linear", id: "ready-gate", held: true, behind: [] },
+        { source: "linear", id: "hold", held: false, behind: [] },
+      ],
+    });
+    const shown = (await t.harness.behavior.runCli(["show", "ENG-99", "--project", "p1"])).stdout;
+    expect(shown).toContain("Composed resources: open-pull:acme/web#7, linked-pull:acme/web#8 (inactive)");
+    // Only the held holds print, and a behind hold names the entity keys it waits on.
+    expect(shown).toContain("Composed holds: merge-behind -> ENG-13, ready-gate");
+  });
+
   it("closes every open auto-filed need at startup, once, without deleting it (BB-349)", async () => {
     const t = await bound();
     const b = t.hooks.store.find("ENG-12")!;
@@ -4729,8 +5479,64 @@ describe("bb stewards init", () => {
     const t = await setup();
     t.threads.set("thr_me", { status: "active", archivedAt: null });
     await t.harness.behavior.runCli(["init", "--teams", "ENG"], { threadId: "thr_me", projectId: "p1", cwd: "/w" });
-    expect(t.writes.length).toBe(7);
+    expect(t.writes.length).toBe(9);
     expect(t.writes.every((w) => w.hostId === "host_on")).toBe(true);
+  });
+
+  it("treats a missing linear plugin as no teams, writes no label and prints no Teams line (BB-362)", async () => {
+    const t = await setup();
+    delete t.files[PROJECT_FILE];
+    for (const name of Object.keys(PLAYBOOK_TEMPLATES)) delete t.files[playbookPath(name)];
+    const original = t.sdk.plugins.callRpc;
+    t.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input?: unknown; outputSchema: { parse(v: unknown): unknown } }) => {
+      if (args.pluginId === "linear") throw Object.assign(new Error("plugin linear is not installed"), { status: 404 });
+      return original(args);
+    });
+    const out = await t.harness.behavior.runCli(["init"], { threadId: "thr_me", projectId: "p1", cwd: "/w" });
+    expect(out.exitCode).toBe(0);
+    // No Teams line naming Linear, and no default label written (BB-362).
+    expect(out.stdout).not.toMatch(/Teams:/u);
+    expect(out.stdout).not.toMatch(/add them to linear\.teams/u);
+    const projectFile = [...t.writtenContent.entries()].find(([path]) => path.endsWith(`/${PROJECT_FILE}`))?.[1] ?? "";
+    expect(projectFile).not.toContain("bb-managed");
+    expect([...t.writtenContent.keys()].some((path) => path.endsWith(playbookPath("github-issues")))).toBe(true);
+  });
+
+  // BB-364: the interview's time zone and local prefix go in the file init writes.
+  it("writes the interview's time zone and local prefix into the skeleton", async () => {
+    const t = await setup();
+    delete t.files[PROJECT_FILE];
+    for (const name of Object.keys(PLAYBOOK_TEMPLATES)) delete t.files[playbookPath(name)];
+    const out = await t.harness.behavior.runCli(["init", "--prefix", "ticket", "--timezone", "Europe/Berlin"], { threadId: "thr_me", projectId: "p1", cwd: "/w" });
+    expect(out.exitCode).toBe(0);
+    const project = JSON.parse(t.writtenContent.get(`/w/.bb/${PROJECT_FILE}`)!);
+    expect(project.localPrefix).toBe("TICKET");
+    expect(project.nightly.timezone).toBe("Europe/Berlin");
+    // Apply what init wrote and check the project passes.
+    for (const [path, content] of t.writtenContent) if (path.startsWith("/w/.bb/")) t.files[path.slice("/w/.bb/".length)] = content;
+    const check = await t.harness.behavior.runCli(["check", "--project", "p1"]);
+    expect(check.stdout).not.toMatch(/problem:/u);
+    expect(check.exitCode).toBe(0);
+  });
+
+  it("still refuses a Linear that is installed but failing, and rejects a bad prefix or zone", async () => {
+    const t = await setup();
+    const original = t.sdk.plugins.callRpc;
+    t.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input?: unknown; outputSchema: { parse(v: unknown): unknown } }) => {
+      if (args.pluginId === "linear" && args.method === "sourceValidate") throw Object.assign(new Error("Linear rate limited the read"), { code: "handler_error" });
+      return original(args);
+    });
+    const failing = await t.harness.behavior.runCli(["init"], { threadId: "thr_me", projectId: "p1", cwd: "/w" });
+    expect(failing.exitCode).not.toBe(0);
+    expect(failing.stderr).toContain("Could not ask Linear for your teams");
+
+    const badPrefix = await t.harness.behavior.runCli(["init", "--teams", "ENG", "--prefix", "1bad"], { threadId: "thr_me", projectId: "p1", cwd: "/w" });
+    expect(badPrefix.exitCode).not.toBe(0);
+    expect(badPrefix.stderr).toContain("not a local ticket prefix");
+
+    const badZone = await t.harness.behavior.runCli(["init", "--teams", "ENG", "--timezone", "Mars/Phobos"], { threadId: "thr_me", projectId: "p1", cwd: "/w" });
+    expect(badZone.exitCode).not.toBe(0);
+    expect(badZone.stderr).toContain("not an IANA time zone");
   });
 });
 
@@ -4812,6 +5618,21 @@ describe("bb stewards survey and Set up stewards", () => {
     expect(report.bb.projectSteward).toBeNull();
   });
 
+  // BB-364: a stock bb has no Linear plugin. The survey must report that as
+  // `available: false` and still emit the rest, so the onboarding interview is
+  // not derailed by the absence.
+  it("reports Linear unavailable without failing when the plugin is not installed", async () => {
+    const t = await surveyed();
+    t.setLinearUnavailable(true);
+    const out = await t.harness.behavior.runCli(["survey", "--json", "--project", "p1"]);
+    expect(out.exitCode).toBe(0);
+    const report = JSON.parse(out.stdout) as { linear: { available: boolean; error?: string } };
+    expect(report.linear.available).toBe(false);
+    expect(report.linear.error).toBeTruthy();
+    const human = await t.harness.behavior.runCli(["survey", "--project", "p1"]);
+    expect(human.stdout).toContain("Linear: unavailable");
+  });
+
   it("surveys a project with no project file at all (the skill's starting state)", async () => {
     const t = await setup();
     t.files[PROJECT_FILE] = null;
@@ -4884,8 +5705,8 @@ describe("bb stewards survey and Set up stewards", () => {
     const before = t.writes.length;
     const second = await t.harness.behavior.runCli(["init", "--teams", "ENG"], { threadId: "thr_me", projectId: "p1", cwd: "/w" });
     expect(second.exitCode).toBe(0);
-    expect(second.stdout.match(/kept existing/gu)?.length).toBe(7);
-    expect(t.writes.length).toBe(before + 7);
+    expect(second.stdout.match(/kept existing/gu)?.length).toBe(9);
+    expect(t.writes.length).toBe(before + 9);
   });
 
   it("accepts the skill's hand-filled project.json and roles.json in check", async () => {
@@ -5044,6 +5865,131 @@ describe("questions to the user", () => {
     expect(answered).toContain("  Answer: No SSO for now.");
     expect(answered).not.toContain(`Escalation ${qst}`);
     expect(answered.match(/Include SSO\?/gu)).toHaveLength(1);
+  });
+
+  // BB-386 fix 4: the project steward must not invent an owner gate. When it
+  // asks the owner to merge a pull request whose lane gate is already met and
+  // whose decide list routes it to the project steward, the item still reaches
+  // the owner, marked as a workaround with the gate's verdict.
+  describe("BB-386 fix 4: a project steward's merge ask is marked a workaround", () => {
+    const head = "aaaaaaa1";
+    const marker = comment({ id: "m1", author: "trotterdylan", body: `<!-- bb-review round=1 sha=${head} verdict=approved lane=no-review -->`, signedBy: "thr_reviewer", createdAt: "2026-10-14T16:00:00Z" });
+    const projectEntry = { text: "A cross-repo contract other repos implement", decide: "project", paths: ["web/openapi.yaml"] };
+    const userEntry = { text: "Identity and access", decide: "user", paths: ["web/openapi.yaml"] };
+
+    /** A bound ticket whose linked pull request is observed; the decide list is the test's. */
+    async function withDecide(entries: unknown[], comments: ReturnType<typeof comment>[] = [marker]) {
+      const t = await setup();
+      t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["ENG"] }, bigDecisions: entries });
+      t.entities.set("uuid-12", issue({ linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+      t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7", unit: "acme/web", comments }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      t.githubFiles.set("acme/web#7", ["web/openapi.yaml"]);
+      await t.ring("linear", "uuid-12");
+      const [project, steward] = t.spawns.map((x) => x.id) as [string, string];
+      const qid = (text: string) => /(qst_[\w-]+)/u.exec(text)![1]!;
+      const binding = () => t.hooks.store.find("ENG-12")!;
+      return { ...t, project, steward, qid, binding };
+    }
+
+    /** The project steward forwards a gate-met `stuck` escalation about the pull request. */
+    async function forwardStuck(t: Awaited<ReturnType<typeof withDecide>>) {
+      const b = t.binding();
+      const esc = t.hooks.store.escalate({
+        bindingId: b.id,
+        kind: "stuck",
+        question: "acme/web#7 is gate-met with nobody acting.",
+        meanwhile: "Wait.",
+        route: "project",
+        recommendation: null,
+        projectId: "p1",
+        url: "https://github.com/acme/web/pull/7",
+        headSha: head,
+        data: { pullStuck: "gate-met", pull: "acme/web#7" },
+      });
+      return { esc, result: await t.tool("steward_update", { binding: "ENG-12", forward: esc.id, resolution: "text" }, t.project) };
+    }
+
+    /** The project steward forwards a decision escalation the test wrote about the pull request. */
+    async function forwardDecision(t: Awaited<ReturnType<typeof withDecide>>, question: string, entry?: string) {
+      const b = t.binding();
+      const esc = t.hooks.store.escalate({
+        bindingId: b.id,
+        kind: "decision",
+        question,
+        meanwhile: "Wait.",
+        route: "project",
+        recommendation: null,
+        projectId: "p1",
+        url: "https://github.com/acme/web/pull/7",
+      });
+      return { esc, result: await t.tool("steward_update", { binding: "ENG-12", forward: esc.id, resolution: "text", ...(entry === undefined ? {} : { entry }) }, t.project) };
+    }
+
+    it("marks the forwarded item and still delivers it to the owner", async () => {
+      const t = await withDecide([projectEntry]);
+      const { result } = await forwardStuck(t);
+      expect(result.error, result.text).toBe(false);
+      const q = t.hooks.store.question(t.qid(result.text))!;
+      // The item reaches the owner (open, never refused).
+      expect(q.status).toBe("open");
+      // The marker and the gate's verdict are attached, and it names the real merge path.
+      expect(q.why).toContain("Workaround");
+      expect(q.why).toContain("bb stewards merge acme/web#7");
+      expect(q.details).toContain("gate met at aaaaaaa (no-review), decide: project");
+      expect(q.data.workaround).toBe(true);
+      expect(q.data.gateMet).toBe(true);
+    });
+
+    it("does not mark it when the gate is not met", async () => {
+      const t = await withDecide([projectEntry], [comment({ id: "m1", author: "trotterdylan", body: `<!-- bb-review round=1 sha=${head} verdict=changes-requested lane=no-review -->`, signedBy: "thr_reviewer" })]);
+      const { result } = await forwardStuck(t);
+      expect(result.error, result.text).toBe(false);
+      const q = t.hooks.store.question(t.qid(result.text))!;
+      expect(q.status).toBe("open");
+      expect(q.why).not.toContain("Workaround");
+      expect(q.data.workaround).toBeUndefined();
+    });
+
+    it("does not mark it when the decide list routes the pull request to the user", async () => {
+      const t = await withDecide([userEntry]);
+      const { result } = await forwardStuck(t);
+      expect(result.error, result.text).toBe(false);
+      const q = t.hooks.store.question(t.qid(result.text))!;
+      expect(q.status).toBe("open");
+      expect(q.why).not.toContain("Workaround");
+      expect(q.data.workaround).toBeUndefined();
+    });
+
+    it("leaves an unrelated question about the same gate-met pull request unmarked and keeps its why", async () => {
+      const t = await withDecide([projectEntry]);
+      const { result } = await forwardDecision(t, "Add the repo secret before this deploys?", "A cross-repo contract other repos implement");
+      expect(result.error, result.text).toBe(false);
+      const q = t.hooks.store.question(t.qid(result.text))!;
+      expect(q.status).toBe("open");
+      expect(q.why).not.toContain("Workaround");
+      expect(q.why).toContain("A cross-repo contract other repos implement");
+      expect(q.data.workaround).toBeUndefined();
+    });
+
+    it("marks the project steward's own ask about a gate-met project-lane pull request", async () => {
+      const t = await withDecide([projectEntry]);
+      const asked = await t.tool("steward_update", { binding: "ENG-12", ask: { question: "Merge acme/web#7?", url: "https://github.com/acme/web/pull/7", resolution: "choice", choices: ["Merge", "Close"] } }, t.project);
+      expect(asked.error, asked.text).toBe(false);
+      const q = t.hooks.store.question(t.qid(asked.text))!;
+      expect(q.status).toBe("open");
+      expect(q.why).toContain("Workaround");
+      expect(q.data.workaround).toBe(true);
+    });
+
+    it("finds the pull request by a key in the question when the ask has no url", async () => {
+      const t = await withDecide([projectEntry]);
+      const asked = await t.tool("steward_update", { binding: "ENG-12", ask: { question: "Merge acme/web#7?", resolution: "text" } }, t.project);
+      expect(asked.error, asked.text).toBe(false);
+      const q = t.hooks.store.question(t.qid(asked.text))!;
+      expect(q.status).toBe("open");
+      expect(q.why).toContain("Workaround");
+      expect(q.data.workaround).toBe(true);
+    });
   });
 
   it("closing a forwarded question with resolve decides its escalation and tells the steward", async () => {
@@ -5664,6 +6610,61 @@ describe("questions to the user", () => {
     });
   });
 
+  it("the card reads the composed hold set: a merge hold shows as held behind its keys, and a stack-wait rides the row unchanged (BB-413, C7)", async () => {
+    const t = await adopted();
+    const b = t.hooks.store.find("ENG-12")!;
+    const at = t.now();
+    t.hooks.store.patch(b.id, {
+      mergeBehind: ["ENG-9"],
+      holdStack: ["ENG-8"],
+      status: { phase: "In Progress", summary: "Waiting", nextAction: "the merge", actor: "other", waitingOn: "waiting on ENG-9", requeueAfterMs: null, conditions: [], resources: { workers: [], pullRequests: [], children: [] }, at },
+    });
+    const row = (await t.board()).stewards.find((s) => s.key === "ENG-12")!;
+    // `composedHoldRow` reads the composed `hold`/`behind`/`merge-behind` holds:
+    // a merge hold is presentation-only, so `hold` is the steward's `waitingOn`
+    // and `holdBehind` is the merge-behind set. `holdStack` is carried as before.
+    expect(row).toMatchObject({ hold: "waiting on ENG-9", holdBehind: ["ENG-9"], holdStack: ["ENG-8"] });
+  });
+
+  it("bb stewards show flags the composed hold and merge hold (BB-413, C7)", async () => {
+    const t = await adopted();
+    const b = t.hooks.store.find("ENG-12")!;
+    t.hooks.store.patch(b.id, { hold: "Waiting on design", holdBehind: ["ENG-9"], holdStack: ["ENG-8"], mergeBehind: ["ENG-13"] });
+    const shown = (await t.harness.behavior.runCli(["show", "ENG-12", "--project", "p1"])).stdout;
+    expect(shown).toMatch(/HOLD: Waiting on design \(behind ENG-9\) \(stacked on ENG-8\)/u);
+    expect(shown).toMatch(/MERGE HOLD: behind ENG-13/u);
+  });
+
+  // BB-413 (C7) names one intended timing difference: the composed pull watch
+  // reads this look's `observed` snapshot, while the retired `pullWatch` read
+  // the previous look's `b.lastSnapshot`. A pull that opens, or merges, in the
+  // look itself therefore reads live/not-live here on that same look.
+  it("BB-413 named timing difference: a pull first linked this look is live on the same look", async () => {
+    const t = await adopted();
+    const b = t.hooks.store.find("ENG-12")!;
+    const live = (): boolean => (t.hooks.store.assessment(b.id) as { liveness: { live: boolean } } | null)!.liveness.live;
+    expect(live()).toBe(false);
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+    t.entities.set("acme/web#7", pull({ key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login (ENG-12)" }, { head: "bb/eng-12-fix" }));
+    await t.hooks.reconcilePass("p1");
+    // The retired predicate read the previous snapshot (no pull) and said false.
+    expect(live()).toBe(true);
+  });
+
+  it("BB-413 named timing difference: a pull merged this look stops being live on the same look", async () => {
+    const t = await adopted();
+    const b = t.hooks.store.find("ENG-12")!;
+    const live = (): boolean => (t.hooks.store.assessment(b.id) as { liveness: { live: boolean } } | null)!.liveness.live;
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
+    t.entities.set("acme/web#7", pull({ key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login (ENG-12)" }, { head: "bb/eng-12-fix" }));
+    await t.hooks.reconcilePass("p1");
+    expect(live()).toBe(true);
+    t.entities.set("acme/web#7", pull({ key: "acme/web#7", url: "https://github.com/acme/web/pull/7", title: "Fix login (ENG-12)", state: "merged" }, { head: "bb/eng-12-fix", merged: true }));
+    await t.hooks.reconcilePass("p1");
+    // The retired predicate read the previous snapshot (open) and stayed live.
+    expect(live()).toBe(false);
+  });
+
   it("the nightly wake carries the previous digest and the record since it", async () => {
     const t = await adopted();
     await t.hooks.nightlyPass("p1", "first");
@@ -6003,6 +7004,37 @@ describe("the native project source (BB-107)", () => {
     expect((await t.harness.behavior.runCli(["check", "--project", "p1"])).stdout).toContain("Project source: native git");
     const nativeOverview = (await t.harness.callRpc("stewardsOverview", null)) as { projects: Array<{ projectId: string; source: string | null }> };
     expect(nativeOverview.projects.find((p) => p.projectId === "p1")?.source).toBe("native");
+  });
+
+  // BB-364: the whole stock-install onboarding on a native single-repo project
+  // with no Linear plugin and no repos.json: the survey reports Linear
+  // unavailable, init writes a local-only skeleton carrying the interview's
+  // time zone and prefix, and check passes.
+  it("onboards a native single-repo project with no Linear and no repos.json", async () => {
+    const { t } = await nativeWorld(true, { layout: "primary" });
+    const original = t.sdk.plugins.callRpc;
+    t.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input?: unknown; outputSchema: { parse(v: unknown): unknown } }) => {
+      if (args.pluginId === "multi-repo" || args.pluginId === "linear") throw Object.assign(new Error(`unknown ${args.pluginId}.${args.method}`), { status: 404 });
+      return original(args);
+    });
+    // A fresh project has no .bb yet; the git fake holds only the repo files.
+    for (const key of Object.keys(t.files)) if (key.startsWith("stewards/") || key === "AGENTS.md") delete t.files[key];
+    t.files["README.md"] = "# web";
+    t.hooks.forgetConfigs();
+
+    const survey = JSON.parse((await t.harness.behavior.runCli(["survey", "--json", "--project", "p1"])).stdout) as { source: string; linear: { available: boolean } };
+    expect(survey.source).toBe("native");
+    expect(survey.linear.available).toBe(false);
+
+    const init = await t.harness.behavior.runCli(["init", "--prefix", "local", "--timezone", "Europe/Berlin"], { threadId: "thr_me", projectId: "p1", cwd: "/w" });
+    expect(init.exitCode).toBe(0);
+    for (const [path, content] of t.writtenContent) if (path.startsWith("/w/.bb/")) t.files[path.slice("/w/.bb/".length)] = content;
+    t.hooks.forgetConfigs();
+
+    const check = await t.harness.behavior.runCli(["check", "--project", "p1"]);
+    expect(check.stdout).not.toMatch(/problem:/u);
+    expect(check.exitCode).toBe(0);
+    expect(check.stdout).toContain("Project source: native git");
   });
 });
 
@@ -7593,6 +8625,322 @@ describe("needs you items", () => {
     expect(t.sends.filter((s) => s.threadId === t.steward).length).toBe(wakes);
   });
 
+  describe("the missing-reviewer-round wake (BB-392)", () => {
+    const stewardSends = (t: Awaited<ReturnType<typeof withPull>>) => t.sends.filter((s) => s.threadId === t.steward);
+    const firedText = (t: Awaited<ReturnType<typeof withPull>>) => stewardSends(t).some((s) => /No reviewer round on/u.test(s.text));
+    // The reviewer-round wake alone: a push also wakes the steward with its own
+    // mechanical "Pushed" line, so counting all sends would count that too.
+    const roundWakes = (t: Awaited<ReturnType<typeof withPull>>) => stewardSends(t).filter((s) => /No reviewer round on/u.test(s.text)).length;
+
+    it("arms one look, fires once per head, and re-arms on a new head", async () => {
+      const t = await withPull([]);
+      // The first look only arms the one-look grace; nothing fires.
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundGrace).toEqual(["acme/web#7#aaaaaaa1"]);
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundWakes).toEqual([]);
+      expect(roundWakes(t)).toBe(0);
+      // The second look fires exactly one wake naming the pull, the sha and the next step.
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(roundWakes(t)).toBe(1);
+      const fired = stewardSends(t).filter((s) => /No reviewer round on/u.test(s.text)).at(-1)!.text;
+      expect(fired).toMatch(/No reviewer round on acme\/web#7 at aaaaaaa/u);
+      expect(fired).toMatch(/no bb-review marker/u);
+      expect(fired).toMatch(/no worker is running/u);
+      expect(fired).toMatch(/Start a worker for the review round/u);
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundGrace).toEqual([]);
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundWakes).toEqual(["acme/web#7#aaaaaaa1"]);
+      // A third look at the same head is quiet.
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(roundWakes(t)).toBe(1);
+      // A new push re-arms: one look of grace, then one more wake.
+      t.entities.set("acme/web#7", pull({}, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] }, headSha: "bbbbbbb2" }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(roundWakes(t)).toBe(1);
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundGrace).toEqual(["acme/web#7#bbbbbbb2"]);
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(roundWakes(t)).toBe(2);
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundWakes).toEqual(["acme/web#7#aaaaaaa1", "acme/web#7#bbbbbbb2"]);
+    });
+
+    it("does not fire while a worker is mid-turn", async () => {
+      const t = await withPull([]);
+      const b = t.binding();
+      t.hooks.store.addWorker("thr_w1", b.id, "ENG-12: Implement");
+      t.hooks.store.setWorker("thr_w1", "running", null);
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(firedText(t)).toBe(false);
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundGrace).toEqual([]);
+    });
+
+    it("does not fire while a reviewer descendant is live", async () => {
+      const t = await withPull([]);
+      const b = t.binding();
+      t.hooks.store.addWorker("thr_w1", b.id, "ENG-12: Implement");
+      t.hooks.store.setWorker("thr_w1", "finished", "Spawned the reviewer.");
+      t.harness.sdk.stub("threads.experimental_listDescendants", async () => ({ threads: [{ threadId: "thr_w1", descendantIds: ["thr_r1"] }] }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(firedText(t)).toBe(false);
+    });
+
+    it("does not fire while a parentless reviewer is live (BB-323)", async () => {
+      const t = await withPull([]);
+      const b = t.binding();
+      t.hooks.store.addWorker("thr_w1", b.id, "ENG-12: Implement");
+      t.hooks.store.setWorker("thr_w1", "finished", "Spawned the reviewer.");
+      await t.createdReviewer("thr_r1", "thr_w1", "Review round 1");
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(firedText(t)).toBe(false);
+    });
+
+    it("does not fire when the reviewer listing fails", async () => {
+      const t = await withPull([]);
+      const b = t.binding();
+      t.hooks.store.addWorker("thr_w1", b.id, "ENG-12: Implement");
+      t.hooks.store.setWorker("thr_w1", "finished", "Spawned the reviewer.");
+      t.harness.sdk.stub("threads.experimental_listDescendants", async () => {
+        throw new Error("listing is down");
+      });
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(firedText(t)).toBe(false);
+    });
+
+    it("does not fire for failing checks, a reviewer verdict, approval-needed, or a draft", async () => {
+      const red = await withPull([], { checks: { state: "failure", failing: ["ci"] } });
+      await red.ring("linear", "uuid-12");
+      await red.flush();
+      await red.ring("linear", "uuid-12");
+      await red.flush();
+      expect(firedText(red)).toBe(false);
+
+      const verdict = await withPull([comment({ id: "m1", author: "trotterdylan", body: `<!-- bb-review round=1 sha=${head} verdict=changes-requested lane=owner-reviewed approver=project -->`, signedBy: "thr_reviewer", createdAt: "2026-10-14T16:00:00Z" })]);
+      await verdict.ring("linear", "uuid-12");
+      await verdict.flush();
+      await verdict.ring("linear", "uuid-12");
+      await verdict.flush();
+      expect(firedText(verdict)).toBe(false);
+
+      const approval = await withPull([marker]);
+      await approval.ring("linear", "uuid-12");
+      await approval.flush();
+      await approval.ring("linear", "uuid-12");
+      await approval.flush();
+      expect(firedText(approval)).toBe(false);
+
+      const draft = await withPull([], { draft: true });
+      await draft.ring("linear", "uuid-12");
+      await draft.flush();
+      await draft.ring("linear", "uuid-12");
+      await draft.flush();
+      expect(firedText(draft)).toBe(false);
+    });
+
+    it("names the missing reviewer round in the status line, not a plain wait", async () => {
+      const sidebarFlag = async (t: Awaited<ReturnType<typeof withPull>>) => {
+        const sidebar = (await t.harness.callRpc("stewardsSidebar", { projectId: "p1" })) as { bindings: Array<{ key: string; reviewerRoundMissing?: boolean }> };
+        return sidebar.bindings.find((b) => b.key === "ENG-12")?.reviewerRoundMissing;
+      };
+      const t = await withPull([]);
+      expect(await sidebarFlag(t)).toBe(true);
+      const board = (await t.harness.callRpc("stewardsBoard", { projectId: "p1" })) as { board: { stewards: Array<{ key: string; reviewerRoundMissing?: boolean }> } };
+      expect(board.board.stewards.find((s) => s.key === "ENG-12")?.reviewerRoundMissing).toBe(true);
+      // Red checks are not the eligible state: the status flag is false.
+      t.entities.set("acme/web#7", pull({}, { checks: { state: "failure", failing: ["ci"] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(await sidebarFlag(t)).toBe(false);
+    });
+
+    it("does not name the missing reviewer round while a reviewer is live", async () => {
+      const t = await withPull([]);
+      const sidebarFlag = async () => {
+        const sidebar = (await t.harness.callRpc("stewardsSidebar", { projectId: "p1" })) as { bindings: Array<{ key: string; reviewerRoundMissing?: boolean }> };
+        return sidebar.bindings.find((b) => b.key === "ENG-12")?.reviewerRoundMissing;
+      };
+      expect(await sidebarFlag()).toBe(true);
+      const b = t.binding();
+      t.hooks.store.addWorker("thr_w1", b.id, "ENG-12: Implement");
+      t.hooks.store.setWorker("thr_w1", "finished", "Spawned the reviewer.");
+      await t.createdReviewer("thr_r1", "thr_w1", "Review round 1");
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(await sidebarFlag()).toBe(false);
+    });
+  });
+
+  describe("the changes-requested round delivered to a parked worker (BB-409)", () => {
+    const round = comment({ id: "cr1", author: "trotterdylan", body: `<!-- bb-review round=1 sha=${head} verdict=changes-requested lane=no-review -->`, signedBy: "thr_reviewer", createdAt: "2026-10-14T16:00:00Z" });
+
+    /** A parked worker, its thread idle, waiting on the reviewer's round. */
+    const parkWaiting = async (t: Awaited<ReturnType<typeof withPull>>, id = "thr_w1") => {
+      await t.created(id, t.steward, "ENG-12: Implement");
+      t.hooks.store.setWorker(id, "finished", "Waiting on the reviewer's round.");
+      t.hooks.store.parkWorker(id, "the reviewer's round");
+      t.threads.get(id)!.status = "idle";
+    };
+
+    it("wakes a parked worker, names the round in the status, and fires once per round", async () => {
+      const t = await withPull([]);
+      const b = t.binding();
+      // The steward's report the round's status replaces.
+      t.hooks.store.patch(b.id, { status: { phase: "In Progress", summary: "Checks pending.", nextAction: "reviewer running the first round", actor: "steward", waitingOn: null, requeueAfterMs: null, conditions: [], resources: { workers: [], pullRequests: [], children: [] }, at: t.now() }, statusAt: t.now() });
+      await parkWaiting(t);
+      // The reviewer posts the round at the current head.
+      t.entities.set("acme/web#7", pull({ comments: [round] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.sends.filter((s) => s.threadId === "thr_w1").some((s) => /Reviewer round 1 on acme\/web#7 at aaaaaaa: changes-requested/u.test(s.text) && /Address the blockers and re-request the round/u.test(s.text))).toBe(true);
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundDelivered).toEqual(["acme/web#7#aaaaaaa1#1"]);
+      expect(t.hooks.store.find("ENG-12")!.pending.some((n) => /Reviewer round 1 on acme\/web#7 at aaaaaaa: changes-requested; its worker was told\./u.test(n.text))).toBe(true);
+      // The page and sidebar status name the round and verdict, not the stale wait.
+      expect(t.hooks.store.find("ENG-12")!.status!.nextAction).toBe("reviewer round 1: changes requested; worker told");
+      const sidebar = (await t.harness.callRpc("stewardsSidebar", { projectId: "p1" })) as { bindings: Array<{ key: string; status: { nextAction: string } | null }> };
+      expect(sidebar.bindings.find((x) => x.key === "ENG-12")?.status?.nextAction).toBe("reviewer round 1: changes requested; worker told");
+      // A second look at the same round is quiet.
+      const wakes = t.sends.filter((s) => s.threadId === "thr_w1").length;
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.sends.filter((s) => s.threadId === "thr_w1").length).toBe(wakes);
+    });
+
+    it("keeps the round phrase when the checks finish on a later look", async () => {
+      const t = await withPull([]);
+      const b = t.binding();
+      t.hooks.store.patch(b.id, { status: { phase: "In Progress", summary: "Checks pending.", nextAction: "reviewer running the first round", actor: "steward", waitingOn: null, requeueAfterMs: null, conditions: [], resources: { workers: [], pullRequests: [], children: [] }, at: t.now() }, statusAt: t.now() });
+      await parkWaiting(t);
+      // The round lands while the checks are still pending.
+      t.entities.set("acme/web#7", pull({ comments: [round] }, { head: "bb/eng-12-retry", checks: { state: "pending", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.hooks.store.find("ENG-12")!.status!.nextAction).toBe("reviewer round 1: changes requested; worker told");
+      // The checks finish on a later look: the round phrase survives.
+      t.entities.set("acme/web#7", pull({ comments: [round] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.hooks.store.find("ENG-12")!.status!.nextAction).toBe("reviewer round 1: changes requested; worker told");
+    });
+
+    it("clears the round phrase when the head moves", async () => {
+      const t = await withPull([]);
+      const b = t.binding();
+      t.hooks.store.patch(b.id, { status: { phase: "In Progress", summary: "Checks pending.", nextAction: "reviewer running the first round", actor: "steward", waitingOn: null, requeueAfterMs: null, conditions: [], resources: { workers: [], pullRequests: [], children: [] }, at: t.now() }, statusAt: t.now() });
+      await parkWaiting(t);
+      t.entities.set("acme/web#7", pull({ comments: [round] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.hooks.store.find("ENG-12")!.status!.nextAction).toBe("reviewer round 1: changes requested; worker told");
+      // The worker pushes fixes to a new head whose checks are green: the round
+      // phrase must not outlive its head.
+      t.entities.set("acme/web#7", pull({ comments: [round] }, { head: "bb/eng-12-retry", headSha: "bbbbbbb2", checks: { state: "success", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.hooks.store.find("ENG-12")!.status!.nextAction).toBe("checks passed");
+    });
+
+    it("leaves the status alone on a push with no round phrase", async () => {
+      const t = await withPull([]);
+      const b = t.binding();
+      t.hooks.store.patch(b.id, { status: { phase: "In Progress", summary: "Watching.", nextAction: "Wait for the reviewer", actor: "steward", waitingOn: null, requeueAfterMs: null, conditions: [], resources: { workers: [], pullRequests: [], children: [] }, at: t.now() }, statusAt: t.now() });
+      // A push to a new head with pending checks and no round phrase must not
+      // write "checks pending" over the steward's next action (BB-203).
+      t.entities.set("acme/web#7", pull({}, { head: "bb/eng-12-retry", headSha: "bbbbbbb2", checks: { state: "pending", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.hooks.store.find("ENG-12")!.status!.nextAction).toBe("Wait for the reviewer");
+    });
+
+    it("delivers to the parked worker when the signed review worker has ended", async () => {
+      const t = await withPull([]);
+      // Worker A signed the "Independent review running" comment and ended plainly.
+      await t.created("thr_a", t.steward, "ENG-12: Implement");
+      t.hooks.store.setWorker("thr_a", "stopped", "done");
+      const running = comment({ id: "ir", author: "trotterdylan", body: "Independent review running in bb thread @thread:thr_a.", signedBy: "thr_a", createdAt: "2026-10-14T15:00:00Z" });
+      // Worker B is parked at the review loop.
+      await parkWaiting(t, "thr_b");
+      t.entities.set("acme/web#7", pull({ comments: [running, round] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.sends.filter((s) => s.threadId === "thr_b").some((s) => /Reviewer round 1 on acme\/web#7 at aaaaaaa: changes-requested/u.test(s.text))).toBe(true);
+      expect(t.sends.filter((s) => s.threadId === "thr_a")).toEqual([]);
+    });
+
+    it("writes the round phrase through the steward-report sync", async () => {
+      const t = await withPull([]);
+      const b = t.binding();
+      t.hooks.store.patch(b.id, { status: { phase: "In Progress", summary: "Checks pending.", nextAction: "reviewer running the first round", actor: "steward", waitingOn: null, requeueAfterMs: null, conditions: [], resources: { workers: [], pullRequests: [], children: [] }, at: t.now() }, statusAt: t.now() });
+      await parkWaiting(t);
+      // The round lands while no doorbell arrives: the steward reports, and the
+      // BB-210 sync re-reads and must apply the round event it returns.
+      t.entities.set("acme/web#7", pull({ comments: [round] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await t.tool("steward_report", { phase: "In Progress", summary: "Still watching.", nextAction: "Wait", actor: "steward" }, t.steward);
+      await t.flush();
+      expect(t.hooks.store.find("ENG-12")!.status!.nextAction).toBe("reviewer round 1: changes requested; worker told");
+    });
+
+    it("wakes the steward to start a worker when no parked worker can be reached", async () => {
+      const t = await withPull([]);
+      // No worker at all: the round has no parked worker to reach.
+      t.entities.set("acme/web#7", pull({ comments: [round] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      const wake = t.sends.filter((s) => s.threadId === t.steward).at(-1)?.text ?? "";
+      expect(wake).toMatch(/Reviewer round 1 on acme\/web#7 at aaaaaaa: changes-requested/u);
+      expect(wake).toMatch(/Start a worker at the build-tickets review loop/u);
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundDelivered).toEqual(["acme/web#7#aaaaaaa1#1"]);
+    });
+
+    it("does not fire while a worker is running, nor for an approved round", async () => {
+      // A running worker is already acting on the round (the `bb thread wait` case).
+      const running = await withPull([]);
+      await running.created("thr_w1", running.steward, "ENG-12: Implement");
+      running.hooks.store.setWorker("thr_w1", "running", null);
+      running.entities.set("acme/web#7", pull({ comments: [round] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await running.ring("linear", "uuid-12");
+      await running.flush();
+      expect(running.sends.filter((s) => s.threadId === "thr_w1")).toEqual([]);
+      expect(running.hooks.store.find("ENG-12")!.reviewerRoundDelivered).toEqual([]);
+
+      // An approved round keeps its existing path.
+      const approved = await withPull([]);
+      await parkWaiting(approved);
+      approved.entities.set("acme/web#7", pull({ comments: [marker] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await approved.ring("linear", "uuid-12");
+      await approved.flush();
+      expect(approved.sends.filter((s) => s.threadId === "thr_w1").some((s) => /Reviewer round/u.test(s.text))).toBe(false);
+      expect(approved.hooks.store.find("ENG-12")!.reviewerRoundDelivered).toEqual([]);
+    });
+
+    it("re-arms on a new round or a new push", async () => {
+      const t = await withPull([]);
+      await parkWaiting(t);
+      t.entities.set("acme/web#7", pull({ comments: [round] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundDelivered).toEqual(["acme/web#7#aaaaaaa1#1"]);
+      // A second round on the same head is a new key and wakes again.
+      const round2 = comment({ id: "cr2", author: "trotterdylan", body: `<!-- bb-review round=2 sha=${head} verdict=changes-requested lane=no-review -->`, signedBy: "thr_reviewer", createdAt: "2026-10-14T18:00:00Z" });
+      t.entities.set("acme/web#7", pull({ comments: [round, round2] }, { head: "bb/eng-12-retry", checks: { state: "success", failing: [] } }));
+      await t.ring("linear", "uuid-12");
+      await t.flush();
+      expect(t.hooks.store.find("ENG-12")!.reviewerRoundDelivered).toEqual(["acme/web#7#aaaaaaa1#1", "acme/web#7#aaaaaaa1#2"]);
+      expect(t.sends.filter((s) => s.threadId === "thr_w1").some((s) => /Reviewer round 2 on acme\/web#7/u.test(s.text))).toBe(true);
+    });
+  });
+
   it("does not merge while a worker is still running", async () => {
     const t = await setup();
     t.entities.set("uuid-12", issue({ linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
@@ -7647,6 +8995,81 @@ describe("needs you items", () => {
     // A new head is a new attempt; with the refusal cleared, it merges.
     t.setMergePullError(null);
     t.entities.set("acme/web#7", pull({ comments: [marker, owner] }, { checks: { state: "success", failing: [] }, headSha: "bbbbbbb2" }));
+    await t.ring("linear", "uuid-12");
+    expect(t.githubMerges).toHaveLength(1);
+  });
+
+  it("declines a gate-met draft without a merge attempt and merges it once it is marked ready (BB-373)", async () => {
+    const t = await withPull([marker]);
+    const b = t.binding();
+    t.entities.set("acme/web#7", pull({ comments: [marker, owner] }, { checks: { state: "success", failing: [] }, draft: true }));
+    await t.ring("linear", "uuid-12");
+    // A draft is not sent to GitHub: no merge PUT, no refusal, no stuck.
+    expect(t.githubMerges).toEqual([]);
+    expect(t.hooks.store.openEscalations(b.id).filter((x) => x.kind === "stuck")).toHaveLength(0);
+    expect(t.hooks.store.binding(b.id)!.nonActions["pull-draft"]).toBeDefined();
+    // The same head and marker, now ready: the next look merges.
+    t.entities.set("acme/web#7", pull({ comments: [marker, owner] }, { checks: { state: "success", failing: [] }, draft: false }));
+    await t.ring("linear", "uuid-12");
+    expect(t.githubMerges).toHaveLength(1);
+  });
+
+  it("clears a pre-BB-373 draft refusal once the pull request is ready (BB-373)", async () => {
+    const t = await withPull([marker]);
+    const b = t.binding();
+    // A refusal recorded by the pre-BB-373 code, under the old three-field
+    // key, whose cause was the draft state.
+    t.hooks.store.escalate({
+      bindingId: b.id,
+      kind: "stuck",
+      question: "Could not merge acme/web#7: PUT /repos/acme/web/pulls/7/merge failed: 405 Pull Request is still a draft",
+      meanwhile: "The plugin does not retry the same gate; the pull request stays open.",
+      route: "steward",
+      recommendation: null,
+      url: "https://github.com/acme/web/pull/7",
+      headSha: "aaaaaaa1",
+      data: { mergeRefusal: true, mergeKey: ["aaaaaaa1", "1:aaaaaaa1", "owner-reviewed"].join("|") },
+    });
+    t.entities.set("acme/web#7", pull({ comments: [marker, owner] }, { checks: { state: "success", failing: [] }, draft: false }));
+    await t.ring("linear", "uuid-12");
+    expect(t.githubMerges).toHaveLength(1);
+  });
+
+  it("keeps blocking a pre-BB-373 conflict refusal on the same head (BB-373)", async () => {
+    const t = await withPull([marker]);
+    const b = t.binding();
+    // A real refusal recorded before the change: the head has not moved, so
+    // it still blocks the merge.
+    t.hooks.store.escalate({
+      bindingId: b.id,
+      kind: "stuck",
+      question: "Could not merge acme/web#7: Pull request is not mergeable: the merge conflict must be resolved",
+      meanwhile: "The plugin does not retry the same gate; the pull request stays open.",
+      route: "steward",
+      recommendation: null,
+      url: "https://github.com/acme/web/pull/7",
+      headSha: "aaaaaaa1",
+      data: { mergeRefusal: true, mergeKey: ["aaaaaaa1", "1:aaaaaaa1", "owner-reviewed"].join("|") },
+    });
+    t.entities.set("acme/web#7", pull({ comments: [marker, owner] }, { checks: { state: "success", failing: [] }, draft: false }));
+    await t.ring("linear", "uuid-12");
+    expect(t.githubMerges).toEqual([]);
+    expect(t.hooks.store.binding(b.id)!.nonActions["merge-refused"]).toBeDefined();
+  });
+
+  it("records no refusal when GitHub still sees a draft, then merges once it clears (BB-373)", async () => {
+    const t = await withPull([marker]);
+    const b = t.binding();
+    // The snapshot says ready, but the merge races a draft mark: GitHub
+    // refuses with 405. No refusal is recorded and no stuck is raised.
+    t.setMergePullError("PUT /repos/acme/web/pulls/7/merge failed: 405 Pull Request is still a draft");
+    t.entities.set("acme/web#7", pull({ comments: [marker, owner] }, { checks: { state: "success", failing: [] }, draft: false }));
+    await t.ring("linear", "uuid-12");
+    expect(t.githubMerges).toEqual([]);
+    expect(t.hooks.store.openEscalations(b.id).filter((x) => x.kind === "stuck")).toHaveLength(0);
+    expect(t.hooks.store.binding(b.id)!.nonActions["pull-draft"]).toBeDefined();
+    // The same head and marker on the next look retries and merges.
+    t.setMergePullError(null);
     await t.ring("linear", "uuid-12");
     expect(t.githubMerges).toHaveLength(1);
   });
@@ -9350,7 +10773,7 @@ describe("the settings page", () => {
     const t = await setup();
     const empty = (await t.harness.callRpc("stewardsOverview", null)) as Overview;
     expect(empty.projects).toMatchObject([{ name: "Acme", configured: true, repos: ["acme/web", "acme/bb"], problems: [], projectStewardThreadId: null, stewards: [] }]);
-    expect(empty.projects[0]!.playbooks.map((p) => p.kind)).toEqual(["ticket", "pr", "review"]);
+    expect(empty.projects[0]!.playbooks.map((p) => p.kind)).toEqual(["ticket", "ticket", "pr", "review"]);
 
     t.entities.set("uuid-12", issue());
     await t.ring("linear", "uuid-12");
@@ -9423,6 +10846,15 @@ describe("doorbells and polling (BB-363)", () => {
     const check = (await t.harness.callRpc("stewardsCheck", { projectId: "p1" })) as { lines: string[] };
     expect(check.lines).toContain("warning: github-watcher: the poller is rate-limited (GitHub answered HTTP 403); GitHub is read again on its own backoff");
     expect(check.lines.filter((l) => l.startsWith("problem:") && l.toLowerCase().includes("github-watcher"))).toEqual([]);
+  });
+
+  it("reports a starved linear poller as a warning, not a problem", async () => {
+    const t = await setup({ env: {} });
+    t.setLinearPoller({ starved: true, lastError: "Linear answered HTTP 429", nextPollAt: t.now() + 600_000, intervalMs: 300_000 });
+    const check = (await t.harness.callRpc("stewardsCheck", { projectId: "p1" })) as { lines: string[] };
+    expect(check.lines).toContain("warning: linear: the poller is rate-limited (Linear answered HTTP 429); Linear is read again on its own backoff");
+    expect(check.lines).toContain("doorbells: polling every 5 minutes (no hooks service configured)");
+    expect(check.lines.filter((l) => l.startsWith("problem:") && l.toLowerCase().includes("linear"))).toEqual([]);
   });
 
   it("names github-watcher's own poll interval in check when it answers", async () => {
@@ -9725,6 +11157,53 @@ describe("ops stewards", () => {
     return { t, c, steward, wakes };
   }
 
+  // The ops derived stall is the free-text `observedStall` rule (BB-414): the
+  // ops reconcile stores the rule's own liveness on the assessment row, and
+  // `derivedStalled` reads it.
+  it("derives the no-wake-source mark on read for an ops binding", async () => {
+    const { t, steward } = await watched();
+    const ops = steward()!;
+    const report = await t.tool("steward_report", { phase: "watching", summary: "Waiting.", nextAction: "Wait", actor: "other", waitingOn: "the vendor's reply" }, ops.id);
+    expect(report.error).toBe(false);
+    expect(report.text).toContain("Nothing the plugin tracks will deliver this wait");
+    // The derivation is on read, so the free-text wait reads stalled at once.
+    expect(derivedStalled(t.hooks.store.find(TARGET)!, t.now())).toBe(true);
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find(TARGET)!, t.now())).toBe(true);
+    // Clearing the wait clears the derivation at once.
+    const cleared = await t.tool("steward_report", { phase: "watching", summary: "Nothing waiting.", nextAction: "Watch", actor: "steward", waitingOn: "" }, ops.id);
+    expect(cleared.error).toBe(false);
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find(TARGET)!, t.now())).toBe(false);
+  });
+
+  it("keeps an ops wait un-stalled while a worker runs or an escalation is open", async () => {
+    const { t, steward } = await watched();
+    const ops = steward()!;
+    const id = t.hooks.store.find(TARGET)!.id;
+    // A running worker is a live source, so the free-text wait is not stalled
+    // and the ops wake carries no no-wake-source paragraph.
+    await t.created("thr_w9", ops.id, `${TARGET}: restart the router`);
+    const report = await t.tool("steward_report", { phase: "watching", summary: "Waiting.", nextAction: "Wait", actor: "other", waitingOn: "the worker's result" }, ops.id);
+    expect(report.error).toBe(false);
+    expect(report.text).not.toContain("Nothing the plugin tracks will deliver this wait");
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find(TARGET)!, t.now())).toBe(false);
+    // The worker finishes without parking: the same wait is now stalled.
+    t.hooks.store.setWorker("thr_w9", "finished", "done");
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find(TARGET)!, t.now())).toBe(true);
+    // An open escalation is a live source too.
+    t.hooks.store.escalate({ bindingId: id, kind: "decision", question: "Which model?", meanwhile: "Wait.", route: "project", recommendation: null, projectId: "p1" });
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find(TARGET)!, t.now())).toBe(false);
+    // The ops assessment stores the binding's scheduling holds, so `bb stewards
+    // show` agrees with its `[HOLD: …]` flag.
+    t.hooks.store.patch(id, { hold: "behind ENG-9" });
+    await t.hooks.reconcilePass("p1");
+    expect((await t.harness.behavior.runCli(["show", TARGET, "--project", "p1"])).stdout).toContain("Composed holds: hold");
+  });
+
   it("watches a configured target, files one ticket for a crash loop, and comments on it while it keeps crashing", async () => {
     const { t, c, steward, wakes } = await watched();
     const [project] = t.spawns;
@@ -9854,7 +11333,7 @@ describe("ops stewards", () => {
     expect(first).toMatch(/### New: no ticket yet/u);
     expect(first).toMatch(/New \(no ticket found\)/u);
     expect(first).toMatch(/Dedup unavailable/u);
-    expect(first).toMatch(/linear_search/u);
+    expect(first).toMatch(/ticket_search/u);
     expect(first).toMatch(/Assignee: Jane/u);
     expect(t.hooks.store.fingerprint("p1", FP)).toMatchObject({ ticketKey: null });
   });
@@ -10018,12 +11497,108 @@ describe("ops stewards", () => {
     const config = await t.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: { id: steward()!.id, title: null, parentThreadId: null, sourceThreadId: null } }));
     expect(config.instructions).toMatch(/You are the ops steward watching "k8s-namespace\/web-production"/u);
     expect(config.instructions).toMatch(/never change production and start no workers/u);
+    // BB-362: the ops instructions file tickets through the neutral tools, not
+    // the Linear ones, so a GitHub-only or local-only project is not misled.
+    expect(config.instructions).toMatch(/File and comment on tickets with ticket_file and ticket_comment/u);
+    expect(config.instructions).not.toMatch(/linear_[a-z_]+/u);
 
     t.entities.set("uuid-12", issue());
     await t.ring("linear", "uuid-12");
     const ticketSteward = t.spawns.find((x) => x.title === "ENG-12: Fix login")!.id;
     const r = await t.tool("steward_report", { phase: "Todo", summary: "x", nextAction: "y", actor: "steward", opsTickets: [{ fingerprint: FP, ticket: "ENG-50", did: "filed" }] }, ticketSteward);
     expect(r).toMatchObject({ error: true, text: expect.stringMatching(/opsTickets is for an ops steward's report/u) });
+  });
+
+  // BB-367: the local source is a filing target, so an ops steward on a
+  // project with no Linear files locally and `check` names no Linear.
+  const localOnly = async () => {
+    const c = cluster();
+    const t = await setup({ kubectl: c.kubectl });
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] } });
+    delete t.files[playbookPath("linear-tickets")];
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { ops: { team: "LOCAL", k8sNamespaces: ["web-production"] } }, holders: { "github-jane": ["projectSteward", "ops"] } });
+    t.viewers.github = "github-jane";
+    t.viewers.linear = null;
+    t.repos.splice(0);
+    c.state.pods = [crashingPod()];
+    c.state.events = [warningEvent("web-router-6d4f9c7b8-x2k4q")];
+    return { t, c };
+  };
+
+  it("passes check with no problem line and no Linear on a local-only project, and the ops wake files locally (BB-367)", async () => {
+    const { t } = await localOnly();
+    const check = await t.harness.behavior.runCli(["check", "--project", "p1"]);
+    expect(check.stdout.split("\n").filter((l) => l.startsWith("problem:"))).toEqual([]);
+    expect(check.stdout).not.toMatch(/linear/i);
+    expect(check.stdout).toMatch(/ops: tickets filed in LOCAL \(local\)/u);
+
+    await t.hooks.sweep();
+    await t.flush();
+    const ops = t.spawns.find((x) => String(x.title).startsWith("Ops watch"))!;
+    const first = String(ops.prompt);
+    // The filing target and owner the wake carries: the local unit, and the
+    // server's GitHub login, never a Linear login.
+    expect(first).toMatch(/File tickets in this project's local source with ticket_file \{ unit: "local"/u);
+    expect(first).toMatch(/this server's owner, github-jane/u);
+    expect(first).not.toMatch(/Assignee: unassigned/u);
+  });
+
+  it("dedups an ops look through the local source (BB-367)", async () => {
+    const { t } = await localOnly();
+    // A local ticket already carries the fingerprint line, so the look adopts it.
+    t.hooks.localSource.create({ unit: "p1", title: "Router crash-loop", description: `Crash-looping.\nFingerprint: \`${FP}\`\n\n_— from bb thread thr_prior_` }, null);
+    await t.hooks.sweep();
+    await t.flush();
+    const ops = t.spawns.find((x) => String(x.title).startsWith("Ops watch"))!;
+    const first = String(ops.prompt);
+    expect(first).toMatch(/### Recurring: its ticket is open/u);
+    expect(first).toMatch(/Recurring on LOCAL-1/u);
+    expect(first).not.toMatch(/### New: no ticket yet/u);
+    expect(t.hooks.store.fingerprint("p1", FP)).toMatchObject({ ticketKey: "LOCAL-1" });
+  });
+
+  it("moves the local ticket when the owner answers a forwarded local ops escalation (BB-367)", async () => {
+    const { t } = await localOnly();
+    await t.hooks.sweep();
+    await t.flush();
+    const ops = t.spawns.find((x) => String(x.title).startsWith("Ops watch"))!;
+    t.hooks.localSource.create({ unit: "p1", title: "Router crash-loop", description: `Fingerprint: \`${FP}\`\n\n_— from bb thread ${ops.id}_` }, null);
+    const report = await t.tool("steward_report", { phase: "watching", summary: "Filed LOCAL-1.", nextAction: "Watch", actor: "steward", opsTickets: [{ fingerprint: FP, ticket: "LOCAL-1", did: "filed" }], escalate: { kind: "decision", question: "Filed LOCAL-1 (high): adopt it?", meanwhile: "Keep watching." } }, ops.id);
+    expect(report.error).toBe(false);
+    // The project steward's wake names the local filing and tells it to forward, not label.
+    const project = t.hooks.store.project("p1").threadId!;
+    const wake = t.sends.filter((s) => s.threadId === project).at(-1)!.text;
+    expect(wake).toMatch(/This project files in its local source/u);
+    expect(wake).toMatch(/Forward the decision to the owner with steward_update \{ binding, forward, resolution: "choice"/u);
+    expect(wake).not.toMatch(/add the label `bb-managed` and move it to Todo/u);
+    // The project steward forwards with the escalation's Adopt/Keep/Dismiss choices.
+    const esc = /(esc_[\w-]+)/u.exec(wake)![1]!;
+    const forwarded = await t.tool("steward_update", { binding: TARGET, forward: esc, resolution: "choice" }, project);
+    expect(forwarded.error).toBe(false);
+    const qst = /(qst_[\w-]+)/u.exec(forwarded.text)![1]!;
+    // The owner answers Adopt; the plugin moves the local ticket to Ready.
+    expect(await t.harness.callRpc("stewardsAnswerQuestion", { questionId: qst, choice: "Adopt", answer: null }, { experimental_caller: { kind: "client" } })).toMatchObject({ ok: true });
+    expect(t.hooks.localSource.get("LOCAL-1")).toMatchObject({ state: "Ready" });
+  });
+
+  it("moves the local ticket when the owner answers a forwarded local ops escalation with bb stewards done (BB-367)", async () => {
+    const { t } = await localOnly();
+    await t.hooks.sweep();
+    await t.flush();
+    const ops = t.spawns.find((x) => String(x.title).startsWith("Ops watch"))!;
+    t.hooks.localSource.create({ unit: "p1", title: "Router crash-loop", description: `Fingerprint: \`${FP}\`\n\n_— from bb thread ${ops.id}_` }, null);
+    const report = await t.tool("steward_report", { phase: "watching", summary: "Filed LOCAL-1.", nextAction: "Watch", actor: "steward", opsTickets: [{ fingerprint: FP, ticket: "LOCAL-1", did: "filed" }], escalate: { kind: "decision", question: "Filed LOCAL-1 (high): adopt it?", meanwhile: "Keep watching." } }, ops.id);
+    expect(report.error).toBe(false);
+    const project = t.hooks.store.project("p1").threadId!;
+    const wake = t.sends.filter((s) => s.threadId === project).at(-1)!.text;
+    const esc = /(esc_[\w-]+)/u.exec(wake)![1]!;
+    const forwarded = await t.tool("steward_update", { binding: TARGET, forward: esc, resolution: "choice" }, project);
+    expect(forwarded.error).toBe(false);
+    const qst = /(qst_[\w-]+)/u.exec(forwarded.text)![1]!;
+    // The owner answers Adopt from a thread; the plugin moves the local ticket to Ready.
+    expect(await t.harness.behavior.runCli(["done", qst, "--choice", "Adopt", "--project", "p1"])).toMatchObject({ exitCode: 0, stdout: expect.stringMatching(/Chose Adopt/u) });
+    expect(t.hooks.localSource.get("LOCAL-1")).toMatchObject({ state: "Ready" });
   });
 });
 
@@ -10087,7 +11662,8 @@ describe("dependency stewards", () => {
     expect(first).toMatch(/`lodash` \(npm\) — package-lock.json — GHSA-xxxx-yyyy-zzzz/u);
     expect(first).toMatch(/Fixed in 4\.17\.21/u);
     expect(first).toMatch(/This severity gets its own ticket\./u);
-    expect(first).toMatch(/File tickets in the Linear team ENG/u);
+    expect(first).toMatch(/File tickets in the Linear team ENG with ticket_file/u);
+    expect(first).toMatch(/set each ticket's due date to the deadline the alert names with linear_update_issue/u);
 
     // It files and reports, and the fingerprint map records the ticket.
     const ops = steward()!.id;
@@ -10331,6 +11907,25 @@ describe("dependency stewards", () => {
     await t.hooks.sweep();
     await t.flush();
     expect(t.hooks.store.depsDecision("p1", "ENG-60")).toMatchObject({ status: "resolved", resolution: "ENG-60 was closed (Canceled)." });
+  });
+
+  it("raises the owner's decision for a local autoAdopt ticket and moves it when the owner adopts (BB-367)", async () => {
+    const { t, steward } = await watching([alert({ number: 4, severity: "critical", ghsaId: "GHSA-crit" })], { linear: { teams: [] }, ops: { team: "LOCAL" } });
+    const ops = steward()!.id;
+    // The steward files a local ticket in Backlog.
+    t.hooks.localSource.create({ unit: "p1", title: "Critical alert", description: `Fingerprint: \`acme/web#4\`\n\n_— from bb thread ${ops}_` }, null);
+    expect((await t.tool("steward_report", { phase: "watching", summary: "Filed LOCAL-1.", nextAction: "Watch", actor: "steward", opsTickets: [{ fingerprint: "acme/web#4", ticket: "LOCAL-1", did: "filed" }] }, ops)).error).toBe(false);
+    // Critical is in autoAdopt, but a local ticket is never auto-adopted: the owner's decision is raised.
+    const decision = t.hooks.store.depsDecision("p1", "LOCAL-1")!;
+    expect(decision).toMatchObject({ status: "pending", severity: "critical" });
+    expect(t.hooks.store.need(decision.needId!)!.how).toMatch(/the plugin moves the ticket out of Backlog to Ready/u);
+    // The owner answers Adopt; the plugin moves the local ticket to Ready.
+    expect(await t.harness.behavior.runCli(["done", decision.needId!, "--choice", "Adopt", "--project", "p1"])).toMatchObject({ exitCode: 0, stdout: expect.stringMatching(/Chose Adopt/u) });
+    t.advance(60_000);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(t.hooks.localSource.get("LOCAL-1")).toMatchObject({ state: "Ready" });
+    expect(t.hooks.store.depsDecision("p1", "LOCAL-1")).toMatchObject({ status: "resolved", resolution: "Chose: Adopt" });
   });
 
   it("snoozes Keep tracking to the note's date and re-raises the same decision when it arrives", async () => {
@@ -10657,18 +12252,17 @@ describe("GitHub filing targets (BB-235)", () => {
     const { wakes } = await opsWatched();
     const first = wakes()[0]!;
     expect(first).toMatch(/^# Ops watch: k8s-namespace\/web-production/u);
-    expect(first).toMatch(/File issues in the GitHub repo acme\/web with `gh issue create`/u);
-    expect(first).toMatch(/Assign every issue you file to this server's GitHub login, Jane/u);
-    expect(first).toMatch(/pass `--assignee Jane` to `gh issue create`/u);
-    expect(first).toMatch(/Sign every `gh` body by hand/u);
-    expect(first).not.toMatch(/linear_create_issue/u);
+    expect(first).toMatch(/File issues in the GitHub repo acme\/web with ticket_file/u);
+    expect(first).toMatch(/Assign every ticket you file to this server's owner, Jane/u);
+    expect(first).toMatch(/pass assignee: "me" to ticket_file/u);
+    expect(first).not.toMatch(/gh issue create|linear_create_issue/u);
   });
 
   it("files unassigned when the GitHub login cannot be read, never guessing", async () => {
     const { wakes } = await opsWatched({ githubLogin: null });
     const first = wakes()[0]!;
-    expect(first).toMatch(/This server's GitHub login could not be read, so file every issue unassigned; never guess an assignee/u);
-    expect(first).not.toMatch(/Assign every issue you file to this server's GitHub login/u);
+    expect(first).toMatch(/This server's login for the filing source could not be read, so file every ticket unassigned; never guess an assignee/u);
+    expect(first).not.toMatch(/Assign every ticket you file to this server's owner/u);
   });
 
   it("adopts an unmapped fingerprint from an open GitHub issue with the exact Fingerprint line, through the github search", async () => {
@@ -10708,7 +12302,7 @@ describe("GitHub filing targets (BB-235)", () => {
   it("tells the steward to add the project, status and priority labels for an autoAdopt severity on GitHub", async () => {
     const { wakes } = await depsWatched([alert({ number: 4, severity: "critical", ghsaId: "GHSA-crit" })]);
     const first = wakes()[0]!;
-    expect(first).toMatch(/File issues in the GitHub repo acme\/web with `gh issue create`/u);
+    expect(first).toMatch(/File issues in the GitHub repo acme\/web with ticket_file/u);
     expect(first).toMatch(/add the labels `bb-managed`, `status:todo` and `priority:<level>` \(the priority the alert is filed at\)/u);
   });
 
@@ -12097,6 +13691,241 @@ describe("Alertmanager stewards (BB-314)", () => {
   });
 });
 
+// BB-419: the read-only Job-failure triage reply. The Alertmanager look now
+// reads evidence with the ambient kubectl behind `evidenceKubectlRefusal` and
+// composes the reply for a firing `KubeJobFailed` alert in a pilot namespace.
+// The Slack post is BB-420, so the flow stops at the occurrence record. The
+// pilot list is the switch: empty, nothing is read or composed, and the
+// Alertmanager watch is unchanged.
+describe("the Job-failure triage reply (BB-419)", () => {
+  const NAMESPACE = "bithub2-production";
+  const JOB = "deelsync-28934567";
+  const FP = "a1b2c3d4e5f6";
+  const KEY = `${FP}#${JOB}@2026-10-14T14:30:00Z`;
+  const AM_URL = "http://alertmanager.test:9093";
+  const TARGET = `alertmanager/${NAMESPACE}`;
+
+  const jobAlert = (over: Record<string, unknown> = {}) => ({
+    fingerprint: FP,
+    status: { state: "active" },
+    labels: { alertname: "KubeJobFailed", namespace: NAMESPACE, job_name: JOB, severity: "warning" },
+    annotations: { summary: "Job failed to complete" },
+    startsAt: "2026-10-14T14:30:00Z",
+    endsAt: "0001-01-01T00:00:00Z",
+    updatedAt: "2026-10-14T14:58:00Z",
+    generatorURL: "http://prometheus.example/graph",
+    ...over,
+  });
+
+  function fakeAlertmanager(alerts: Array<Record<string, unknown>>) {
+    const map = new Map(alerts.map((a) => [String(a.fingerprint), a]));
+    const fetchImpl = (async (url: string | URL) => {
+      const u = new URL(String(url));
+      if (u.pathname === "/api/v2/status") return Response.json({ cluster: { name: "kps" }, versionInfo: { version: "0.27.0" } });
+      if (u.pathname === "/api/v2/alerts") return Response.json([...map.values()]);
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+    return { map, fetchImpl };
+  }
+
+  const jobItem = () => ({
+    metadata: { name: JOB, namespace: NAMESPACE },
+    status: {
+      startTime: "2026-10-14T14:20:00Z",
+      completionTime: "2026-10-14T14:29:00Z",
+      failed: 3,
+      conditions: [{ type: "Failed", status: "True", reason: "BackoffLimitExceeded", message: "Job has reached the specified backoff limit", lastTransitionTime: "2026-10-14T14:29:00Z" }],
+    },
+  });
+  const podItem = () => ({
+    metadata: { name: `${JOB}-abc`, namespace: NAMESPACE, labels: { "job-name": JOB }, ownerReferences: [{ kind: "Job", name: JOB, controller: true }] },
+    status: { phase: "Failed", containerStatuses: [{ name: "sync", ready: false, restartCount: 0, state: {}, lastState: { terminated: { reason: "Error", exitCode: 1, finishedAt: "2026-10-14T14:29:00Z" } } }], conditions: [] },
+  });
+  const eventItem = () => ({ involvedObject: { kind: "Pod", name: `${JOB}-abc` }, type: "Warning", reason: "FailedScheduling", message: "0/3 nodes are available", count: 1, lastTimestamp: "2026-10-14T14:21:00Z" });
+
+  function fakeKubectl(over: { jobs?: unknown[]; pods?: unknown[]; events?: unknown[]; logs?: string; logsError?: string } = {}) {
+    const calls: string[][] = [];
+    const kubectl = async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "get" && args[1] === "jobs") return { exitCode: 0, stdout: JSON.stringify({ items: over.jobs ?? [jobItem()] }), stderr: "", missing: false };
+      if (args[0] === "get" && args[1] === "pods") return { exitCode: 0, stdout: JSON.stringify({ items: over.pods ?? [podItem()] }), stderr: "", missing: false };
+      if (args[0] === "get" && args[1] === "events") return { exitCode: 0, stdout: JSON.stringify({ items: over.events ?? [eventItem()] }), stderr: "", missing: false };
+      if (args[0] === "logs") {
+        if (over.logsError !== undefined) return { exitCode: 1, stdout: "", stderr: over.logsError, missing: false };
+        return { exitCode: 0, stdout: over.logs ?? "error: upstream 503 token=sk_live_secret\n", stderr: "", missing: false };
+      }
+      return { exitCode: 1, stdout: "", stderr: `unexpected ${args.join(" ")}`, missing: false };
+    };
+    return { kubectl, calls };
+  }
+
+  const roles = (evidence: string[]) => JSON.stringify({ version: 2, roles: { ops: { team: "ENG", alertmanager: { namespaces: [NAMESPACE], evidence } } }, holders: { jane: ["ops"] } });
+
+  async function watching(
+    options: {
+      alerts?: Array<Record<string, unknown>>;
+      evidence?: string[];
+      kubectlOver?: Parameters<typeof fakeKubectl>[0];
+      /** The alert channel setting; omitted leaves the Slack half off. */
+      alertChannel?: string;
+      slack?: { connection?: string | null; messages?: Array<Record<string, unknown>>; replyStatus?: number };
+    } = {},
+  ) {
+    const am = fakeAlertmanager(options.alerts ?? [jobAlert()]);
+    const k = fakeKubectl(options.kubectlOver);
+    const slackCalls: Array<{ path: string; body: Record<string, unknown> | null }> = [];
+    const alertReplies: Array<{ channel: string; parentTs: string; requestId: string; text: string }> = [];
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const u = new URL(String(url));
+      if (u.pathname.startsWith("/api/v2/")) return am.fetchImpl(url, init);
+      if (u.pathname === "/v1/slack/alert-channel/history") {
+        slackCalls.push({ path: u.pathname, body: null });
+        return Response.json({ messages: options.slack?.messages ?? [] });
+      }
+      return new Response("", { status: 404 });
+    }) as typeof fetch;
+    const t = await setup(
+      { fetch: fetchImpl, kubectl: k.kubectl, env: { ALERTMANAGER_URL: AM_URL, ...(options.alertChannel === undefined ? {} : { BB_HOOKS_URL: "http://hooks.test:8081" }) } },
+      options.alertChannel === undefined ? {} : { alertChannel: options.alertChannel },
+      undefined,
+      undefined,
+      (w) => {
+        // The first reconcile runs inside `setup`, so the Slack RPC must be
+        // answered before the plugin is built.
+        const original = w.sdk.plugins.callRpc as unknown as (args: unknown) => Promise<unknown>;
+        (w.sdk.plugins as unknown as { callRpc: unknown }).callRpc = async (args: unknown) => {
+          const call = args as { pluginId: string; method: string; input?: unknown };
+          if (call.pluginId === "slack" && call.method === "hooksConnection") return { connection: options.slack?.connection === undefined ? "c_test" : options.slack.connection };
+          if (call.pluginId === "slack" && call.method === "alertChannelReply") {
+            alertReplies.push(call.input as { channel: string; parentTs: string; requestId: string; text: string });
+            return options.slack?.replyStatus === undefined || options.slack.replyStatus === 200 ? { ok: true, duplicate: false, reason: null } : { ok: false, duplicate: false, reason: "Slack refused the reply" };
+          }
+          return original(args);
+        };
+      },
+    );
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["ENG"] } });
+    t.files[ROLES_FILE] = roles(options.evidence ?? [NAMESPACE]);
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    await t.hooks.sweep();
+    await t.flush();
+    return { t, am, k, slackCalls, alertReplies };
+  }
+
+  /** The Alertmanager steward's wake text, where a "no Slack reply" reason lands. */
+  const wakeText = (t: Awaited<ReturnType<typeof watching>>["t"]) => {
+    const steward = t.spawns.find((x) => String(x.title).startsWith("Alertmanager watch"));
+    return steward === undefined ? "" : [String(steward.prompt), ...t.sends.filter((x) => x.threadId === steward.id).map((x) => x.text)].join("\n");
+  };
+
+  const ALERT_CHANNEL = "C09FY8R2Y05";
+  const matchedMessage = () => ({
+    ts: "1795751111.152339",
+    text: "Firing: KubeJobFailed",
+    attachments: [
+      {
+        title: "KubeJobFailed",
+        text: "Job failed to complete",
+        fields: [
+          { title: "job_name", value: JOB },
+          { title: "namespace", value: NAMESPACE },
+        ],
+      },
+    ],
+  });
+
+  it("composes the three-heading reply from the real reader and records the occurrence once", async () => {
+    const { t, k } = await watching();
+    const binding = t.hooks.store.open().find((b) => b.kind === "ops")!;
+    expect(binding.entityKey).toBe(TARGET);
+    const occ = t.hooks.store.triageOccurrence("p1", KEY)!;
+    expect(occ).toMatchObject({ bindingId: binding.id, postedTs: null });
+    expect(occ.text).toContain("**What failed?**");
+    expect(occ.text).toContain("**Still affecting us?**");
+    expect(occ.text).toContain("**Next step**");
+    expect(occ.text).toContain(`Job \`${JOB}\``);
+    expect(occ.text).toContain("BackoffLimitExceeded");
+    expect(occ.text).toContain("not proof of data catch-up");
+    // The evidence reads went through the strict allowlist: `-o json` only.
+    expect(k.calls.some((a) => a[0] === "get" && a[1] === "jobs" && a.includes("-o") && a.includes("json"))).toBe(true);
+    expect(k.calls.some((a) => a[0] === "logs")).toBe(true);
+  });
+
+  it("composes and claims at most once for a repeated delivery", async () => {
+    const { t, k } = await watching();
+    const before = k.calls.length;
+    // Ring the same firing again: the occurrence is already claimed, so no
+    // evidence is read a second time.
+    t.hooks.alertmanagerDoorbell(FP, NAMESPACE, "firing");
+    await t.flush();
+    expect(k.calls.length).toBe(before);
+    expect(t.hooks.store.open().filter((b) => b.kind === "ops")).toHaveLength(1);
+  });
+
+  it("is off when no pilot namespace is configured, and reads nothing", async () => {
+    const { t, k } = await watching({ evidence: [] });
+    expect(k.calls).toEqual([]);
+    expect(t.hooks.store.triageOccurrence("p1", KEY)).toBeNull();
+    // The Alertmanager watch itself is unchanged: the steward is still woken.
+    expect(t.spawns.some((x) => String(x.title).startsWith("Alertmanager watch"))).toBe(true);
+  });
+
+  it("labels unavailable evidence and still composes", async () => {
+    const { t } = await watching({ kubectlOver: { logsError: 'Error from server (Forbidden): pods "x" is forbidden' } });
+    const occ = t.hooks.store.triageOccurrence("p1", KEY)!;
+    expect(occ.text).toContain("could not be read");
+    expect(occ.text).toContain("What remains to check");
+  });
+
+  it("posts one reply under the matched parent and records the posted ts", async () => {
+    const { t, slackCalls, alertReplies } = await watching({ alertChannel: ALERT_CHANNEL, slack: { messages: [matchedMessage()] } });
+    expect(slackCalls.map((c) => c.path)).toEqual(["/v1/slack/alert-channel/history"]);
+    expect(alertReplies).toHaveLength(1);
+    expect(alertReplies[0]).toMatchObject({ channel: ALERT_CHANNEL, parentTs: "1795751111.152339", requestId: "1795751111.152339" });
+    expect(alertReplies[0]!.text).toContain("**What failed?**");
+    expect(alertReplies[0]!.text).toContain("not proof of data catch-up");
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBe("1795751111.152339");
+  });
+
+  it("posts at most one reply for a repeated delivery", async () => {
+    const { t, alertReplies } = await watching({ alertChannel: ALERT_CHANNEL, slack: { messages: [matchedMessage()] } });
+    expect(alertReplies).toHaveLength(1);
+    t.hooks.alertmanagerDoorbell(FP, NAMESPACE, "firing");
+    await t.flush();
+    expect(alertReplies).toHaveLength(1);
+  });
+
+  it("posts nothing and notes why when the parent cannot be matched safely", async () => {
+    const { t, slackCalls, alertReplies } = await watching({ alertChannel: ALERT_CHANNEL, slack: { messages: [{ ts: "1.001", text: "Firing: SomeOtherAlert", attachments: [] }] } });
+    expect(wakeText(t)).toContain("No Slack reply");
+    expect(slackCalls.map((c) => c.path)).toEqual(["/v1/slack/alert-channel/history"]);
+    expect(alertReplies).toEqual([]);
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBeNull();
+  });
+
+  it("notes a failed post, leaves the occurrence claimed and does not retry", async () => {
+    const { t, alertReplies } = await watching({ alertChannel: ALERT_CHANNEL, slack: { messages: [matchedMessage()], replyStatus: 502 } });
+    expect(wakeText(t)).toContain("No Slack reply");
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBeNull();
+    t.hooks.alertmanagerDoorbell(FP, NAMESPACE, "firing");
+    await t.flush();
+    expect(alertReplies).toHaveLength(1);
+  });
+
+  it("stays off with no alert channel configured, and touches no Slack endpoint", async () => {
+    const { t, slackCalls } = await watching({ slack: { messages: [matchedMessage()] } });
+    expect(slackCalls).toEqual([]);
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBeNull();
+  });
+
+  it("notes the missing Slack connection instead of posting when the channel is set but there is none", async () => {
+    const { t, slackCalls } = await watching({ alertChannel: ALERT_CHANNEL, slack: { connection: null } });
+    expect(wakeText(t)).toContain("no current Slack connection");
+    expect(slackCalls).toEqual([]);
+    expect(t.hooks.store.triageOccurrence("p1", KEY)!.postedTs).toBeNull();
+  });
+});
+
 describe("the backlog watch (BB-334)", () => {
   const backlogIssue = (over: Record<string, unknown> = {}) => ({
     id: "uuid-1",
@@ -12114,6 +13943,19 @@ describe("the backlog watch (BB-334)", () => {
     ...over,
   });
 
+  /** A backlog playbook for the GitHub backlog tests. */
+  const GITHUB_BACKLOG_WATCH = `---
+name: backlog
+kind: ops
+source: github
+may: []
+models:
+  steward: claude/claude-sonnet-5-5/medium
+requeue-default: 1d
+---
+
+Watch the repository's whole open backlog.`;
+
   /** A project with one backlog role, one ops playbook and one read of team BB. */
   async function watching(options: { roleTeam?: string; projectTeam?: string; noBlock?: boolean; issues?: Array<Record<string, unknown>> } = {}) {
     const t = await setup();
@@ -12129,7 +13971,7 @@ describe("the backlog watch (BB-334)", () => {
 
   it("creates exactly one ops binding for the role's team and reads the whole backlog through sourceBacklog", async () => {
     const { t, binding } = await watching();
-    expect(binding()).toMatchObject({ kind: "ops", entityKey: "backlog/BB", title: "Backlog watch: BB", threadId: null, endedAt: null });
+    expect(binding()).toMatchObject({ kind: "ops", entityKey: "backlog/BB", title: "Backlog watch: BB", threadId: expect.any(String), endedAt: null });
     expect(t.hooks.store.openOfKind("p1", "ops").filter((b) => b.entityId === "backlog/BB")).toHaveLength(1);
     expect(t.hooks.store.binding(binding()!.id)!.backlogLook).toMatchObject({ team: "BB", error: null, unsupported: false, issues: [expect.objectContaining({ key: "BB-1" })] });
   });
@@ -12192,6 +14034,89 @@ describe("the backlog watch (BB-334)", () => {
     expect(check.lines.filter((l) => l.startsWith("problem:") && l.includes("backlog.team"))).toEqual(["problem: stewards/project.json: backlog.team is OPS but no role watches that team (BB); they must name the same team"]);
   });
 
+  it("reads a GitHub backlog role through the github source, not linear (BB-396)", async () => {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] }, backlog: { repos: ["acme/web"] } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { repos: ["acme/web"] } } }, holders: { jane: ["backlog"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.files[playbookPath("backlog")] = GITHUB_BACKLOG_WATCH;
+    t.setBacklog([backlogIssue({ id: "acme/web#1", key: "acme/web#1", unit: "acme/web", state: "open", stateType: null })]);
+    await t.hooks.sweep();
+    await t.flush();
+    const check = (await t.harness.callRpc("stewardsCheck", { projectId: "p1" })) as { ok: boolean; lines: string[] };
+    // A valid GitHub role is not a problem: no backlog line, and the strict
+    // project block parses.
+    expect(check.lines.filter((l) => l.startsWith("problem:") && l.includes("backlog"))).toEqual([]);
+    // The GitHub target has its own binding and its own look, read through the
+    // github-watcher source.
+    const binding = t.hooks.store.byEntity("ops", "backlog/github/acme/web");
+    expect(binding).toMatchObject({ kind: "ops", entityKey: "backlog/github/acme/web", title: "Backlog watch: acme/web", threadId: expect.any(String), endedAt: null });
+    expect(t.hooks.store.binding(binding!.id)!.backlogLook).toMatchObject({ team: "acme/web", error: null, unsupported: false, issues: [expect.objectContaining({ key: "acme/web#1" })] });
+    expect(t.rpcCalls.some((c) => c.pluginId === "github-watcher" && c.method === "sourceBacklog")).toBe(true);
+    expect(t.rpcCalls.filter((c) => c.pluginId === "linear" && c.method === "sourceBacklog")).toEqual([]);
+  });
+
+  it("offers a GitHub backlog steward triage and promotion, reading the backlog through the github source (BB-397/BB-398)", async () => {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] }, backlog: { repos: ["acme/web"], triage: true, promote: true } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { repos: ["acme/web"] } } }, holders: { jane: ["backlog"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.files[playbookPath("backlog")] = GITHUB_BACKLOG_WATCH;
+    t.setBacklog([backlogIssue({ id: "acme/web#1", key: "acme/web#1", unit: "acme/web", state: "open", stateType: null })]);
+    await t.hooks.sweep();
+    await t.flush();
+    const binding = t.hooks.store.byEntity("ops", "backlog/github/acme/web")!;
+    t.hooks.store.patch(binding.id, { threadId: "thr_github_backlog" });
+    t.threads.set("thr_github_backlog", { status: "idle", archivedAt: null });
+    const config = await t.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: { id: "thr_github_backlog", title: null, parentThreadId: null, sourceThreadId: null } }));
+    // Both writes are offered with their flags on, and the prompt is source-aware.
+    expect(config.tools.map((x) => x.name)).toEqual(["backlog_triage", "backlog_promote", "ticket_read", "ticket_search", "steward_report", "steward_update"]);
+    expect(config.instructions).toMatch(/`backlog_triage` adds labels or posts one comment/u);
+    expect(config.instructions).toMatch(/`backlog_promote` is your one promotion write/u);
+    expect(config.instructions).toMatch(/status:todo/u);
+    // A direct promotion reads the backlog through the github source, never linear.
+    t.rpcCalls.length = 0;
+    const promote = await t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(t.rpcCalls.some((c) => c.pluginId === "github-watcher" && c.method === "sourceBacklog")).toBe(true);
+    expect(t.rpcCalls.filter((c) => c.pluginId === "linear" && c.method === "sourceBacklog")).toEqual([]);
+    // No entity was registered, so the candidate read fails closed.
+    expect(promote.error).toBe(true);
+  });
+
+  it("puts a GitHub backlog in the digest's one Backlog section (BB-396)", async () => {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] }, backlog: { repos: ["acme/web"] } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { repos: ["acme/web"] } } }, holders: { jane: ["backlog", "projectSteward"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.files[playbookPath("backlog")] = GITHUB_BACKLOG_WATCH;
+    t.setBacklog([backlogIssue({ id: "acme/web#1", key: "acme/web#1", unit: "acme/web", state: "open", stateType: null })]);
+    await t.hooks.sweep();
+    await t.flush();
+    await t.hooks.nightlyPass("p1", "manual");
+    await t.flush();
+    const project = t.spawns[0]!.id;
+    const digest = t.sends.filter((s) => s.threadId === project).at(-1)!.text;
+    // One heading, not a separate GitHub section.
+    expect(digest.match(/### Backlog/gu)).toHaveLength(1);
+    expect(digest).toContain("- acme/web: 1 open");
+  });
+
+  it("wakes a GitHub backlog binding on a GitHub issue doorbell for its repository (BB-396)", async () => {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] }, backlog: { repos: ["acme/web"] } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { repos: ["acme/web"] } } }, holders: { jane: ["backlog"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.files[playbookPath("backlog")] = GITHUB_BACKLOG_WATCH;
+    t.setBacklog([backlogIssue({ id: "acme/web#1", key: "acme/web#1", unit: "acme/web", state: "open", stateType: null })]);
+    await t.hooks.sweep();
+    await t.flush();
+    const binding = t.hooks.store.byEntity("ops", "backlog/github/acme/web")!;
+    const before = t.hooks.store.binding(binding.id)!.backlogLook!.at;
+    t.advance(60_000);
+    await t.ring("github", "acme/web#1");
+    expect(t.hooks.store.binding(binding.id)!.backlogLook!.at).toBeGreaterThan(before);
+  });
+
   it("puts the backlog in the project steward's digest and snapshots the ids after the send (BB-334)", async () => {
     const t = await setup();
     t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["BB"] }, backlog: { staleDays: 14 } });
@@ -12224,14 +14149,226 @@ describe("the backlog watch (BB-334)", () => {
     // A sweep stores a newer look while the digest is being assembled and sent.
     const originalSend = t.sdk.threads.send;
     t.harness.sdk.stub("threads.send", async (args: { threadId: string; input: Array<{ text: string }> }) => {
-      const current = t.hooks.store.binding(binding.id)!;
-      t.hooks.store.patch(binding.id, { backlogLook: { ...current.backlogLook!, issues: [...current.backlogLook!.issues, backlogIssue({ id: "i2", key: "BB-2" })] } });
+      // Only the project steward's digest moves the look; the backlog
+      // steward's own nightly wake is sent first (BB-378).
+      if (args.input.some((i) => i.text.includes("### Backlog"))) {
+        const current = t.hooks.store.binding(binding.id)!;
+        t.hooks.store.patch(binding.id, { backlogLook: { ...current.backlogLook!, issues: [...current.backlogLook!.issues, backlogIssue({ id: "i2", key: "BB-2" })] } });
+      }
       return originalSend(args);
     });
     await t.hooks.nightlyPass("p1", "manual");
     await t.flush();
     // The snapshot is the report's ids, so BB-2 is not silently counted as already seen.
     expect(t.hooks.store.binding(binding.id)!.backlogSnapshot).toMatchObject({ ids: ["i1"] });
+  });
+});
+
+describe("the backlog steward thread (BB-378)", () => {
+  const backlogIssue = (over: Record<string, unknown> = {}) => ({
+    id: "uuid-1",
+    key: "BB-1",
+    title: "Fix login",
+    state: "Backlog",
+    stateType: "backlog",
+    unit: "BB",
+    labels: [],
+    assignees: [],
+    priority: null,
+    estimate: null,
+    createdAt: "2026-10-01T00:00:00Z",
+    updatedAt: "2026-10-01T00:00:00Z",
+    ...over,
+  });
+
+  const BACKLOG_WATCH = `---
+name: backlog
+kind: ops
+source: linear
+may: []
+models:
+  steward: claude/claude-sonnet-5-5/medium
+requeue-default: 1d
+---
+
+Watch the team's whole open backlog and triage the un-adopted tickets that need it.`;
+
+  /** A project with one backlog role, the backlog playbook (or none) and one read of team BB. */
+  async function watching(options: { issues?: Array<Record<string, unknown>>; backlogPlaybook?: string | null; triage?: boolean } = {}) {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["BB"] }, backlog: { triage: options.triage ?? true } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { team: "BB" } } }, holders: { jane: ["backlog"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    if (options.backlogPlaybook !== null) t.files[playbookPath("backlog")] = options.backlogPlaybook ?? BACKLOG_WATCH;
+    t.setBacklog(options.issues ?? [backlogIssue()]);
+    await t.hooks.sweep();
+    await t.flush();
+    const binding = () => t.hooks.store.byEntity("ops", "backlog/BB")!;
+    return { t, binding };
+  }
+
+  /** The last wake the backlog steward got: its spawn prompt on the first turn, a send after. */
+  const backlogWake = (t: Awaited<ReturnType<typeof watching>>["t"], threadId: string): string => {
+    const sent = t.sends.filter((s) => s.threadId === threadId).at(-1);
+    if (sent !== undefined) return sent.text;
+    return String(t.spawns.find((s) => s.id === threadId)?.prompt ?? "");
+  };
+
+  it("loads backlog.md as its own playbook and lists it in check", async () => {
+    const { t, binding } = await watching();
+    expect(binding().playbook).toBe("backlog");
+    const check = (await t.harness.callRpc("stewardsCheck", { projectId: "p1" })) as { lines: string[] };
+    expect(check.lines.some((l) => /^backlog: backlog@[0-9a-f]+$/u.test(l))).toBe(true);
+  });
+
+  it("falls back to the ops playbook and says so when backlog.md is missing", async () => {
+    const { t, binding } = await watching({ backlogPlaybook: null });
+    expect(binding().playbook).toBe("ops-watch");
+    const check = (await t.harness.callRpc("stewardsCheck", { projectId: "p1" })) as { lines: string[] };
+    expect(check.lines).toContain("problem: stewards/playbooks/backlog.md does not exist; the backlog watch runs the ops playbook (ops-watch) until it is written");
+    expect(check.lines.some((l) => l.startsWith("backlog: no playbook (backlog)"))).toBe(true);
+  });
+
+  it("spawns the steward thread on the first good read, titled Backlog watch: BB", async () => {
+    const { t, binding } = await watching();
+    const b = binding();
+    expect(b.threadId).toBeTruthy();
+    const spawn = t.spawns.find((s) => s.title === "Backlog watch: BB");
+    expect(spawn).toBeDefined();
+    const prompt = backlogWake(t, b.threadId!);
+    expect(prompt).toMatch(/# Backlog watch: BB/u);
+    expect(prompt).toMatch(/You have just been made the backlog steward/u);
+  });
+
+  it("gives an existing binding with no thread one on the next reconcile", async () => {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["BB"] }, backlog: { triage: true } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { team: "BB" } } }, holders: { jane: ["backlog"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.files[playbookPath("backlog")] = BACKLOG_WATCH;
+    // A binding created before BB-378: it exists with a stored look and no thread.
+    t.hooks.store.create({ projectId: "p1", source: "ops", entityId: "backlog/BB", entityKey: "backlog/BB", url: null, title: "Backlog watch: BB", kind: "ops", playbook: "ops-watch", playbookVersion: "v1", parentBindingId: null, phase: "watching", stage: null });
+    t.setBacklog([backlogIssue()]);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(t.hooks.store.byEntity("ops", "backlog/BB")!.threadId).toBeTruthy();
+  });
+
+  it("wakes on a new issue and says what changed", async () => {
+    const { t, binding } = await watching();
+    const thread = binding().threadId!;
+    t.setBacklog([backlogIssue(), backlogIssue({ id: "uuid-2", key: "BB-2", title: "Add SSO" })]);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(backlogWake(t, thread)).toContain("New issue: BB-2 — Add SSO");
+  });
+
+  it("wakes when an issue leaves the backlog", async () => {
+    const { t, binding } = await watching({ issues: [backlogIssue(), backlogIssue({ id: "uuid-2", key: "BB-2", title: "Add SSO" })] });
+    const thread = binding().threadId!;
+    t.setBacklog([backlogIssue()]);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(backlogWake(t, thread)).toContain("No longer in the backlog: BB-2 — Add SSO");
+  });
+
+  it("wakes on an un-adopted issue whose labels, priority or title changed", async () => {
+    const { t, binding } = await watching();
+    const thread = binding().threadId!;
+    t.setBacklog([backlogIssue({ title: "Fix login with SSO", priority: "High", labels: ["bug"] })]);
+    await t.hooks.sweep();
+    await t.flush();
+    const wake = backlogWake(t, thread);
+    expect(wake).toContain("Changed: BB-1");
+    expect(wake).toContain("title");
+    expect(wake).toContain("priority");
+    expect(wake).toContain("labels");
+  });
+
+  it("ignores a change on an issue already bound in this project", async () => {
+    const { t, binding } = await watching();
+    const thread = binding().threadId!;
+    // BB-1 is bound to a ticket steward, so its own changes are not the backlog watch's.
+    t.hooks.store.create({ projectId: "p1", source: "linear", entityId: "uuid-1", entityKey: "BB-1", url: null, title: "Fix login", kind: "ticket", playbook: "linear-tickets", playbookVersion: "v1", parentBindingId: null, phase: "Todo", stage: "spec" });
+    t.setBacklog([backlogIssue({ title: "Fix login with SSO" })]);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(backlogWake(t, thread)).not.toContain("Changed: BB-1");
+  });
+
+  it("wakes on the daily requeue even when nothing changed", async () => {
+    const { t, binding } = await watching();
+    const thread = binding().threadId!;
+    t.advance(2 * 86_400_000);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(backlogWake(t, thread)).toContain("Requeue time came");
+  });
+
+  it("offers a backlog thread only the read-only ticket tools and backlog_triage", async () => {
+    const { t, binding } = await watching();
+    const thread = binding().threadId!;
+    const tools = (await t.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: { id: thread, title: null, parentThreadId: null, sourceThreadId: null } }))).tools.map((x) => x.name);
+    expect(tools).toEqual(["backlog_triage", "ticket_read", "ticket_search", "steward_report", "steward_update"]);
+    // The write tools would bypass the triage budget, the label vocabulary and
+    // the ledger, so a backlog thread is never offered them.
+    expect(tools).not.toContain("ticket_file");
+    expect(tools).not.toContain("ticket_comment");
+    expect(tools).not.toContain("ticket_update");
+  });
+
+  it("does not call the whole backlog new after a failed read recovers", async () => {
+    const { t, binding } = await watching();
+    const thread = binding().threadId!;
+    t.setBacklogError("Linear rate limited the read");
+    await t.hooks.sweep();
+    await t.flush();
+    t.setBacklogError(null);
+    // Force the wake, so the recovered look is what the steward reads.
+    t.advance(2 * 86_400_000);
+    await t.hooks.sweep();
+    await t.flush();
+    const wake = backlogWake(t, thread);
+    expect(wake).toContain("readable again");
+    expect(wake).toContain("Requeue time came");
+    expect(wake).not.toContain("New issue: BB-1");
+  });
+
+  it("wakes for a changed issue whose ticket binding has ended", async () => {
+    const { t, binding } = await watching();
+    const thread = binding().threadId!;
+    const ticket = t.hooks.store.create({ projectId: "p1", source: "linear", entityId: "uuid-1", entityKey: "BB-1", url: null, title: "Fix login", kind: "ticket", playbook: "linear-tickets", playbookVersion: "v1", parentBindingId: null, phase: "Todo", stage: "spec" });
+    // The ticket binding ended, so the issue is back in the backlog, not bound.
+    t.hooks.store.patch(ticket.id, { endedAt: t.now(), endReason: "gone" });
+    t.setBacklog([backlogIssue({ title: "Fix login with SSO" })]);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(backlogWake(t, thread)).toContain("Changed: BB-1");
+  });
+
+  it("writes a wake with the look, the changes, the ledger, the limits and the playbook body", async () => {
+    const { t, binding } = await watching();
+    const thread = binding().threadId!;
+    // A refused and an accepted write in the rolling window.
+    t.hooks.store.addBacklogWrite({ id: "btw-1", projectId: "p1", team: "BB", issueId: "uuid-1", issueKey: "BB-1", at: t.now() - 60_000, outcome: "accepted", kind: "label", detail: { labels: ["bug"] }, reason: null });
+    t.hooks.store.addBacklogWrite({ id: "btw-2", projectId: "p1", team: "BB", issueId: "uuid-2", issueKey: "BB-2", at: t.now() - 30_000, outcome: "refused", kind: "triage", detail: {}, reason: "the priority was set by a person" });
+    t.advance(2 * 86_400_000);
+    await t.hooks.sweep();
+    await t.flush();
+    const wake = backlogWake(t, thread);
+    expect(wake).toMatch(/# Backlog watch: BB/u);
+    expect(wake).toContain("#### BB-1 — Fix login");
+    expect(wake).toContain("Backlog · priority none · assignee unassigned · labels none · age 15d");
+    expect(wake).toContain("Requeue time came");
+    expect(wake).toContain("Accepted BB-1: label");
+    expect(wake).toContain("Refused BB-2: triage — the priority was set by a person");
+    expect(wake).toContain("`backlog.triage` is on; the plugin offers `backlog_triage`");
+    expect(wake).toContain("Comments: 1 per ticket per rolling seven days");
+    expect(wake).toContain("Stale window: 14 days");
+    expect(wake).toContain("Watch the team's whole open backlog");
+    expect(wake).toContain("`backlog_triage` adds labels");
+    expect(wake).toContain("`backlog.promote` is off; no promotion is offered");
+    expect(wake).toContain("`steward_report` ends the turn");
   });
 });
 
@@ -12257,14 +14394,14 @@ describe("the backlog triage writes (BB-341)", () => {
   const tools = async (t: Awaited<ReturnType<typeof setup>>, id: string) => (await t.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: { id, title: null, parentThreadId: null, sourceThreadId: null } }))).tools.map((x) => x.name);
 
   it("is offered only when backlog.triage is true, and absent writes nothing", async () => {
-    const ticketTools = ["ticket_file", "ticket_read", "ticket_search", "ticket_comment", "ticket_update", "ticket_watch"];
+    const readTools = ["ticket_read", "ticket_search", "steward_report", "steward_update"];
     const off = await triaging({ triage: false });
-    expect(await tools(off.t, "thr_backlog")).toEqual([...ticketTools, "steward_report", "steward_update"]);
+    expect(await tools(off.t, "thr_backlog")).toEqual(readTools);
     expect((await off.t.tool("backlog_triage", { key: "BB-1", addLabels: ["bug"] }, "thr_backlog")).error).toBe(true);
     expect(off.t.linearWrites).toEqual([]);
 
     const on = await triaging({ triage: true });
-    expect(await tools(on.t, "thr_backlog")).toEqual(["backlog_triage", ...ticketTools, "steward_report", "steward_update"]);
+    expect(await tools(on.t, "thr_backlog")).toEqual(["backlog_triage", ...readTools]);
   });
 
   it("writes labels, a priority and a signed comment through linear, and records each in the ledger", async () => {
@@ -12376,7 +14513,481 @@ describe("the backlog triage writes (BB-341)", () => {
     const project = t.spawns.find((s) => s.title === "Acme project steward")!.id;
     const digest = t.sends.filter((s) => s.threadId === project).at(-1)!.text;
     expect(digest).toContain("- Writes: BB-1 label");
-    expect(digest).toContain("- Refused: 1");
+    expect(digest).toMatch(/- Refused: size:XL .*\(1\)/u);
+  });
+});
+
+describe("the GitHub backlog triage writes (BB-397)", () => {
+  const GITHUB_BACKLOG_WATCH = `---
+name: backlog
+kind: ops
+source: github
+may: []
+models:
+  steward: claude/claude-sonnet-5-5/medium
+requeue-default: 1d
+---
+
+Watch the repository's whole open backlog.`;
+
+  const githubBacklogIssue = (over: Record<string, unknown> = {}) => ({ id: "acme/web#1", key: "acme/web#1", title: "Fix login", state: "open", stateType: null, unit: "acme/web", labels: [], assignees: [], priority: null, estimate: null, createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-14T00:00:00Z", ...over });
+
+  /** A project with a GitHub backlog role and its steward thread, and one un-adopted issue the tool reads. */
+  async function triagingGithub(options: { triage?: boolean; block?: Record<string, unknown>; ticket?: Partial<EntitySnapshot>; comments?: EntitySnapshot["comments"] } = {}) {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] }, backlog: { repos: ["acme/web"], triage: options.triage ?? true, ...(options.block ?? {}) } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { repos: ["acme/web"] } } }, holders: { jane: ["backlog"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.files[playbookPath("backlog")] = GITHUB_BACKLOG_WATCH;
+    t.setBacklog([githubBacklogIssue()]);
+    await t.hooks.sweep();
+    await t.flush();
+    const binding = t.hooks.store.byEntity("ops", "backlog/github/acme/web")!;
+    t.hooks.store.patch(binding.id, { threadId: "thr_github_backlog" });
+    t.threads.set("thr_github_backlog", { status: "idle", archivedAt: null });
+    t.entities.set("acme/web#1", githubIssue({ id: "acme/web#1", key: "acme/web#1", unit: "acme/web", state: "open", stateType: null, labels: [], assignees: [], priority: null, updatedAt: "2026-10-14T00:00:00Z", comments: options.comments ?? [], ...(options.ticket ?? {}) }));
+    return { t, binding };
+  }
+
+  const tools = async (t: Awaited<ReturnType<typeof setup>>, id: string) => (await t.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: { id, title: null, parentThreadId: null, sourceThreadId: null } }))).tools.map((x) => x.name);
+
+  it("is offered only when backlog.triage is true, and absent writes nothing", async () => {
+    const readTools = ["ticket_read", "ticket_search", "steward_report", "steward_update"];
+    const off = await triagingGithub({ triage: false });
+    expect(await tools(off.t, "thr_github_backlog")).toEqual(readTools);
+    expect((await off.t.tool("backlog_triage", { key: "acme/web#1", addLabels: ["bug"] }, "thr_github_backlog")).error).toBe(true);
+    expect(off.t.linearWrites).toEqual([]);
+
+    const on = await triagingGithub({ triage: true });
+    expect(await tools(on.t, "thr_github_backlog")).toEqual(["backlog_triage", ...readTools]);
+  });
+
+  it("writes labels and a signed comment through the github source, and records each in the ledger", async () => {
+    const { t } = await triagingGithub();
+    const result = await t.tool("backlog_triage", { key: "acme/web#1", addLabels: ["bug", "repo:web", "size:S"], comment: "Is SSO in scope?" }, "thr_github_backlog");
+    expect(result.error).toBe(false);
+    expect(result.text).toMatch(/Triaged acme\/web#1/u);
+    const update = t.linearWrites.find((w) => w.method === "sourceUpdateIssue")!;
+    expect(update.input).toMatchObject({ key: "acme/web#1", addLabels: ["bug", "repo:web", "size:S"] });
+    expect("priority" in update.input).toBe(false);
+    expect(update.input.relations).toEqual([]);
+    const comment = t.linearWrites.find((w) => w.method === "sourceComment")!;
+    expect(String(comment.input.body)).toContain("Is SSO in scope?");
+    expect(String(comment.input.body)).toContain("from bb thread thr_github_backlog");
+    // The writes go through the github-watcher source, never linear.
+    expect(t.rpcCalls.some((c) => c.pluginId === "github-watcher" && c.method === "sourceUpdateIssue")).toBe(true);
+    expect(t.rpcCalls.filter((c) => c.pluginId === "linear" && (c.method === "sourceUpdateIssue" || c.method === "sourceComment"))).toEqual([]);
+    const ledger = t.hooks.store.backlogWrites("p1", { team: "acme/web" });
+    expect(ledger.map((e) => `${e.outcome}:${e.kind}`)).toEqual(["accepted:label", "accepted:comment"]);
+  });
+
+  it("refuses a priority and a relation for a GitHub target, with a refused ledger entry and no write RPC", async () => {
+    const { t } = await triagingGithub();
+    t.rpcCalls.length = 0;
+    const priority = await t.tool("backlog_triage", { key: "acme/web#1", priority: "high" }, "thr_github_backlog");
+    expect(priority.error).toBe(true);
+    expect(priority.text).toMatch(/no priority/u);
+    const relation = await t.tool("backlog_triage", { key: "acme/web#1", relations: [{ type: "related", issue: "acme/web#2" }] }, "thr_github_backlog");
+    expect(relation.error).toBe(true);
+    expect(relation.text).toMatch(/no relations/u);
+    expect(t.linearWrites).toEqual([]);
+    expect(t.rpcCalls.filter((c) => c.method === "sourceUpdateIssue" || c.method === "sourceComment")).toEqual([]);
+    const ledger = t.hooks.store.backlogWrites("p1", { team: "acme/web" });
+    expect(ledger).toHaveLength(2);
+    expect(ledger.every((e) => e.outcome === "refused" && e.kind === "triage")).toBe(true);
+  });
+
+  it("refuses the second comment in the window", async () => {
+    const { t } = await triagingGithub({ block: { commentsPerWeek: 1 } });
+    const first = await t.tool("backlog_triage", { key: "acme/web#1", comment: "First question?" }, "thr_github_backlog");
+    expect(first.error).toBe(false);
+    const second = await t.tool("backlog_triage", { key: "acme/web#1", comment: "Second question?" }, "thr_github_backlog");
+    expect(second.error).toBe(true);
+    expect(second.text).toMatch(/budget/u);
+    expect(t.linearWrites.filter((w) => w.method === "sourceComment")).toHaveLength(1);
+    expect(t.hooks.store.backlogWrites("p1", { team: "acme/web" }).filter((e) => e.outcome === "refused" && e.kind === "triage")).toHaveLength(1);
+  });
+
+  it("refuses a second open question until a human replies", async () => {
+    const { t } = await triagingGithub({ block: { commentsPerWeek: 2 } });
+    expect((await t.tool("backlog_triage", { key: "acme/web#1", comment: "First question?" }, "thr_github_backlog")).error).toBe(false);
+    const second = await t.tool("backlog_triage", { key: "acme/web#1", comment: "Second question?" }, "thr_github_backlog");
+    expect(second.error).toBe(true);
+    expect(second.text).toMatch(/open question/u);
+
+    // A human reply after the question lets the next one through.
+    const replied = await triagingGithub({ block: { commentsPerWeek: 2 }, comments: [{ id: "c9", author: "sam", did: "commented", body: "Yes", createdAt: "2026-10-14T16:00:00Z", url: null, signedBy: null }] });
+    expect((await replied.t.tool("backlog_triage", { key: "acme/web#1", comment: "First question?" }, "thr_github_backlog")).error).toBe(false);
+    expect((await replied.t.tool("backlog_triage", { key: "acme/web#1", comment: "Second question?" }, "thr_github_backlog")).error).toBe(false);
+  });
+
+  it("accepts a stale-cancel proposal only after staleDays", async () => {
+    const stale = await triagingGithub({ ticket: { updatedAt: "2026-09-01T00:00:00Z" } });
+    const ok = await stale.t.tool("backlog_triage", { key: "acme/web#1", comment: "Propose closing this.", proposeCancel: true }, "thr_github_backlog");
+    expect(ok.error).toBe(false);
+    expect(stale.t.hooks.store.backlogWrites("p1", { team: "acme/web" }).at(-1)).toMatchObject({ outcome: "accepted", kind: "comment", detail: { kind: "stale" } });
+
+    const fresh = await triagingGithub({ ticket: { updatedAt: "2026-10-14T00:00:00Z" } });
+    const refused = await fresh.t.tool("backlog_triage", { key: "acme/web#1", comment: "Propose closing this.", proposeCancel: true }, "thr_github_backlog");
+    expect(refused.error).toBe(true);
+    expect(refused.text).toMatch(/not stale/u);
+    expect(fresh.t.linearWrites).toEqual([]);
+  });
+
+  it("refuses a closed, adopted or another-repository issue, and a label outside the vocabulary or an adoption label", async () => {
+    const closed = await triagingGithub({ ticket: { state: "closed" } });
+    expect((await closed.t.tool("backlog_triage", { key: "acme/web#1", addLabels: ["bug"] }, "thr_github_backlog")).text).toMatch(/closed/u);
+
+    const adopted = await triagingGithub({ ticket: { labels: ["bb-managed"], assignees: ["jane"] } });
+    expect((await adopted.t.tool("backlog_triage", { key: "acme/web#1", addLabels: ["bug"] }, "thr_github_backlog")).text).toMatch(/adopted/u);
+
+    const other = await triagingGithub({ ticket: { unit: "acme/other" } });
+    expect((await other.t.tool("backlog_triage", { key: "acme/web#1", addLabels: ["bug"] }, "thr_github_backlog")).text).toMatch(/not the watched team/u);
+
+    const outside = await triagingGithub();
+    expect((await outside.t.tool("backlog_triage", { key: "acme/web#1", addLabels: ["size:XL"] }, "thr_github_backlog")).text).toMatch(/not in the triage vocabulary/u);
+
+    const adoption = await triagingGithub();
+    expect((await adoption.t.tool("backlog_triage", { key: "acme/web#1", addLabels: ["bb-managed"] }, "thr_github_backlog")).text).toMatch(/adoption label/u);
+    expect(adoption.t.linearWrites).toEqual([]);
+  });
+
+  it("refuses a pull-request key, records the refusal and makes no write RPC", async () => {
+    const { t } = await triagingGithub();
+    // A pull request is keyed owner/repo#N like an issue; the backlog steward
+    // manages issues only.
+    t.entities.set("acme/web#7", pull());
+    const result = await t.tool("backlog_triage", { key: "acme/web#7", addLabels: ["bug"] }, "thr_github_backlog");
+    expect(result.error).toBe(true);
+    expect(result.text).toMatch(/issues only/u);
+    expect(t.linearWrites).toEqual([]);
+    expect(t.rpcCalls.filter((c) => c.method === "sourceUpdateIssue" || c.method === "sourceComment")).toEqual([]);
+    expect(t.hooks.store.backlogWrites("p1", { team: "acme/web" })).toEqual([expect.objectContaining({ outcome: "refused", kind: "triage", issueKey: "acme/web#7" })]);
+  });
+});
+
+describe("the backlog promotion write (BB-385)", () => {
+  const backlogIssue = (over: Record<string, unknown> = {}) => ({ id: "uuid-1", key: "BB-1", title: "Fix login", state: "Backlog", stateType: "backlog", unit: "BB", labels: [], assignees: [], priority: null, estimate: null, createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z", ...over });
+
+  /** A project with a backlog role and its steward thread, and the tickets the tool reads. */
+  async function promoting(options: { promote?: boolean; block?: Record<string, unknown>; backlog?: Array<Record<string, unknown>>; tickets?: Array<{ key: string; over?: Partial<EntitySnapshot> }> } = {}) {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["BB"] }, backlog: { triage: true, promote: options.promote ?? true, ...(options.block ?? {}) } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { team: "BB" } } }, holders: { jane: ["backlog"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.setBacklog(options.backlog ?? [backlogIssue()]);
+    await t.hooks.sweep();
+    await t.flush();
+    const binding = t.hooks.store.byEntity("ops", "backlog/BB")!;
+    t.hooks.store.patch(binding.id, { threadId: "thr_backlog" });
+    t.threads.set("thr_backlog", { status: "idle", archivedAt: null });
+    for (const ticket of options.tickets ?? [{ key: "BB-1" }]) {
+      t.entities.set(ticket.key, issue({ id: ticket.key === "BB-1" ? "uuid-1" : `uuid-${ticket.key}`, key: ticket.key, unit: "BB", labels: [], assignees: [], state: "Backlog", stateType: "backlog", priority: null, blockedBy: [], ...(ticket.over ?? {}) }));
+    }
+    return { t, binding };
+  }
+
+  const tools = async (t: Awaited<ReturnType<typeof setup>>, id: string) => (await t.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: { id, title: null, parentThreadId: null, sourceThreadId: null } }))).tools.map((x) => x.name);
+
+  it("is offered only when backlog.promote is true, and absent writes nothing", async () => {
+    const readTools = ["backlog_triage", "ticket_read", "ticket_search", "steward_report", "steward_update"];
+    const off = await promoting({ promote: false });
+    expect(await tools(off.t, "thr_backlog")).toEqual(readTools);
+    const refused = await off.t.tool("backlog_promote", { key: "BB-1" }, "thr_backlog");
+    expect(refused.error).toBe(true);
+    expect(off.t.linearWrites).toEqual([]);
+
+    const on = await promoting({ promote: true });
+    expect(await tools(on.t, "thr_backlog")).toEqual(["backlog_triage", "backlog_promote", "ticket_read", "ticket_search", "steward_report", "steward_update"]);
+  });
+
+  it("promotes the top-ordered eligible ticket to Todo with the adoption label and this server's login", async () => {
+    const { t } = await promoting({ backlog: [backlogIssue({ key: "BB-1" }), backlogIssue({ id: "uuid-2", key: "BB-2", priority: "Urgent" })], tickets: [{ key: "BB-1" }, { key: "BB-2", over: { priority: "Urgent", description: "Add SSO." } }] });
+    const result = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(result.error).toBe(false);
+    expect(result.text).toMatch(/Promoted BB-2/u);
+    const write = t.linearWrites.find((w) => w.method === "sourceUpdateIssue")!;
+    expect(write.input).toMatchObject({ key: "BB-2", state: "Todo", addLabels: ["bb-managed"], assignee: "me" });
+    const ledger = t.hooks.store.backlogWrites("p1", { team: "BB" });
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]).toMatchObject({ outcome: "accepted", kind: "promote", issueKey: "BB-2" });
+  });
+
+  it("ignores a key that is not the top-ordered eligible ticket", async () => {
+    const { t } = await promoting({ backlog: [backlogIssue({ key: "BB-1", priority: "Urgent" }), backlogIssue({ id: "uuid-2", key: "BB-2", priority: "Low" })], tickets: [{ key: "BB-1", over: { priority: "Urgent" } }, { key: "BB-2", over: { priority: "Low" } }] });
+    const result = await t.tool("backlog_promote", { key: "BB-2" }, "thr_backlog");
+    expect(result.error).toBe(false);
+    expect(t.linearWrites.find((w) => w.method === "sourceUpdateIssue")!.input.key).toBe("BB-1");
+  });
+
+  it("refuses when Todo plus In Progress is at the WIP limit, records the refusal and writes nothing", async () => {
+    const { t } = await promoting({ block: { wipLimit: 1 }, backlog: [backlogIssue({ id: "uuid-1", key: "BB-1", state: "Todo", stateType: "unstarted" }), backlogIssue({ id: "uuid-2", key: "BB-2" })], tickets: [{ key: "BB-2" }] });
+    const result = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(result.error).toBe(true);
+    expect(result.text).toMatch(/WIP full/u);
+    expect(t.linearWrites).toEqual([]);
+    const ledger = t.hooks.store.backlogWrites("p1", { team: "BB" });
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]).toMatchObject({ outcome: "refused", kind: "promote", reason: "WIP full" });
+  });
+
+  it("does not count In Review against the WIP limit, only Todo and In Progress", async () => {
+    const { t } = await promoting({ block: { wipLimit: 1 }, backlog: [backlogIssue({ id: "uuid-1", key: "BB-1", state: "In Review", stateType: "started" }), backlogIssue({ id: "uuid-2", key: "BB-2" })], tickets: [{ key: "BB-2" }] });
+    const result = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(result.error).toBe(false);
+    expect(t.linearWrites.find((w) => w.method === "sourceUpdateIssue")!.input.key).toBe("BB-2");
+  });
+
+  it("promotes at most one ticket per pass, even with room under the limit", async () => {
+    const { t } = await promoting({ backlog: [backlogIssue({ key: "BB-1" }), backlogIssue({ id: "uuid-2", key: "BB-2" })], tickets: [{ key: "BB-1" }, { key: "BB-2" }] });
+    const first = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(first.error).toBe(false);
+    const second = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(second.error).toBe(true);
+    expect(second.text).toMatch(/already promoted one ticket this pass/u);
+    expect(t.linearWrites.filter((w) => w.method === "sourceUpdateIssue")).toHaveLength(1);
+    const ledger = t.hooks.store.backlogWrites("p1", { team: "BB" });
+    expect(ledger.filter((e) => e.outcome === "accepted" && e.kind === "promote")).toHaveLength(1);
+    expect(ledger.filter((e) => e.outcome === "refused" && e.reason === "already promoted one ticket this pass")).toHaveLength(1);
+  });
+
+  it("refuses a truncated backlog read rather than promoting on part of it", async () => {
+    const { t } = await promoting({ promote: true });
+    t.setBacklogTruncated(true);
+    const result = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(result.error).toBe(true);
+    expect(result.text).toMatch(/truncated/u);
+    expect(t.linearWrites).toEqual([]);
+    expect(t.hooks.store.backlogWrites("p1", { team: "BB" })[0]).toMatchObject({ outcome: "refused", kind: "promote" });
+  });
+
+  it("fails closed when the issue read does not report blockers", async () => {
+    const { t } = await promoting({ tickets: [{ key: "BB-1", over: { blockedBy: undefined } }] });
+    const result = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(result.error).toBe(true);
+    expect(result.text).toMatch(/did not report its blockers/u);
+    expect(t.linearWrites).toEqual([]);
+  });
+
+  it("never promotes an adopted, blocked or not-ready-looking ticket", async () => {
+    // Adopted: the adoption label, or any assignee.
+    const labelled = await promoting({ backlog: [backlogIssue({ labels: ["bb-managed"] })] });
+    expect((await labelled.t.tool("backlog_promote", {}, "thr_backlog")).error).toBe(true);
+    expect(labelled.t.linearWrites).toEqual([]);
+    const assigned = await promoting({ backlog: [backlogIssue({ assignees: ["jane"] })] });
+    expect((await assigned.t.tool("backlog_promote", {}, "thr_backlog")).error).toBe(true);
+
+    // Blocked: an open blocker from the issue read.
+    const blocked = await promoting({ tickets: [{ key: "BB-1", over: { blockedBy: ["BB-9"] } }] });
+    const blockedResult = await blocked.t.tool("backlog_promote", {}, "thr_backlog");
+    expect(blockedResult.error).toBe(true);
+    expect(blockedResult.text).toMatch(/no eligible candidate/u);
+    expect(blocked.t.linearWrites).toEqual([]);
+
+    // Not ready-looking: an empty description.
+    const empty = await promoting({ tickets: [{ key: "BB-1", over: { description: "  " } }] });
+    expect((await empty.t.tool("backlog_promote", {}, "thr_backlog")).error).toBe(true);
+    expect(empty.t.linearWrites).toEqual([]);
+  });
+
+  it("skips a blocked top ticket for the next ready-looking one", async () => {
+    const { t } = await promoting({ backlog: [backlogIssue({ key: "BB-1", priority: "Urgent" }), backlogIssue({ id: "uuid-2", key: "BB-2" })], tickets: [{ key: "BB-1", over: { priority: "Urgent", blockedBy: ["BB-9"] } }, { key: "BB-2" }] });
+    const result = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(result.error).toBe(false);
+    expect(t.linearWrites.find((w) => w.method === "sourceUpdateIssue")!.input.key).toBe("BB-2");
+  });
+
+  it("re-reads backlog.promote on every call, so turning it off refuses at once", async () => {
+    const { t } = await promoting({ promote: true });
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["BB"] }, backlog: { triage: true, promote: false } });
+    t.hooks.forgetConfigs();
+    const result = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(result.error).toBe(true);
+    expect(result.text).toMatch(/promote is off/u);
+    expect(t.linearWrites).toEqual([]);
+  });
+
+  it("fails closed when the backlog or a candidate cannot be read", async () => {
+    const backlog = await promoting({ promote: true });
+    backlog.t.setBacklogError("Linear rate limited the read");
+    const failed = await backlog.t.tool("backlog_promote", {}, "thr_backlog");
+    expect(failed.error).toBe(true);
+    expect(backlog.t.linearWrites).toEqual([]);
+
+    const candidate = await promoting({ promote: true });
+    candidate.t.setSnapshotError("BB-1", true);
+    const unreadable = await candidate.t.tool("backlog_promote", {}, "thr_backlog");
+    expect(unreadable.error).toBe(true);
+    expect(candidate.t.linearWrites).toEqual([]);
+  });
+
+  it("shows each promotion as its own digest line", async () => {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: ["BB"] }, backlog: { triage: true, promote: true } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { team: "BB" } } }, holders: { jane: ["backlog", "projectSteward"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.setBacklog([backlogIssue()]);
+    await t.hooks.sweep();
+    await t.flush();
+    const binding = t.hooks.store.byEntity("ops", "backlog/BB")!;
+    t.hooks.store.patch(binding.id, { threadId: "thr_backlog" });
+    t.threads.set("thr_backlog", { status: "idle", archivedAt: null });
+    t.entities.set("BB-1", issue({ id: "uuid-1", key: "BB-1", unit: "BB", labels: [], assignees: [], state: "Backlog", stateType: "backlog", priority: null, blockedBy: [] }));
+    await t.tool("backlog_promote", {}, "thr_backlog");
+    await t.hooks.nightlyPass("p1", "manual");
+    await t.flush();
+    const project = t.spawns.find((s) => s.title === "Acme project steward")!.id;
+    const digest = t.sends.filter((s) => s.threadId === project).at(-1)!.text;
+    expect(digest).toContain("- Promoted: BB-1");
+  });
+
+  it("makes no GitHub source call", async () => {
+    const { t } = await promoting({ promote: true });
+    const result = await t.tool("backlog_promote", {}, "thr_backlog");
+    expect(result.error).toBe(false);
+    expect(t.rpcCalls.filter((c) => c.pluginId === "github-watcher" && ["sourceBacklog", "sourceSnapshot", "sourceUpdateIssue"].includes(c.method))).toEqual([]);
+  });
+});
+
+describe("the GitHub backlog promotion write (BB-398)", () => {
+  const GITHUB_BACKLOG_WATCH = `---
+name: backlog
+kind: ops
+source: github
+may: []
+models:
+  steward: claude/claude-sonnet-5-5/medium
+requeue-default: 1d
+---
+
+Watch the repository's whole open backlog.`;
+
+  const githubBacklogIssue = (over: Record<string, unknown> = {}) => ({ id: "acme/web#1", key: "acme/web#1", title: "Fix login", state: "open", stateType: null, unit: "acme/web", labels: [], assignees: [], priority: null, estimate: null, createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z", ...over });
+
+  /** A GitHub backlog role and its steward thread, and the un-adopted issue the tool reads. */
+  async function promotingGithub(options: { promote?: boolean; block?: Record<string, unknown>; backlog?: Array<Record<string, unknown>>; tickets?: Array<{ key: string; over?: Partial<EntitySnapshot> }> } = {}) {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] }, backlog: { repos: ["acme/web"], triage: true, promote: options.promote ?? true, ...(options.block ?? {}) } });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { repos: ["acme/web"] } } }, holders: { jane: ["backlog"] } });
+    t.files[playbookPath("ops-watch")] = OPS_WATCH;
+    t.files[playbookPath("backlog")] = GITHUB_BACKLOG_WATCH;
+    t.setBacklog(options.backlog ?? [githubBacklogIssue()]);
+    await t.hooks.sweep();
+    await t.flush();
+    const binding = t.hooks.store.byEntity("ops", "backlog/github/acme/web")!;
+    t.hooks.store.patch(binding.id, { threadId: "thr_github_backlog" });
+    t.threads.set("thr_github_backlog", { status: "idle", archivedAt: null });
+    for (const ticket of options.tickets ?? [{ key: "acme/web#1" }]) {
+      t.entities.set(ticket.key, githubIssue({ id: ticket.key, key: ticket.key, unit: "acme/web", state: "open", stateType: null, labels: [], assignees: [], priority: null, blockedBy: [], description: "Users cannot log in.", ...(ticket.over ?? {}) }));
+    }
+    return { t, binding };
+  }
+
+  const tools = async (t: Awaited<ReturnType<typeof setup>>, id: string) => (await t.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ thread: { id, title: null, parentThreadId: null, sourceThreadId: null } }))).tools.map((x) => x.name);
+
+  it("is offered only when backlog.promote is true, and absent writes nothing", async () => {
+    const readTools = ["backlog_triage", "ticket_read", "ticket_search", "steward_report", "steward_update"];
+    const off = await promotingGithub({ promote: false });
+    expect(await tools(off.t, "thr_github_backlog")).toEqual(readTools);
+    const refused = await off.t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(refused.error).toBe(true);
+    expect(off.t.linearWrites).toEqual([]);
+
+    const on = await promotingGithub({ promote: true });
+    expect(await tools(on.t, "thr_github_backlog")).toEqual(["backlog_triage", "backlog_promote", "ticket_read", "ticket_search", "steward_report", "steward_update"]);
+  });
+
+  it("promotes the top-ordered eligible open issue with exactly status:todo, the adoption label and this server's login, through the github source", async () => {
+    const { t } = await promotingGithub({ backlog: [githubBacklogIssue({ key: "acme/web#2", createdAt: "2026-10-09T00:00:00Z" }), githubBacklogIssue({ id: "acme/web#1", key: "acme/web#1", createdAt: "2026-10-01T00:00:00Z" })], tickets: [{ key: "acme/web#1" }, { key: "acme/web#2", over: { createdAt: "2026-10-09T00:00:00Z" } }] });
+    const result = await t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(result.error).toBe(false);
+    expect(result.text).toMatch(/Promoted acme\/web#1/u);
+    const write = t.linearWrites.find((w) => w.method === "sourceUpdateIssue")!;
+    expect(write.input).toEqual({ key: "acme/web#1", state: "status:todo", addLabels: ["bb-managed"], assignee: "me" });
+    // The write goes through the github-watcher source, never linear.
+    expect(t.rpcCalls.some((c) => c.pluginId === "github-watcher" && c.method === "sourceUpdateIssue")).toBe(true);
+    expect(t.rpcCalls.filter((c) => c.pluginId === "linear" && ["sourceBacklog", "sourceSnapshot", "sourceUpdateIssue"].includes(c.method))).toEqual([]);
+    const ledger = t.hooks.store.backlogWrites("p1", { team: "acme/web" });
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]).toMatchObject({ outcome: "accepted", kind: "promote", issueKey: "acme/web#1", detail: { state: "status:todo", addLabels: ["bb-managed"], assignee: "me" } });
+  });
+
+  it("refuses at the GitHub WIP limit, counting status labels and adopted open issues, and writes nothing", async () => {
+    const { t } = await promotingGithub({
+      block: { wipLimit: 2 },
+      backlog: [githubBacklogIssue({ id: "acme/web#1", key: "acme/web#1", state: "status:todo", labels: ["status:todo"] }), githubBacklogIssue({ id: "acme/web#2", key: "acme/web#2", state: "open", labels: ["bb-managed"], assignees: ["jane"] }), githubBacklogIssue({ id: "acme/web#3", key: "acme/web#3" })],
+      tickets: [{ key: "acme/web#3" }],
+    });
+    const result = await t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(result.error).toBe(true);
+    expect(result.text).toMatch(/WIP full/u);
+    expect(t.linearWrites).toEqual([]);
+    const ledger = t.hooks.store.backlogWrites("p1", { team: "acme/web" });
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0]).toMatchObject({ outcome: "refused", kind: "promote", reason: "WIP full" });
+  });
+
+  it("fails closed when the issue read does not report blockers", async () => {
+    const { t } = await promotingGithub({ tickets: [{ key: "acme/web#1", over: { blockedBy: undefined } }] });
+    const result = await t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(result.error).toBe(true);
+    expect(result.text).toMatch(/did not report its blockers/u);
+    expect(t.linearWrites).toEqual([]);
+    expect(t.hooks.store.backlogWrites("p1", { team: "acme/web" })[0]).toMatchObject({ outcome: "refused", kind: "promote" });
+  });
+
+  it("never promotes an already-adopted issue and writes nothing", async () => {
+    const { t } = await promotingGithub({ backlog: [githubBacklogIssue({ state: "open", labels: ["bb-managed"], assignees: ["jane"] })] });
+    const result = await t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(result.error).toBe(true);
+    expect(result.text).toMatch(/no eligible candidate/u);
+    expect(t.linearWrites).toEqual([]);
+  });
+
+  it("fails closed when the backlog is unsupported, errored or truncated, or a candidate cannot be read", async () => {
+    const unsupported = await promotingGithub();
+    unsupported.t.setBacklogUnsupported(true);
+    const u = await unsupported.t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(u.error).toBe(true);
+    expect(u.text).toMatch(/the github source does not support sourceBacklog/u);
+    expect(unsupported.t.linearWrites).toEqual([]);
+
+    const errored = await promotingGithub();
+    errored.t.setBacklogError("GitHub rate limited the read");
+    const e = await errored.t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(e.error).toBe(true);
+    expect(e.text).toMatch(/could not be read/u);
+    expect(errored.t.linearWrites).toEqual([]);
+
+    const truncated = await promotingGithub();
+    truncated.t.setBacklogTruncated(true);
+    const result = await truncated.t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(result.error).toBe(true);
+    expect(result.text).toMatch(/truncated/u);
+    expect(truncated.t.linearWrites).toEqual([]);
+
+    const candidate = await promotingGithub();
+    candidate.t.setSnapshotError("acme/web#1", true);
+    const unreadable = await candidate.t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(unreadable.error).toBe(true);
+    expect(candidate.t.linearWrites).toEqual([]);
+  });
+
+  it("promotes at most one issue per pass, and re-reads backlog.promote on every call", async () => {
+    const { t } = await promotingGithub({ backlog: [githubBacklogIssue({ key: "acme/web#1" }), githubBacklogIssue({ id: "acme/web#2", key: "acme/web#2" })], tickets: [{ key: "acme/web#1" }, { key: "acme/web#2" }] });
+    const first = await t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(first.error).toBe(false);
+    const second = await t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(second.error).toBe(true);
+    expect(second.text).toMatch(/already promoted one ticket this pass/u);
+    expect(t.linearWrites.filter((w) => w.method === "sourceUpdateIssue")).toHaveLength(1);
+
+    // Turning the flag off refuses at once, before any read.
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] }, backlog: { repos: ["acme/web"], triage: true, promote: false } });
+    t.hooks.forgetConfigs();
+    const off = await t.tool("backlog_promote", {}, "thr_github_backlog");
+    expect(off.error).toBe(true);
+    expect(off.text).toMatch(/promote is off/u);
   });
 });
 
@@ -12793,6 +15404,20 @@ describe("deployment watching (BB-53)", () => {
     expect(prompt).toMatch(/### Deployment \(acme\/web production\)/u);
     expect(prompt).toMatch(/The pinned PLUGIN_REF contains the merge commit\./u);
     expect(prompt).toMatch(/Awaiting deployment: acme\/web#7/u);
+  });
+
+  it("records a deployment watch for an adopted (handed) merged pull request like a linked one (BB-394)", async () => {
+    const t = await setup();
+    t.files[playbookPath("linear-tickets")] = deploymentPlaybook();
+    t.entities.set("uuid-12", issue({ id: "uuid-12", key: "ENG-12", state: "In Progress" }));
+    t.entities.set("acme/web#7", pull({ key: "acme/web#7" }, { merged: true, mergeCommit: "aaaaaaa1" }));
+    await t.ring("linear", "uuid-12");
+    const b = t.hooks.store.find("ENG-12")!;
+    // Not linked and not handed yet: the merge is unobserved, so no watch.
+    expect(b.deployments["acme/web#7"]).toBeUndefined();
+    t.hooks.store.handOffPull("acme/web#7", b.id, null);
+    await t.ring("linear", "uuid-12");
+    expect(t.hooks.store.find("ENG-12")!.deployments["acme/web#7"]).toMatchObject({ state: "merged", repo: "acme/web", environment: "production" });
   });
 
   // BB-260: a merge whose matching rule is live-at-merge is recorded
@@ -13248,6 +15873,63 @@ describe("deployment watching (BB-53)", () => {
     expect(t.hooks.store.find("ENG-12")!.pending.some((n) => n.quiet === true)).toBe(true);
   });
 
+  // BB-411: a stored `deployment` wait is released when its watch settles.
+  // The re-evaluation loop settles a `deploying` watch deployed with only a
+  // log (no `deploymentChanges` line), so the wait is the only actionable
+  // change; the stale wait is cleared.
+  it("wakes a typed `deployment` wait when its watch settles quietly (BB-411)", async () => {
+    const t = await setup();
+    t.files[playbookPath("linear-tickets")] = structuredPlaybook('    - when: { repo: acme/web }\n      strategy: { kind: ref-contains-merge }');
+    t.hooks.forgetConfigs();
+    await seededWatch(t, watchFixture(t.now(), { state: "deploying", deploymentId: 7, deploymentState: "success", ref: "main", sha: "bbbbbbb2", url: "https://github.com/acme/web/actions/runs/9" }));
+    const steward = "thr_steward";
+    await t.tool("steward_report", { phase: "In Progress", summary: "Watching the deploy.", nextAction: "Wait", actor: "steward", waitingOn: "the deploy", wait: { kind: "deployment", ref: "acme/web#7" } }, steward);
+    expect(t.hooks.store.find("ENG-12")!.wait).toEqual({ kind: "deployment", ref: "acme/web#7" });
+    const wakes = t.sends.filter((s) => s.threadId === steward).length;
+    // main contains the merge: the re-evaluation settles the watch deployed
+    // with only a log, so the wait's live -> not-live is the actionable change.
+    t.sourceCompares.set("acme/web aaaaaaa1 main", "identical");
+    await t.hooks.reconcilePass("p1");
+    await t.flush();
+    expect(t.hooks.store.find("ENG-12")!.deployments["acme/web#7"]).toMatchObject({ state: "deployed" });
+    expect(t.sends.filter((s) => s.threadId === steward).length).toBe(wakes + 1);
+    const wake = t.sends.filter((s) => s.threadId === steward).at(-1)!.text;
+    expect(wake).toMatch(/acme\/web#7, which you waited on, settled\./u);
+    expect(t.hooks.store.find("ENG-12")!.wait).toBeNull();
+  });
+
+  // BB-411: the doorbell path releases the wait at the settle, before the
+  // reconcile it schedules runs; the reconcile then delivers the line once.
+  it("clears a typed `deployment` wait at the doorbell settle, before the reconcile (BB-411)", async () => {
+    // A wider debounce than the default separates the doorbell's own timer from
+    // the reconcile it schedules, so the check below lands between them.
+    const t = await setup({ timing: { debounceMs: 20, nightlyStaggerMs: 0 } });
+    t.files[playbookPath("linear-tickets")] = structuredPlaybook('    - when: { repo: acme/web }\n      strategy: { kind: ref-contains-merge }');
+    t.entities.set("uuid-12", issue({ id: "uuid-12", key: "ENG-12", state: "In Progress", linkedPulls: [{ url: "https://github.com/acme/web/pull/7", key: "acme/web#7" }] }));
+    t.entities.set("acme/web#7", pull({ key: "acme/web#7" }, { merged: true, mergeCommit: "aaaaaaa1" }));
+    await t.ring("linear", "uuid-12");
+    const steward = t.spawns[1]!.id;
+    await t.tool("steward_report", { phase: "In Progress", summary: "Watching the deploy.", nextAction: "Wait", actor: "steward", waitingOn: "the deploy", wait: { kind: "deployment", ref: "acme/web#7" } }, steward);
+    expect(t.hooks.store.find("ENG-12")!.wait).toEqual({ kind: "deployment", ref: "acme/web#7" });
+    const wakes = t.sends.filter((s) => s.threadId === steward).length;
+    t.sourceCompares.set("acme/web aaaaaaa1 main", "identical");
+    await t.harness.callRpc("stewardsRing", { source: "github", id: "acme/web#7", deployment: deployment() }, { experimental_caller: { kind: "plugin", pluginId: "github-watcher" } });
+    // Let the doorbell's own debounce fire and its handler finish. Its reconcile
+    // debounce (20ms after that) has not run yet: the wait is already cleared
+    // by the doorbell itself.
+    await new Promise((r) => setTimeout(r, 30));
+    await t.hooks.settle();
+    expect(t.hooks.store.find("ENG-12")!.deployments["acme/web#7"]).toMatchObject({ state: "deployed" });
+    expect(t.hooks.store.find("ENG-12")!.wait).toBeNull();
+    // The reconcile now runs and delivers the release line once, not twice.
+    await t.flush();
+    expect(t.sends.filter((s) => s.threadId === steward).length).toBe(wakes + 1);
+    expect(t.sends.filter((s) => s.threadId === steward).at(-1)!.text).toMatch(/acme\/web#7, which you waited on, settled\./u);
+    await t.hooks.reconcilePass("p1");
+    await t.flush();
+    expect(t.sends.filter((s) => s.threadId === steward).length).toBe(wakes + 1);
+  });
+
   // BB-204: a watch in a repo no carries rule matches wakes once, then stays
   // quiet until a report, the timeout, or a playbook that adds a rule.
   it("wakes once for a watch no carries rule matches, then stays quiet (BB-204)", async () => {
@@ -13381,12 +16063,15 @@ describe("deployment watching (BB-53)", () => {
     expect(t.hooks.store.find("ENG-12")!.deployments["acme/web#7"]).toMatchObject({ state: "deployed" });
     const wrap = t.sends.filter((s) => s.threadId === steward).at(-1)!.text;
     expect(wrap).toMatch(/Every pull request is merged and deployed/u);
-    // BB-267: a by-hand configure step is an escalation with followThrough, not
-    // folded into the closing comment; an "unchanged" provide-secret reopens it.
+    // BB-267 / BB-368: a by-hand configure step is named in the spec with its
+    // trigger and raised at wrap-up if it is still undone, keeping the binding
+    // open with followThrough; an "unchanged" provide-secret reopens it.
     expect(wrap).toMatch(/A by-hand step outside the repos that the feature needs to work/u);
+    expect(wrap).toMatch(/named in the spec turn with the trigger that makes it doable/u);
+    expect(wrap).toMatch(/a pull request opening, a merge, a deploy/u);
     expect(wrap).toMatch(/kind: "decision"/u);
     expect(wrap).toMatch(/resolution: "done"/u);
-    expect(wrap).toMatch(/keep the binding open with followThrough until its `configure` escalation is done/u);
+    expect(wrap).toMatch(/keep the binding open with followThrough until it is done/u);
     expect(wrap).toMatch(/"unchanged" has not provided the value: raise that step again/u);
   });
 
@@ -13671,6 +16356,22 @@ describe("a steward idle in an active stage (BB-83)", () => {
     expect(t.sends.at(-1)!.text).toMatch(/Worker "ENG-12: Implement" finished its turn/u);
   });
 
+  // BB-400: the composer's idleBase reads `binding.stage`, so the reconcile must
+  // assess with this look's stage. On the look the ticket leaves an active
+  // stage, the stored stage is still build; judging idle on it would fire the
+  // idle wake after the ticket moved back to Todo.
+  it("stays quiet at a worker finish after the ticket leaves the active stages (BB-400)", async () => {
+    const t = await setup();
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started" }));
+    await t.ring("linear", "uuid-12");
+    const steward = t.spawns[1]!.id;
+    await t.created("thr_w1", steward, "ENG-12: Implement");
+    t.entities.set("uuid-12", issue({ state: "Todo", stateType: "unstarted" }));
+    const before = t.sends.length;
+    await t.idle("thr_w1", "Done for now.");
+    expect(t.sends.slice(before).map((s) => s.text).join("\n")).not.toMatch(idleLine);
+  });
+
   it("stays quiet at a worker finish that leaves its own pull request open", async () => {
     const t = await setup();
     const linked = { linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] };
@@ -13712,6 +16413,53 @@ describe("a steward idle in an active stage (BB-83)", () => {
     // finished rather than being left running.
     expect(t.hooks.store.open("p1")[0]!.pending).toEqual([]);
     expect(t.hooks.store.worker("thr_w1")!.status).toBe("finished");
+  });
+
+  it("wakes at once when the worker named by a typed `worker` wait finishes, with no free-text waitingOn", async () => {
+    const t = await setup();
+    const linked = { linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] };
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", ...linked }));
+    t.entities.set("acme/web#7", pull({ author: "jane" }, { headAuthor: "jane" }));
+    await t.ring("linear", "uuid-12");
+    const steward = t.spawns[1]!.id;
+    await t.created("thr_w1", steward, "ENG-12: Implement");
+    // The steward reports only the typed wait (BB-333); `waitingOn` is empty.
+    await t.tool("steward_report", { phase: "In Progress", summary: "Worker released to open a draft PR.", nextAction: "checks passed", actor: "steward", wait: { kind: "worker", ref: "thr_w1" } }, steward);
+    expect(t.hooks.store.open("p1")[0]!.wait).toEqual({ kind: "worker", ref: "thr_w1" });
+    const before = t.sends.length;
+    // The worker ends with its own pull request open, so the idle rule stays
+    // off (BB-285). The typed wait makes the finish the lost hand-off wake.
+    await t.idle("thr_w1", "Draft PR is up and checks are green on acme/web#7. Stopping as instructed.");
+    expect(t.sends).toHaveLength(before + 1);
+    const wake = t.sends.at(-1)!.text;
+    expect(wake).toMatch(/finished its turn while you were waiting on it/u);
+    expect(wake).toMatch(/Do not re-wait on this worker/u);
+    expect(wake).toMatch(/checks are green/u);
+    expect(t.hooks.store.open("p1")[0]!.pending).toEqual([]);
+    expect(t.hooks.store.worker("thr_w1")!.status).toBe("finished");
+  });
+
+  it("keeps a parked finish quiet even when the steward was waiting on the worker (BB-389)", async () => {
+    const t = await setup();
+    const linked = { linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] };
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", ...linked }));
+    t.entities.set("acme/web#7", pull({ author: "jane" }, { headAuthor: "jane" }));
+    await t.ring("linear", "uuid-12");
+    const steward = t.spawns[1]!.id;
+    // The steward is waiting on this worker, which parks on CI.
+    await t.tool("steward_report", { phase: "In Progress", summary: "Worker on CI.", nextAction: "Wait for CI", actor: "other", waitingOn: "worker thr_w1 (CI)" }, steward);
+    await t.created("thr_w1", steward, "ENG-12: Implement");
+    await t.tool("worker_park", { waitingOn: "CI on acme/web#7" }, "thr_w1");
+    const before = t.sends.length;
+    await t.idle("thr_w1", "Pushed; waiting on CI.");
+    // BB-389: the park is a quiet note, never the loud hand-off prompt, and no
+    // turn starts. The steward is woken by the resume or the PR changing.
+    expect(t.sends).toHaveLength(before);
+    const pending = t.hooks.store.open("p1")[0]!.pending;
+    expect(pending).toMatchObject([{ quiet: true }]);
+    expect(pending[0]!.text).toBe('Worker "ENG-12: Implement" finished its turn. It parked, waiting on CI on acme/web#7. Its final message: Pushed; waiting on CI.');
+    expect(pending[0]!.text).not.toMatch(/while you were waiting on it/u);
+    expect(t.hooks.store.worker("thr_w1")).toMatchObject({ status: "finished", parkedWaitingOn: "CI on acme/web#7" });
   });
 
   it("wakes once after the grace, and not again after the steward reports", async () => {
@@ -14924,8 +17672,10 @@ describe("a wait with no wake source (BB-154)", () => {
   it("marks a wait with no source, carries the nudge, and counts the requeue run", async () => {
     const { t, steward } = await bound();
     await t.tool("steward_report", waitReport("the vendor's reply"), steward);
+    // BB-375: the report no longer writes the column; a reconcile derives it.
+    await t.hooks.reconcilePass("p1");
     const b = t.hooks.store.find("ENG-12")!;
-    expect(b.noWakeSource).toBe(true);
+    expect(derivedStalled(b, t.now())).toBe(true);
     // The report that set the wait was an adoption wake, not a requeue.
     expect(b.requeueWakeCount).toBe(0);
     // Criterion 2: the CLI status line reads the mark (the page half is `effortPhrase`).
@@ -14944,11 +17694,13 @@ describe("a wait with no wake source (BB-154)", () => {
     const id = t.hooks.store.find("ENG-12")!.id;
     t.hooks.store.patch(id, { hold: "behind ENG-9", holdBehind: ["ENG-9"] });
     await t.tool("steward_report", waitReport("ENG-9"), steward);
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(false);
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
 
     t.hooks.store.patch(id, { hold: null, holdBehind: [], deployments: deploying(t.now()) as never });
     await t.tool("steward_report", waitReport("the deploy"), steward);
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(false);
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
   });
 
   it("counts a merge hold as a live source: no mark and no stall across two requeues (BB-256)", async () => {
@@ -14959,7 +17711,8 @@ describe("a wait with no wake source (BB-154)", () => {
     await t.tool("steward_report", report, steward);
     const b = t.hooks.store.find("ENG-12")!;
     expect(b.mergeBehind).toEqual(["ENG-13"]);
-    expect(b.noWakeSource).toBe(false);
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
     await requeue(t);
     await t.tool("steward_report", report, steward);
     await requeue(t);
@@ -15020,13 +17773,15 @@ describe("the report reply for a wait with no wake source (BB-339)", () => {
     const { t, steward } = await bound();
     const res = await t.tool("steward_report", waitReport("the vendor's reply"), steward);
     expect(res.error).toBe(false);
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(true);
     expect(res.text).toContain("Nothing the plugin tracks will deliver this wait");
     expect(res.text).toContain("Name what will in this turn");
     expect(res.text).not.toContain("You will be woken when something actionable changes");
     // The new sentence already says to name a source before ending the turn;
     // a trailing "End the turn now." would contradict it.
     expect(res.text).not.toContain("End the turn now");
+    // BB-375: the report reply derives the sentence; only a reconcile writes the column.
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(true);
   });
 
   it("names an open binding the free text mentions, with the exact hold call", async () => {
@@ -15054,7 +17809,7 @@ describe("the report reply for a wait with no wake source (BB-339)", () => {
     const { t, steward } = await bound();
     const res = await t.tool("steward_report", waitReport("the vendor's reply", { until: "2026-12-01" }), steward);
     expect(res.error).toBe(false);
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(false);
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
     expect(res.text).not.toContain("Nothing the plugin tracks will deliver this wait");
     expect(res.text).toContain("You will be woken when something actionable changes");
   });
@@ -15064,7 +17819,8 @@ describe("the report reply for a wait with no wake source (BB-339)", () => {
     await t.created("thr_w1", steward, "ENG-12: Implement");
     const res = await t.tool("steward_report", waitReport("the worker's result"), steward);
     expect(res.error).toBe(false);
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(false);
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
     expect(res.text).not.toContain("Nothing the plugin tracks will deliver this wait");
     expect(res.text).toContain("You will be woken when something actionable changes");
   });
@@ -15095,10 +17851,29 @@ describe("the report reply for a wait with no wake source (BB-339)", () => {
     await t.ring("linear", "uuid-12");
     const res = await t.tool("steward_report", { phase: "Done", summary: "Merged.", nextAction: "Nothing", actor: "steward", waitingOn: "the vendor's reply", followThrough: "watch the deploy" }, steward);
     expect(res.error).toBe(false);
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(true);
     expect(res.text).toContain("Nothing the plugin tracks will deliver this wait");
     expect(res.text).toContain("stays open to follow through");
     expect(res.text).not.toContain("End the turn now");
+    // BB-375: the report no longer writes the column; a reconcile derives it.
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(true);
+  });
+
+  // BB-414 (BB-291 criterion 4): the report derives the no-wake-source sentence
+  // for its reply and stores nothing; `derivedStalled` computes the free-text
+  // rule on read, so the new wait is visible at once, not only after a
+  // reconcile.
+  it("derives the no-wake-source answer on read, not from a report-time write (BB-414)", async () => {
+    const { t, steward } = await bound();
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
+    const res = await t.tool("steward_report", waitReport("the vendor's reply"), steward);
+    expect(res.error).toBe(false);
+    // The reply warns in the turn the wait is set...
+    expect(res.text).toContain("Nothing the plugin tracks will deliver this wait");
+    // ...and the derivation reads the new wait at once, with no reconcile.
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(true);
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(true);
   });
 });
 
@@ -15123,7 +17898,7 @@ describe("a dated wait (BB-247)", () => {
     const b = t.hooks.store.find("ENG-12")!;
     expect(b.requeueUntil).toBe(at);
     expect(b.requeueAt).toBe(at);
-    expect(b.noWakeSource).toBe(false);
+    expect(derivedStalled(b, t.now())).toBe(false);
     // The date is on `bb stewards show` (the row half is `effortPhrase`).
     expect((await t.harness.behavior.runCli(["show", "ENG-12", "--project", "p1"])).stdout).toContain("waiting on the vendor's reply until 2026-12-01");
     expect(res.text).toContain("at 2026-12-01T00:00:00Z");
@@ -15326,9 +18101,9 @@ describe("a typed wait (BB-333)", () => {
   // BB-266: a ticket with a gate-met own pull, a parked `finished` worker and a
   // second open own pull, waiting on the plugin auto-merge. The typed ref is
   // the own gate-met pull, so it is recorded as external (reference_is_self).
-  // BB-333 PR 3: the stored flag is now the derived stall, so the external wait
-  // stalls despite the second open own pull.
-  it("pins the BB-266 fixture: the external wait stalls despite the second open own pull", async () => {
+  // BB-389: the parked worker and the second open own pull are live sources, so
+  // the non-live external wait does not stall.
+  it("pins the BB-266 fixture: the external wait does not stall beside the parked worker and open pull", async () => {
     const t = await setup();
     t.entities.set(
       "uuid-12",
@@ -15352,7 +18127,10 @@ describe("a typed wait (BB-333)", () => {
     const report = await t.tool("steward_report", { ...base, waitingOn: "the plugin auto-merge", wait: { kind: "pull", ref: "acme/web#7" } }, b.threadId!);
     expect(report.error).toBe(false);
     expect(t.hooks.store.find("ENG-12")!.wait).toEqual({ kind: "external", ref: "acme/web#7" });
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(true);
+    // BB-375: only a reconcile writes the column now. BB-389: the parked worker
+    // and the second open own pull are live, so the column stays false.
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
   });
 
   // bb-plugins#294: a `pr` binding's own open pull with a free-text wait. The
@@ -15367,14 +18145,16 @@ describe("a typed wait (BB-333)", () => {
     const report = await t.tool("steward_report", { ...base, waitingOn: "the dompurify fix on main", wait: { kind: "pull", ref: "acme/web#7" } }, b.threadId!);
     expect(report.error).toBe(false);
     expect(t.hooks.store.find("acme/web#7")!.wait).toEqual({ kind: "external", ref: "acme/web#7" });
-    expect(t.hooks.store.find("acme/web#7")!.noWakeSource).toBe(true);
+    // BB-375: only a reconcile writes the column now.
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("acme/web#7")!, t.now())).toBe(true);
   });
 
   // prod#422 / BCP-157: a ticket waiting on the owner's approval, with no
   // open approve-pr item, beside an open linked pull. The person ref is not an
-  // open page item, so it is recorded as external. BB-333 PR 3: the stored flag
-  // is now the derived stall, so the external wait stalls despite the open pull.
-  it("pins the prod#422/BCP-157 fixture: the external wait stalls despite the open pull watch", async () => {
+  // open page item, so it is recorded as external. BB-389: the open pull watch
+  // is live, so the non-live external wait does not stall.
+  it("pins the prod#422/BCP-157 fixture: the external wait does not stall beside the open pull watch", async () => {
     const t = await setup();
     t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
     t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }));
@@ -15385,7 +18165,10 @@ describe("a typed wait (BB-333)", () => {
     const report = await t.tool("steward_report", { ...base, waitingOn: "GitHub approval of acme/web#7", wait: { kind: "person", ref: "need_approve" } }, b.threadId!);
     expect(report.error).toBe(false);
     expect(t.hooks.store.find("ENG-12")!.wait).toEqual({ kind: "external", ref: "need_approve" });
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(true);
+    // BB-375: only a reconcile writes the column now. BB-389: the open pull
+    // watch is live, so the column stays false.
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
   });
 
   // prod#430 / BCP-160: a ticket waiting on a foreign pull's checks, not
@@ -15398,13 +18181,15 @@ describe("a typed wait (BB-333)", () => {
     const report = await t.tool("steward_report", { ...base, waitingOn: "prod#430 checks", wait: { kind: "pull", ref: "acme/web#430" } }, steward);
     expect(report.error).toBe(false);
     expect(t.hooks.store.find("ENG-12")!.wait).toEqual({ kind: "pull", ref: "acme/web#430" });
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(true);
+    // BB-375: only a reconcile writes the column now.
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(true);
   });
 });
 
 // BB-333 (criterion 4 of BB-291) PR 2: the typed-wait shadow derivation. The
 // four fixtures assert the result derived from the stored wait kind on a
-// reconcile, beside `noWakeSource`, which stays the report-time flag.
+// reconcile, beside `noWakeSource`, which only a reconcile writes (BB-375).
 describe("the typed wait's shadow derivation (BB-333)", () => {
   const base = { phase: "In Progress", summary: "Waiting.", nextAction: "Wait", actor: "other" as const };
   const noReview = comment({ id: "r1", author: "jane", body: `<!-- bb-review round=1 sha=aaaaaaa1 verdict=approved lane=no-review -->`, signedBy: "thr_reviewer", createdAt: "2026-10-14T15:00:00Z" });
@@ -15418,7 +18203,7 @@ describe("the typed wait's shadow derivation (BB-333)", () => {
     return { t, steward: t.spawns[1]!.id, b: t.hooks.store.find("ENG-12")! };
   }
 
-  it("derives the BB-266 fixture: the external wait stalls despite the second open own pull", async () => {
+  it("derives the BB-266 fixture: the external wait does not stall beside the parked worker and open pull", async () => {
     const t = await setup();
     t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }, { key: "acme/web#8", url: "https://github.com/acme/web/pull/8" }] }));
     t.entities.set("acme/web#7", pull({ comments: [noReview] }, { checks: { state: "success", failing: [] } }));
@@ -15430,12 +18215,13 @@ describe("the typed wait's shadow derivation (BB-333)", () => {
     const b = t.hooks.store.find("ENG-12")!;
     await t.tool("steward_report", { ...base, waitingOn: "the plugin auto-merge", wait: { kind: "pull", ref: "acme/web#7" } }, b.threadId!);
     await t.hooks.reconcilePass("p1");
-    // BB-333 PR 3: the stored flag is the derived stall, so it now agrees.
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(true);
-    expect(derived(t, b.id)).toMatchObject({ stalled: true, waitLive: false });
+    // BB-389: the parked worker and the second open own pull are live, so the
+    // stored flag and the derived stall agree on false.
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
+    expect(derived(t, b.id)).toMatchObject({ stalled: false, waitLive: false });
     // The shadow's divergence table stopped being written: the flag and the
     // derivation agree by construction.
-    expect(t.hooks.store.divergences({ bindingId: b.id, surface: "noWakeSource" })).toHaveLength(0);
+    expect(t.hooks.store.divergences({ bindingId: b.id, surface: "waitStall" })).toHaveLength(0);
   });
 
   it("derives the bb-plugins#294 fixture: a pr binding's own external wait stalls", async () => {
@@ -15448,7 +18234,7 @@ describe("the typed wait's shadow derivation (BB-333)", () => {
     expect(derived(t, b.id)).toMatchObject({ stalled: true, waitLive: false });
   });
 
-  it("derives the prod#422/BCP-157 fixture: the closed person wait stalls despite the open pull watch", async () => {
+  it("derives the prod#422/BCP-157 fixture: the external person wait does not stall beside the open pull watch", async () => {
     const t = await setup();
     t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started", linkedPulls: [{ key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }] }));
     t.entities.set("acme/web#7", pull({ id: "acme/web#7", key: "acme/web#7", url: "https://github.com/acme/web/pull/7" }));
@@ -15456,8 +18242,10 @@ describe("the typed wait's shadow derivation (BB-333)", () => {
     const b = t.hooks.store.find("ENG-12")!;
     await t.tool("steward_report", { ...base, waitingOn: "GitHub approval of acme/web#7", wait: { kind: "person", ref: "need_approve" } }, b.threadId!);
     await t.hooks.reconcilePass("p1");
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(true);
-    expect(derived(t, b.id)).toMatchObject({ stalled: true, waitLive: false });
+    // BB-389: the open pull watch is live, so the external person wait does not
+    // stall.
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
+    expect(derived(t, b.id)).toMatchObject({ stalled: false, waitLive: false });
   });
 
   it("derives the prod#430/BCP-160 fixture: the leased foreign pull is live", async () => {
@@ -15538,10 +18326,10 @@ describe("the typed wait's shadow derivation (BB-333)", () => {
     expect(b.wait).toEqual({ kind: "date", ref: "2027-07-01" });
     expect(b.requeueUntil).toBe(Date.UTC(2027, 6, 1));
     // A future date is the plugin's own wake source, so the wait is not marked.
-    expect(b.noWakeSource).toBe(false);
+    expect(derivedStalled(b, t.now())).toBe(false);
     await t.hooks.reconcilePass("p1");
     expect(derived(t, b.id)).toMatchObject({ stalled: false, waitLive: true });
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(false);
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
   });
 });
 
@@ -15624,6 +18412,35 @@ describe("the wait budget (BB-351)", () => {
     // A repeated look does not file a second item.
     await t.hooks.reconcilePass("p1");
     expect(decideNeeds(t, b().id)).toHaveLength(1);
+  });
+
+  // BB-400: the assessment is built before `fileOverdueWaitNeed` can file a
+  // decide item, and the idle wake reads its `idleBase` (which
+  // `idleInActiveStage` suppresses while a need is open). The reconcile
+  // re-derives the liveness after the filing, so the need suppresses the idle
+  // wake in the same look. Without the re-derivation the wake carries both the
+  // decide line and the idle line.
+  it("does not fire the idle wake when an overdue person wait files a decide item in the same look (BB-400)", async () => {
+    const t = await setup();
+    t.entities.set("uuid-12", issue({ state: "In Progress", stateType: "started" }));
+    await t.ring("linear", "uuid-12");
+    const steward = t.spawns[1]!.id;
+    const binding = t.hooks.store.find("ENG-12")!;
+    // An open escalation the person wait names, routed to the project steward,
+    // so the wait is live and the binding has no user need yet.
+    const esc = t.hooks.store.escalate({ bindingId: binding.id, kind: "stuck", question: "Stuck?", meanwhile: "Waiting.", route: "project", recommendation: null });
+    // Past two budgets and already nudged, so this look files the decide item;
+    // the binding is idle in build and past the grace.
+    t.hooks.store.patch(binding.id, { wait: { kind: "person", ref: esc.id }, waitSince: t.now() - 2 * DAY, waitNudgedAt: t.now() - 2 * DAY, idleSince: t.now() - 2 * DAY, idleWokenAt: null, wokeAt: t.now() - 2 * DAY });
+    const before = t.sends.length;
+    await t.hooks.reconcilePass("p1");
+    await t.flush();
+    const sent = t.sends.slice(before).filter((s) => s.threadId === steward).map((s) => s.text).join("\n");
+    // The decide item was filed...
+    expect(sent).toContain("outlived a second budget");
+    expect(decideNeeds(t, binding.id)).toHaveLength(1);
+    // ...and the need it filed suppressed the idle wake in the same look.
+    expect(sent).not.toMatch(/Nothing is running and nothing is being waited on/u);
   });
 
   it("Keep waiting resets the budget once and files no second need until it passes again", async () => {
@@ -16729,7 +19546,9 @@ describe("a gate-met pull request nobody acts on (BB-285)", () => {
     expect(b.kind).toBe("pr");
     const report = await t.tool("steward_report", { phase: "open", summary: "Waiting.", nextAction: "Wait", actor: "other", waitingOn: "the dompurify fix on main", requeueAfter: "1m" }, b.threadId!);
     expect(report.error).toBe(false);
-    expect(t.hooks.store.find("acme/web#7")!.noWakeSource).toBe(true);
+    // BB-375: the report no longer writes the column; a reconcile derives it.
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("acme/web#7")!, t.now())).toBe(true);
   });
 
   it("marks a ticket's free-text wait no-wake-source when its own pull request is gate-met", async () => {
@@ -16740,15 +19559,38 @@ describe("a gate-met pull request nobody acts on (BB-285)", () => {
     const b = t.hooks.store.find("ENG-12")!;
     const report = await t.tool("steward_report", { phase: "In Progress", summary: "Waiting.", nextAction: "Wait", actor: "other", waitingOn: "the vendor's reply", requeueAfter: "1m" }, b.threadId!);
     expect(report.error).toBe(false);
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(true);
+    // BB-375: the report no longer writes the column; a reconcile derives it.
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(true);
   });
 
-  it("raises one stuck for a gate-met pull request nobody acts on after the window, and clears it when the gate moves", async () => {
+  it("does not raise the gate-met stuck for a teammate's approved pull request, and keeps the author hold (BB-382)", async () => {
     const t = await setup();
     t.entities.set("acme/web#7", pull({ comments: [noReview] }, { checks: { state: "success", failing: [] } }));
     await t.ring("github", "acme/web#7");
     const b = t.hooks.store.find("acme/web#7")!;
     expect(b.kind).toBe("review");
+    const stuckOf = () => t.hooks.store.openEscalations(b.id).filter((x) => x.kind === "stuck" && x.data.pullStuck === "gate-met");
+    expect(stuckOf()).toHaveLength(0);
+    t.advance(2 * 60 * 60_000);
+    await t.ring("github", "acme/web#7");
+    // The author's wait is not a stall: no escalation and no gate-met note.
+    expect(stuckOf()).toHaveLength(0);
+    expect(t.sends.some((s) => /gate-met with nobody acting/u.test(s.text))).toBe(false);
+    // The teammate hold is unchanged: the plugin still declines as a foreign owner.
+    expect(t.hooks.store.binding(b.id)!.nonActions["pull-foreign-owner"]).toBeDefined();
+  });
+
+  it("still raises the gate-met stuck for an owner's own agent pull request (BB-382)", async () => {
+    const t = await setup();
+    // The owner's own agent pull request is not a foreign owner, so the check
+    // still applies. Its merge is refused, so the plugin neither merges it nor
+    // files a need: nobody is acting.
+    t.setMergePullError("Pull request is not mergeable: the merge conflict must be resolved");
+    t.entities.set("acme/web#7", pull({ labels: ["bb-managed"], author: "jane", comments: [noReview] }, { headAuthor: "jane", checks: { state: "success", failing: [] } }));
+    await t.ring("github", "acme/web#7");
+    const b = t.hooks.store.find("acme/web#7")!;
+    expect(b.kind).toBe("pr");
     const stuckOf = () => t.hooks.store.openEscalations(b.id).filter((x) => x.kind === "stuck" && x.data.pullStuck === "gate-met");
     expect(stuckOf()).toHaveLength(0);
     t.advance(2 * 60 * 60_000);
@@ -16760,7 +19602,64 @@ describe("a gate-met pull request nobody acts on (BB-285)", () => {
     expect(stuckOf()).toHaveLength(1);
     // A new round requests changes: the gate is no longer met, so it clears.
     const changed = comment({ id: "r2", author: "jane", body: `<!-- bb-review round=2 sha=${head} verdict=changes-requested lane=no-review -->`, signedBy: "thr_reviewer", createdAt: "2026-10-14T18:00:00Z" });
-    t.entities.set("acme/web#7", pull({ comments: [noReview, changed] }, { checks: { state: "success", failing: [] } }));
+    t.entities.set("acme/web#7", pull({ labels: ["bb-managed"], author: "jane", comments: [noReview, changed] }, { headAuthor: "jane", checks: { state: "success", failing: [] } }));
+    await t.ring("github", "acme/web#7");
+    expect(stuckOf()).toHaveLength(0);
+  });
+
+  it("still raises the gate-met stuck for a dependency-bot pull request (BB-382)", async () => {
+    const t = await setup();
+    // A dependency bot is not a foreign owner, so the check still applies. The
+    // deps-prs playbook is given `merge` (a project choice) so the plugin
+    // attempts the merge; the refusal leaves nobody acting.
+    t.files[playbookPath("deps-prs")] = DEPS_PRS.replace("may: [comment, request-review, escalate, spawn-worker]", "may: [comment, request-review, escalate, spawn-worker, merge]");
+    t.setMergePullError("Pull request is not mergeable: the merge conflict must be resolved");
+    t.entities.set("acme/web#9", pull({ id: "acme/web#9", key: "acme/web#9", url: "https://github.com/acme/web/pull/9", author: "dependabot[bot]", labels: [], comments: [noReview] }, { head: "dependabot/npm/group", headAuthor: "dependabot[bot]", checks: { state: "success", failing: [] } }));
+    await t.ring("github", "acme/web#9");
+    const b = t.hooks.store.find("acme/web#9")!;
+    expect(b).toMatchObject({ kind: "pr", playbook: "deps-prs" });
+    const stuckOf = () => t.hooks.store.openEscalations(b.id).filter((x) => x.kind === "stuck" && x.data.pullStuck === "gate-met");
+    expect(stuckOf()).toHaveLength(0);
+    t.advance(2 * 60 * 60_000);
+    await t.ring("github", "acme/web#9");
+    expect(stuckOf()).toHaveLength(1);
+  });
+
+  it("still flags a teammate's pull request under owner-merges for the owner (BB-382)", async () => {
+    const t = await setup();
+    t.files[playbookPath("github-reviews")] = GITHUB_REVIEWS.replace('skip-authors: [dependabot, "dependabot[bot]", "renovate[bot]"]', 'skip-authors: [dependabot, "dependabot[bot]", "renovate[bot]"]\nowner-merges: true');
+    t.entities.set("acme/web#7", pull({ comments: [noReview] }, { checks: { state: "success", failing: [] } }));
+    await t.ring("github", "acme/web#7");
+    const b = t.hooks.store.find("acme/web#7")!;
+    expect(b.kind).toBe("review");
+    // owner-merges turns foreignOwner off: the plugin does not decline as a
+    // foreign owner. It files the owner's Merge item instead (the current
+    // behaviour for these pull requests), so nobody is unattended and no
+    // gate-met stuck is raised.
+    expect(t.hooks.store.binding(b.id)!.nonActions["pull-foreign-owner"]).toBeUndefined();
+    expect(t.hooks.store.openNeeds(b.id).some((n) => n.kind === "merge" && n.filedBy === "plugin")).toBe(true);
+    t.advance(2 * 60 * 60_000);
+    await t.ring("github", "acme/web#7");
+    expect(t.hooks.store.openEscalations(b.id).filter((x) => x.kind === "stuck" && x.data.pullStuck === "gate-met")).toHaveLength(0);
+  });
+
+  it("does not raise the gate-met stuck for a draft pull request, and clears an open one when it becomes a draft (BB-373)", async () => {
+    const t = await setup();
+    // An owner's own agent pull request (BB-382) whose merge is refused reaches
+    // the gate-met stuck; it is then marked a draft.
+    t.setMergePullError("Pull request is not mergeable: the merge conflict must be resolved");
+    t.entities.set("acme/web#7", pull({ labels: ["bb-managed"], author: "jane", comments: [noReview] }, { headAuthor: "jane", checks: { state: "success", failing: [] } }));
+    await t.ring("github", "acme/web#7");
+    const b = t.hooks.store.find("acme/web#7")!;
+    const stuckOf = () => t.hooks.store.openEscalations(b.id).filter((x) => x.kind === "stuck" && x.data.pullStuck === "gate-met");
+    t.advance(2 * 60 * 60_000);
+    await t.ring("github", "acme/web#7");
+    expect(stuckOf()).toHaveLength(1);
+    // Marked a draft: the open episode is resolved and no new one is raised.
+    t.entities.set("acme/web#7", pull({ labels: ["bb-managed"], author: "jane", comments: [noReview] }, { headAuthor: "jane", checks: { state: "success", failing: [] }, draft: true }));
+    await t.ring("github", "acme/web#7");
+    expect(stuckOf()).toHaveLength(0);
+    t.advance(2 * 60 * 60_000);
     await t.ring("github", "acme/web#7");
     expect(stuckOf()).toHaveLength(0);
   });
@@ -16823,7 +19722,8 @@ describe("a gate-met pull request nobody acts on (BB-285)", () => {
     t.hooks.store.setWorker("thr_w1", "finished", "Opened https://github.com/acme/web/pull/7 for ENG-12.");
     const report = await t.tool("steward_report", { phase: "In Progress", summary: "Waiting.", nextAction: "Wait", actor: "other", waitingOn: "the reviewer's reply", requeueAfter: "1m" }, b.threadId!);
     expect(report.error).toBe(false);
-    expect(t.hooks.store.find("ENG-12")!.noWakeSource).toBe(false);
+    await t.hooks.reconcilePass("p1");
+    expect(derivedStalled(t.hooks.store.find("ENG-12")!, t.now())).toBe(false);
   });
 });
 
@@ -16846,7 +19746,7 @@ describe("bb stewards divergences (BB-293)", () => {
       [
         { bindingId: b.id, surface: "workerInFlight", old: "in-flight", new: "parked", inputs: { binding: b.id, workers: 1, states: "finished" } },
         { bindingId: b.id, surface: "approvals.gate", old: "owner approval needed", new: "met", inputs: { binding: b.id } },
-        { bindingId: "bnd_other", surface: "noWakeSource", old: "no-wake-source", new: "source-or-no-wait", inputs: {} },
+        { bindingId: "bnd_other", surface: "idleInActiveStage", old: "idle", new: "parked", inputs: {} },
       ],
       5_000,
     );
@@ -16855,13 +19755,13 @@ describe("bb stewards divergences (BB-293)", () => {
     expect(all.exitCode).toBe(0);
     expect(all.stdout).toContain("workerInFlight");
     expect(all.stdout).toContain("approvals.gate");
-    expect(all.stdout).toContain("noWakeSource");
+    expect(all.stdout).toContain("idleInActiveStage");
 
     // --binding resolves an entity key to the binding and keeps only its rows.
     const one = await t.harness.behavior.runCli(["divergences", "--binding", "ENG-12"]);
     expect(one.stdout).toContain("workerInFlight");
     expect(one.stdout).toContain("approvals.gate");
-    expect(one.stdout).not.toContain("noWakeSource");
+    expect(one.stdout).not.toContain("idleInActiveStage");
 
     // --surface keeps only that surface.
     const surface = await t.harness.behavior.runCli(["divergences", "--surface", "approvals.gate"]);
@@ -16893,27 +19793,29 @@ describe("bb stewards divergences (BB-293)", () => {
 });
 
 // BB-333: the typed-wait shadow's state table has a read-only reader, `bb
-// stewards wait-divergences`, the sibling of the BB-293 divergence log. The
-// reconcile writes the state; the command only reads it, and nothing decides
-// or renders from what it prints.
+// stewards wait-divergences`, the sibling of the BB-293 divergence log. BB-414
+// removed the state's writer with the retired column, so the command reads
+// frozen history; nothing decides or renders from what it prints.
 describe("bb stewards wait-divergences (BB-333)", () => {
-  it("lists the derived-vs-noWakeSource state, with a binding filter and --json", async () => {
+  it("lists the frozen derived-vs-stored state, with a binding filter and --json", async () => {
     const t = await setup();
     t.entities.set("uuid-12", issue());
     await t.ring("linear", "uuid-12");
     const b = t.hooks.store.find("ENG-12")!;
-    // Seed the state the way the shadow reconcile writes it: a typed wait that
-    // derives a stall the report-time flag did not, and the other direction
-    // under a second binding.
-    t.hooks.store.recordWaitDivergence({ bindingId: b.id, derived: true, reported: false, waitKind: "person", waitLive: false, inputs: {} }, 1_000);
-    t.hooks.store.recordWaitDivergence({ bindingId: "bnd_other", derived: false, reported: true, waitKind: "pull", waitLive: true, inputs: {} }, 2_000);
+    // Seed the frozen state directly: a typed wait that derived a stall the
+    // stored flag did not, and the other direction under a second binding.
+    const seed = (bindingId: string, derived: number, reported: number, at: number): void => {
+      t.hooks.db.prepare("INSERT INTO wait_divergence_state (binding_id, derived, reported, at) VALUES (?, ?, ?, ?)").run(bindingId, derived, reported, at);
+    };
+    seed(b.id, 1, 0, 1_000);
+    seed("bnd_other", 0, 1, 2_000);
 
     const all = await t.harness.behavior.runCli(["wait-divergences"]);
     expect(all.exitCode).toBe(0);
     expect(all.stdout).toContain(b.id);
     expect(all.stdout).toContain("bnd_other");
-    expect(all.stdout).toContain("kind=person");
-    expect(all.stdout).toContain("kind=pull");
+    expect(all.stdout).toContain("derived=no-wake-source  stored=source-or-no-wait");
+    expect(all.stdout).toContain("derived=source-or-no-wait  stored=no-wake-source");
 
     // --binding resolves an entity key to the binding and keeps only its rows;
     // --project is the same resolution scope the `divergences` command uses.
@@ -16924,7 +19826,7 @@ describe("bb stewards wait-divergences (BB-333)", () => {
 
     // --json emits the rows, booleans and all.
     const json = await t.harness.behavior.runCli(["wait-divergences", "--binding", "ENG-12", "--json"]);
-    expect(JSON.parse(json.stdout)).toEqual([{ bindingId: b.id, derived: true, reported: false, kind: "person", firstSeenAt: 1_000, lastSeenAt: 1_000, count: 1, at: 1_000 }]);
+    expect(JSON.parse(json.stdout)).toEqual([{ bindingId: b.id, derived: true, reported: false, at: 1_000 }]);
   });
 
   it("is registered with its own help text", async () => {
@@ -18287,14 +21189,17 @@ describe("the source-neutral ticket tools (BB-360)", () => {
     expect((await t.tool("ticket_update", { key: "ENG-12", assignee: "sam" }, steward)).error).toBe(true);
   });
 
-  it("ticket_file resolves the unit, signs the description, and refuses an unknown or missing unit", async () => {
+  it("ticket_file resolves the unit, signs the description, and refuses an unknown unit", async () => {
     const { t, steward } = await withSteward();
-    // The project lists several units: ENG, acme/bb and acme/web.
-    const refused = await t.tool("ticket_file", { title: "New", description: "Body" }, steward);
-    expect(refused.error).toBe(true);
-    expect(refused.text).toMatch(/several units/u);
-    expect(refused.text).toContain("ENG");
-    expect(refused.text).toContain("acme/web");
+    // BB-361: with no unit, a local ticket is filed in this project's store.
+    const local = await t.tool("ticket_file", { title: "New", description: "Body" }, steward);
+    expect(local.error).toBe(false);
+    expect(local.text).toContain("LOCAL-1");
+    expect(t.hooks.localSource.get("LOCAL-1")).toMatchObject({ state: "Backlog" });
+    // Naming the local unit does the same.
+    const named = await t.tool("ticket_file", { unit: "local", title: "Named", description: "Body" }, steward);
+    expect(named.error).toBe(false);
+    expect(named.text).toContain("LOCAL-2");
     expect((await t.tool("ticket_file", { unit: "OTHER", title: "New", description: "Body" }, steward)).error).toBe(true);
     // A Linear unit files through linear, with the signed description.
     t.linearWrites.length = 0;
@@ -18337,5 +21242,189 @@ describe("the source-neutral ticket tools (BB-360)", () => {
     await t.flush();
     const after = t.rpcCalls.filter((c) => c.method === "sourceSetInterest" && c.pluginId === "github-watcher").at(-1)!;
     expect((after.input as { entities: string[] }).entities).not.toContain("acme/web#3");
+  });
+});
+
+// BB-362: a project with no Linear must run clean. No Linear warning, no
+// Linear in `check` or the digest, the backlog role named Linear-only, and the
+// unassigned list fanned out over every configured source.
+describe("no-Linear projects (BB-362)", () => {
+  it("never calls or warns about the linear source for a project with no Linear teams, even when the plugin is missing", async () => {
+    const t = await setup({ timing: { debounceMs: 1, nightlyStaggerMs: 0, configTtlMs: 0 } }, {}, undefined, undefined, (w) => {
+      w.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] } });
+      delete w.files[playbookPath("linear-tickets")];
+      w.files[playbookPath("github-issues")] = GITHUB_ISSUES;
+      w.viewers.linear = null;
+    });
+    let linearInterest = 0;
+    const original = t.sdk.plugins.callRpc;
+    t.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input?: unknown; outputSchema: { parse(v: unknown): unknown } }) => {
+      if (args.pluginId === "linear") {
+        if (args.method === "sourceSetInterest") linearInterest++;
+        throw Object.assign(new Error("plugin linear is not installed"), { status: 404 });
+      }
+      return original(args);
+    });
+    // A full reconcile and the nightly pass both push the interest set.
+    await t.hooks.sweep();
+    await t.flush();
+    await t.hooks.nightlyPass("p1", "manual");
+    await t.flush();
+    expect(linearInterest).toBe(0);
+    const warns = t.harness.logEntries.filter((e) => e.level === "warn" && /linear/i.test(e.message));
+    expect(warns).toEqual([]);
+  });
+
+  it("records a missing linear plugin so interest is not retried on every pass", async () => {
+    const t = await setup();
+    let calls = 0;
+    const original = t.sdk.plugins.callRpc;
+    t.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input?: unknown; outputSchema: { parse(v: unknown): unknown } }) => {
+      if (args.pluginId === "linear" && args.method === "sourceSetInterest") {
+        calls++;
+        throw Object.assign(new Error("plugin linear is not installed"), { status: 404 });
+      }
+      return original(args);
+    });
+    await t.hooks.sweep();
+    await t.flush();
+    const afterFirst = calls;
+    expect(afterFirst).toBeGreaterThan(0);
+    await t.hooks.sweep();
+    await t.flush();
+    expect(calls).toBe(afterFirst);
+    expect(t.harness.logEntries.some((e) => e.level === "warn" && /linear/i.test(e.message))).toBe(false);
+    // A body that never reached the source is not persisted, so an install or
+    // a restart sends it afresh.
+    expect(await t.bb.storage.kv.get("interest/linear")).toBeUndefined();
+  });
+
+  it("sends the set after a restart when the linear plugin was missing before (BB-362)", async () => {
+    const t = await setup();
+    let missing = true;
+    const sent: unknown[] = [];
+    const original = t.sdk.plugins.callRpc;
+    t.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input?: unknown; outputSchema: { parse(v: unknown): unknown } }) => {
+      if (args.pluginId === "linear" && args.method === "sourceSetInterest") {
+        if (missing) throw Object.assign(new Error("plugin linear is not installed"), { status: 404 });
+        sent.push(args.input);
+      }
+      return original(args);
+    });
+    await t.hooks.sweep();
+    await t.flush();
+    // The failed send left no kv record.
+    expect(await t.bb.storage.kv.get("interest/linear")).toBeUndefined();
+    // Restart with the plugin present: the fresh process has no in-memory
+    // record and the empty kv means the set is sent.
+    missing = false;
+    const r = await t.restart();
+    // The reload builds a fresh sdk harness; re-apply the stub before the sweep.
+    r.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input?: unknown; outputSchema: { parse(v: unknown): unknown } }) => {
+      if (args.pluginId === "linear" && args.method === "sourceSetInterest") sent.push(args.input);
+      return original(args);
+    });
+    await r.hooks.sweep();
+    await r.flush();
+    expect(sent).toContainEqual({ units: ["ENG"], entities: [], dependabot: [], deployment: [] });
+  });
+
+  it("releases the leases after a restart that only has the persisted non-empty body", async () => {
+    const t = await setup({ timing: { debounceMs: 1, nightlyStaggerMs: 0, configTtlMs: 0 } }, {}, undefined, undefined, (w) => {
+      w.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] } });
+      delete w.files[playbookPath("linear-tickets")];
+      w.files[playbookPath("github-issues")] = GITHUB_ISSUES;
+      w.viewers.linear = null;
+    });
+    // As a previous process left it: a non-empty Linear set was leased.
+    await t.bb.storage.kv.set("interest/linear", JSON.stringify({ units: ["ENG"], entities: [], dependabot: [], deployment: [] }));
+    const interest: unknown[] = [];
+    const original = t.sdk.plugins.callRpc;
+    t.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input?: unknown; outputSchema: { parse(v: unknown): unknown } }) => {
+      if (args.pluginId === "linear" && args.method === "sourceSetInterest") interest.push(args.input);
+      return original(args);
+    });
+    await t.hooks.sweep();
+    await t.flush();
+    expect(interest).toEqual([{ units: [], entities: [], dependabot: [], deployment: [] }]);
+  });
+
+  it("names no Linear in check or the digest on a GitHub-only project", async () => {
+    const t = await setup({ timing: { debounceMs: 1, nightlyStaggerMs: 0, configTtlMs: 0 } });
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] } });
+    delete t.files[playbookPath("linear-tickets")];
+    t.files[playbookPath("github-issues")] = GITHUB_ISSUES;
+    t.files[ROLES_FILE] = JSON.stringify({ version: 1, roles: { jane: { projectSteward: true } } });
+    t.viewers.linear = null;
+    const check = await t.harness.behavior.runCli(["check", "--project", "p1"]);
+    expect(check.stdout).not.toMatch(/linear/i);
+    await t.hooks.sweep();
+    await t.flush();
+    await t.hooks.nightlyPass("p1", "manual");
+    await t.flush();
+    const project = t.hooks.store.project("p1").threadId!;
+    const wake = t.sends.filter((s) => s.threadId === project).at(-1)!.text;
+    expect(wake).not.toMatch(/linear/i);
+    await t.idle(project, "All quiet.");
+    const digest = await t.harness.behavior.runCli(["digest", "--project", "p1"]);
+    expect(digest.stdout).not.toMatch(/linear/i);
+  });
+
+  it("names no Linear in check or the digest on a local-only project", async () => {
+    const t = await setup({ timing: { debounceMs: 1, nightlyStaggerMs: 0, configTtlMs: 0 } });
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] } });
+    delete t.files[playbookPath("linear-tickets")];
+    t.files[ROLES_FILE] = JSON.stringify({ version: 1, roles: { jane: { projectSteward: true } } });
+    t.viewers.linear = null;
+    t.repos.splice(0);
+    const check = await t.harness.behavior.runCli(["check", "--project", "p1"]);
+    expect(check.stdout).not.toMatch(/linear/i);
+    await t.hooks.sweep();
+    await t.flush();
+    await t.hooks.nightlyPass("p1", "manual");
+    await t.flush();
+    const project = t.hooks.store.project("p1").threadId!;
+    const wake = t.sends.filter((s) => s.threadId === project).at(-1)!.text;
+    expect(wake).not.toMatch(/linear/i);
+    // The local source has no assignee concept, so it renders no unassigned list.
+    expect(wake).not.toMatch(/labelled, no assignee/u);
+    await t.idle(project, "All quiet.");
+    const digest = await t.harness.behavior.runCli(["digest", "--project", "p1"]);
+    expect(digest.stdout).not.toMatch(/linear/i);
+  });
+
+  it("lists an unassigned labelled GitHub issue in the digest, naming GitHub", async () => {
+    const t = await setup({ timing: { debounceMs: 1, nightlyStaggerMs: 0, configTtlMs: 0 } });
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] } });
+    delete t.files[playbookPath("linear-tickets")];
+    t.files[playbookPath("github-issues")] = GITHUB_ISSUES;
+    t.files[ROLES_FILE] = JSON.stringify({ version: 1, roles: { jane: { projectSteward: true } } });
+    t.viewers.linear = null;
+    t.entities.set("acme/web#9", githubIssue({ id: "acme/web#9", key: "acme/web#9", labels: ["bb-managed"], assignees: [] }));
+    await t.hooks.sweep();
+    await t.flush();
+    await t.hooks.nightlyPass("p1", "manual");
+    await t.flush();
+    const project = t.hooks.store.project("p1").threadId!;
+    const wake = t.sends.filter((s) => s.threadId === project).at(-1)!.text;
+    expect(wake).toMatch(/labelled, no assignee: acme\/web#9/u);
+    expect(wake).toMatch(/Assign it in GitHub/u);
+    expect(wake).not.toMatch(/linear/i);
+  });
+
+  it("reports the backlog role as Linear-only on a project with no Linear team", async () => {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] }, backlog: {} });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { team: "BB" } } }, holders: { jane: ["backlog"] } });
+    const check = await t.harness.behavior.runCli(["check", "--project", "p1"]);
+    expect(check.stdout).toMatch(/backlog needs a Linear team; the backlog role is Linear-only/u);
+  });
+
+  it("keeps the Linear-only problem line when a GitHub backlog role is also present (BB-395)", async () => {
+    const t = await setup();
+    t.files[PROJECT_FILE] = JSON.stringify({ version: 1, linear: { teams: [] }, backlog: {} });
+    t.files[ROLES_FILE] = JSON.stringify({ version: 2, roles: { backlog: { backlog: { team: "BB" } }, gh: { backlog: { repos: ["acme/web"] } } }, holders: { jane: ["backlog"], joe: ["gh"] } });
+    const check = await t.harness.behavior.runCli(["check", "--project", "p1"]);
+    expect(check.stdout).toMatch(/backlog needs a Linear team; the backlog role is Linear-only/u);
   });
 });

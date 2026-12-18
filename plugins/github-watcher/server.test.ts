@@ -1,8 +1,10 @@
+import { type BbPluginApi } from "@get-bb/plugin-sdk";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NotSignedInError } from "./gh.js";
+import { parseTarget } from "./github.js";
 import { createGitHubPlugin, TOKEN_CACHE_MS } from "./server.js";
-import { signature, WATCH_LIMIT } from "./watch.js";
+import { initialCursors, NO_CHECKS_GRACE_MS, signature, snapshotOf, WATCH_LIMIT, WATCH_MIGRATIONS } from "./watch.js";
 
 const API_URL = "https://api.github.test";
 const HOOKS_URL = "http://hooks.test:8081";
@@ -38,7 +40,7 @@ const comment = (body: string, createdAt: string, who = "bob") => ({ author: { l
 // A GitHub whose GraphQL endpoint a test scripts: one repository with one
 // pull request, whose bb-managed label validates.
 function fakeGitHub() {
-  const state = { node: pullNode() as Record<string, unknown> | null, fail: false, rejectSubIssues: false, valid: (token: string) => token.startsWith("gho_"), openPulls: [] as Array<Record<string, unknown>>, pullList: [] as unknown[], pullListStatus: 200, pullListMessage: "Forbidden", pullListRetryAfter: "120", openIssues: [] as Array<Record<string, unknown>>, searchIssues: [] as Array<Record<string, unknown>>, labels: { "acme/widgets": ["bb-managed"] } as Record<string, string[]>, labelCreates: [] as string[], labelCreateStatus: 201, labelCreateMessage: "Validation Failed", issueCreates: [] as Array<{ repo: string; body: Record<string, unknown> }>, issuePatches: [] as Array<{ repo: string; number: number; body: Record<string, unknown> }>, commentCreates: [] as Array<{ repo: string; number: number; body: string }>, subIssueLinks: [] as Array<{ repo: string; parent: number; body: unknown }>, issueCreateStatus: 201, issueCreateMessage: "Validation Failed", issueCreateNumber: 124, subIssueStatus: 200, subIssueMessage: "Validation Failed", dependabotAlerts: [] as unknown[], dependabotPage2: [] as unknown[], dependabotStatus: 200, dependabotMessage: "Forbidden", dependencyGraph: 1 as number | null, dependencyGraphFail: false, deployments: [] as unknown[], deploymentStatuses: {} as Record<number, unknown[]>, files: {} as Record<string, string>, commits: {} as Record<string, string>, workflowRuns: [] as unknown[], workflowRun: null as unknown, jobs: [] as unknown[], compares: {} as Record<string, string>, compareBases: {} as Record<string, { base: string; mergeBase: string }>, defaultBranch: "main" };
+  const state = { node: pullNode() as Record<string, unknown> | null, fail: false, rejectSubIssues: false, valid: (token: string) => token.startsWith("gho_"), openPulls: [] as Array<Record<string, unknown>>, pullList: [] as unknown[], pullListStatus: 200, pullListMessage: "Forbidden", pullListRetryAfter: "120", openIssues: [] as Array<Record<string, unknown>>, backlogIssues: [] as Array<Record<string, unknown>>, searchIssues: [] as Array<Record<string, unknown>>, labels: { "acme/widgets": ["bb-managed"] } as Record<string, string[]>, labelCreates: [] as string[], labelCreateStatus: 201, labelCreateMessage: "Validation Failed", issueCreates: [] as Array<{ repo: string; body: Record<string, unknown> }>, issuePatches: [] as Array<{ repo: string; number: number; body: Record<string, unknown> }>, commentCreates: [] as Array<{ repo: string; number: number; body: string }>, subIssueLinks: [] as Array<{ repo: string; parent: number; body: unknown }>, issueCreateStatus: 201, issueCreateMessage: "Validation Failed", issueCreateNumber: 124, subIssueStatus: 200, subIssueMessage: "Validation Failed", dependabotAlerts: [] as unknown[], dependabotPage2: [] as unknown[], dependabotStatus: 200, dependabotMessage: "Forbidden", dependencyGraph: 1 as number | null, dependencyGraphFail: false, deployments: [] as unknown[], deploymentStatuses: {} as Record<number, unknown[]>, files: {} as Record<string, string>, commits: {} as Record<string, string>, workflowRuns: [] as unknown[], workflowRun: null as unknown, jobs: [] as unknown[], compares: {} as Record<string, string>, compareBases: {} as Record<string, { base: string; mergeBase: string }>, defaultBranch: "main" };
   const calls: Array<{ token: string; variables: Record<string, unknown> }> = [];
   const fetchImpl = vi.fn(async (url: string | URL, init?: RequestInit) => {
     const token = ((init?.headers as Record<string, string>).authorization ?? "").replace(/^Bearer /u, "");
@@ -172,7 +174,19 @@ function fakeGitHub() {
       return Response.json({ data: { viewer: { login: "dev" }, repository: { nameWithOwner: "Acme/Widgets", label: has ? { name: String(v.label) } : null } } });
     }
     if (body.query.includes("pullRequests(")) return Response.json({ data: { viewer: { login: "dev" }, repository: { nameWithOwner: "Acme/Widgets", pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: state.openPulls } } } });
-    if (body.query.includes("issues(")) return Response.json({ data: { viewer: { login: "dev" }, repository: { nameWithOwner: "Acme/Widgets", issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: state.openIssues } } } });
+    if (body.query.includes("issues(")) {
+      // The backlog read (BB-396) has no `labels` variable and pages through
+      // state.backlogIssues by a numeric offset cursor; the adoptable read is
+      // label-scoped and serves state.openIssues.
+      if ((body.variables as { labels?: unknown }).labels === undefined) {
+        const first = Number(body.variables.first ?? 100);
+        const start = body.variables.after === null || body.variables.after === undefined ? 0 : Number(body.variables.after);
+        const nodes = state.backlogIssues.slice(start, start + first);
+        const next = start + first < state.backlogIssues.length ? String(start + first) : null;
+        return Response.json({ data: { viewer: { login: "dev" }, repository: { nameWithOwner: "Acme/Widgets", issues: { pageInfo: { hasNextPage: next !== null, endCursor: next }, nodes } } } });
+      }
+      return Response.json({ data: { viewer: { login: "dev" }, repository: { nameWithOwner: "Acme/Widgets", issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: state.openIssues } } } });
+    }
     if (body.query.includes("object(expression:")) {
       const expression = String((body.variables as { expression?: unknown }).expression ?? "");
       const content = state.files[expression] ?? null;
@@ -248,12 +262,15 @@ async function setup(
     kv?: Record<string, unknown>;
     /** The polling timer's intervals, when a test wants a short one. */
     pollTiming?: { intervalMs?: number; backoffMinMs?: number; backoffMaxMs?: number; maxEntitiesPerPoll?: number };
+    /** Runs after the fake host exists and before the plugin loads: a row left by a previous server. */
+    beforeLoad?: (bb: BbPluginApi) => void;
   } = {},
 ) {
   const send = vi.fn((options.send ?? (async () => ({ kind: "sent" }))) as (args: unknown) => unknown);
   const callRpc = vi.fn((options.callRpc ?? (async () => ({ ok: true }))) as (args: unknown) => Promise<unknown>);
   const { bb, harness } = createFakePluginHost({ pluginId: "github-watcher", sdk: { threads: { send, ...(options.get === undefined ? {} : { get: options.get }) }, plugins: { callRpc } } });
   for (const [key, value] of Object.entries(options.kv ?? {})) await bb.storage.kv.set(key, value);
+  options.beforeLoad?.(bb);
   const github = fakeGitHub();
   const hooks = fakeHooks();
   let now = 1_000_000_000_000;
@@ -297,6 +314,15 @@ describe("the tool", () => {
     expect(text(result)).toContain("polls every 1 minutes (no hooks service configured)");
     expect(rows()).toHaveLength(1);
     expect(harness.registrations.services.map((s) => s.name)).toEqual(["watches"]);
+  });
+
+  it("tells a thread a mid-step wait spans a turn and not to poll gh in a loop", async () => {
+    const { harness } = await setup(WITH_HOOKS);
+    const instructions = harness.registrations.agentTools.find((t: { name: string }) => t.name === "github_watch")?.instructions ?? "";
+    expect(instructions).toContain("may span a turn boundary");
+    expect(instructions).toContain("checks rollup");
+    expect(instructions).toContain("sleep loop");
+    expect(instructions).toContain("gh pr checks --watch");
   });
 
   it("records a watch under the name GitHub uses, is a no-op the second time, and stops at the limit", async () => {
@@ -590,6 +616,47 @@ describe("the service", () => {
     service.controller.abort();
     await service.done;
   });
+
+  it("wakes once when an open head has had no checks for the grace", async () => {
+    const w = await setup(WITH_HOOKS);
+    const empty = pullNode({ commits: { nodes: [{ commit: { oid: "0123456789abcdef", statusCheckRollup: null } }] } });
+    w.github.state.node = empty;
+    await w.tool({ ref: "Acme/Widgets#12" });
+    expect(w.send).not.toHaveBeenCalled();
+    // The timer is armed at the grace, not before.
+    await tick(NO_CHECKS_GRACE_MS - 1);
+    expect(w.send).not.toHaveBeenCalled();
+    w.advance(NO_CHECKS_GRACE_MS);
+    await tick(1);
+    await tick(3000);
+    expect(w.send).toHaveBeenCalledTimes(1);
+    expect(w.sent()[0]!.input[0]!.text).toBe("head `0123456` on `Acme/Widgets#12` has had no checks for 5m; the `pull_request` workflow may not have run");
+    const row = w.bb.storage.database().prepare("SELECT no_checks_since, no_checks_woken FROM watches").get() as { no_checks_since: string; no_checks_woken: string };
+    expect(JSON.parse(row.no_checks_since)).toEqual({ sha: "0123456789abcdef", at: 1_000_000_000_000 });
+    expect(row.no_checks_woken).toBe("0123456789abcdef");
+  });
+
+  it("arms the grace timer at start for a stored no-checks head, ringing at once when it already passed", async () => {
+    const empty = pullNode({ commits: { nodes: [{ commit: { oid: "0123456789abcdef", statusCheckRollup: null } }] } });
+    const target = parseTarget({ data: { viewer: { login: "dev" }, repository: { nameWithOwner: "Acme/Widgets", issueOrPullRequest: empty } } })!;
+    const cursors = initialCursors(target, new Date(1_000_000_000_000).toISOString());
+    const w = await setup({
+      ...WITH_HOOKS,
+      beforeLoad: (bb) => {
+        const db = bb.storage.database();
+        bb.storage.migrate(db, WATCH_MIGRATIONS);
+        db.prepare(
+          "INSERT INTO watches (thread_id, project_id, key, kind, snapshot, updated_at, last_comment_at, created_at, last_activity_at, no_checks_since, no_checks_woken) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ).run("thr-1", "prj-1", target.key, "pull", JSON.stringify(snapshotOf(target)), cursors.updatedAt, cursors.lastCommentAt, 1_000_000_000_000, 1_000_000_000_000, JSON.stringify({ sha: target.pull!.headSha, at: 1_000_000_000_000 - 2 * NO_CHECKS_GRACE_MS }), "");
+      },
+    });
+    w.github.state.node = empty;
+    // The stored grace has passed, so the start-up timer rings on the next tick.
+    await tick();
+    await tick(3000);
+    expect(w.send).toHaveBeenCalledTimes(1);
+    expect(w.sent()[0]!.input[0]!.text).toContain("head `0123456` on `Acme/Widgets#12` has had no checks for 10m");
+  });
 });
 
 describe("polling mode", () => {
@@ -710,6 +777,23 @@ describe("polling mode", () => {
     await tick(60_000);
     await tick(3000);
     expect(rings()).toHaveLength(1);
+    service.controller.abort();
+    await service.done;
+  });
+
+  it("fires the no-checks grace timer in polling mode without a doorbell", async () => {
+    const w = await setup({ pollTiming: { intervalMs: 10 * 60_000 } });
+    const empty = pullNode({ commits: { nodes: [{ commit: { oid: "0123456789abcdef", statusCheckRollup: null } }] } });
+    w.github.state.node = empty;
+    expect(await w.tool({ ref: "Acme/Widgets#12" })).not.toMatchObject({ isError: true });
+    const service = w.harness.runService("watches");
+    await tick();
+    expect(w.send).not.toHaveBeenCalled();
+    w.advance(NO_CHECKS_GRACE_MS);
+    await tick(NO_CHECKS_GRACE_MS);
+    await tick(3000);
+    expect(w.send).toHaveBeenCalledTimes(1);
+    expect(w.sent()[0]!.input[0]!.text).toContain("has had no checks for 5m");
     service.controller.abort();
     await service.done;
   });
@@ -869,9 +953,46 @@ describe("stewards' source contract", () => {
     expect(w.github.calls.find((c) => typeof c.variables.q === "string")!.variables.q).toBe("repo:Acme/Widgets in:body abc123");
   });
 
-  it("answers sourceBacklog as unsupported, distinct from an empty backlog (BB-331)", async () => {
+  it("reads a repository's whole open backlog through sourceBacklog, unlabelled and unassigned included (BB-396)", async () => {
     const w = await setup();
-    expect(await w.harness.callRpc("sourceBacklog", { team: "ENG" }, STEWARDS)).toEqual({ issues: [], unsupported: true, truncated: false, errors: [] });
+    w.github.state.backlogIssues = [
+      { __typename: "Issue", number: 3, title: "Fix login", state: "OPEN", stateReason: null, createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-02T00:00:00Z", author: { login: "jane" }, labels: { nodes: [{ name: "bug" }, { name: "status:todo" }] }, assignees: { nodes: [{ login: "dylan" }] } },
+      { __typename: "Issue", number: 4, title: "Add widgets", state: "OPEN", stateReason: null, createdAt: "2026-10-03T00:00:00Z", updatedAt: "2026-10-03T00:00:00Z", author: null, labels: { nodes: [] }, assignees: { nodes: [] } },
+    ];
+    const out = (await w.harness.callRpc("sourceBacklog", { team: "Acme/Widgets" }, STEWARDS)) as { issues: Array<Record<string, unknown>>; unsupported: boolean; truncated: boolean; errors: string[] };
+    expect(out.unsupported).toBe(false);
+    expect(out.truncated).toBe(false);
+    expect(out.errors).toEqual([]);
+    expect(out.issues).toEqual([
+      { id: "Acme/Widgets#3", key: "Acme/Widgets#3", title: "Fix login", state: "status:todo", stateType: null, unit: "Acme/Widgets", labels: ["bug", "status:todo"], assignees: ["dylan"], priority: null, estimate: null, createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-02T00:00:00Z" },
+      { id: "Acme/Widgets#4", key: "Acme/Widgets#4", title: "Add widgets", state: "open", stateType: null, unit: "Acme/Widgets", labels: [], assignees: [], priority: null, estimate: null, createdAt: "2026-10-03T00:00:00Z", updatedAt: "2026-10-03T00:00:00Z" },
+    ]);
+  });
+
+  it("pages a repository's backlog and stops at the cap with truncated (BB-396)", async () => {
+    const w = await setup();
+    w.github.state.backlogIssues = Array.from({ length: 1001 }, (_, i) => ({ __typename: "Issue", number: i + 1, title: `Issue ${i + 1}`, state: "OPEN", stateReason: null, createdAt: null, updatedAt: null, author: null, labels: { nodes: [] }, assignees: { nodes: [] } }));
+    const out = (await w.harness.callRpc("sourceBacklog", { team: "Acme/Widgets" }, STEWARDS)) as { issues: unknown[]; truncated: boolean; errors: string[] };
+    expect(out.truncated).toBe(true);
+    expect(out.issues).toHaveLength(1000);
+    // Ten pages of 100, then the cap stops it without an eleventh call.
+    expect(w.github.calls.filter((c) => (c.variables as { labels?: unknown }).labels === undefined && (c.variables as { first?: unknown }).first === 100)).toHaveLength(10);
+  });
+
+  it("answers a bad repository and an unreadable one as errors, never an empty backlog (BB-396)", async () => {
+    const w = await setup();
+    expect(await w.harness.callRpc("sourceBacklog", { team: "not-a-repo" }, STEWARDS)).toEqual({ issues: [], unsupported: false, truncated: false, errors: ["not-a-repo: not owner/repo"] });
+    expect(((await w.harness.callRpc("sourceBacklog", { team: "acme/gone" }, STEWARDS)) as { errors: string[] }).errors).toEqual(["acme/gone: no such repository, or it is not visible to the signed-in GitHub user"]);
+    // A read that fails is an error too, distinct from an empty list.
+    w.github.state.fail = true;
+    const failed = (await w.harness.callRpc("sourceBacklog", { team: "Acme/Widgets" }, STEWARDS)) as { issues: unknown[]; errors: string[] };
+    expect(failed.issues).toEqual([]);
+    expect(failed.errors[0]).toMatch(/API rate limit exceeded/u);
+  });
+
+  it("reads a repository with no open issues as an empty backlog, not an error (BB-396)", async () => {
+    const w = await setup();
+    expect(await w.harness.callRpc("sourceBacklog", { team: "Acme/Widgets" }, STEWARDS)).toEqual({ issues: [], unsupported: false, truncated: false, errors: [] });
   });
 
   it("files a GitHub issue through sourceCreateIssue, refusing an unsigned description, a priority and anyone but the viewer (BB-360)", async () => {

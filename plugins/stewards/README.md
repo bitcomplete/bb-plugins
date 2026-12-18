@@ -5,6 +5,8 @@ manages it until it is done**, and production a thread that watches it and
 files what goes wrong. The thread, a **steward**, acts on the entity
 as you, by a playbook the project keeps in `.bb`, and you steer it only from
 bb. [DESIGN.md](DESIGN.md) is the design; this is how it is built and run.
+[GETTING-STARTED.md](GETTING-STARTED.md) is the shortest route to a working
+install on a stock bb: one repository, no Linear, no hooks service.
 
 ## What it does
 
@@ -30,6 +32,16 @@ bb. [DESIGN.md](DESIGN.md) is the design; this is how it is built and run.
   of its first 96 turns on bithub, so stewards were top-level.) Grouping in
   the sidebar is bb's own: its project organization, or the stewards thread
   list; the plugin makes no sidebar sections (DESIGN.md §15).
+- **Local tickets.** A third source, `local`, keeps a ticket in the stewards
+  store rather than Linear or GitHub. `ticket_file { unit: "local" }` files
+  one under the project's prefix (`LOCAL` by default, `localPrefix` to
+  override); it is adopted by state, not by label: Backlog is parked, Ready or
+  later non-terminal is adopted, and `bb stewards detach <key>` sets it back to
+  Backlog. It has no labels or priority, its children are local tickets, and a
+  pull request's body cites its key so the merge gate resolves the local spec's
+  approval. The owner's page comments and description edits form the spec; the
+  `bb stewards tickets list|show|file|comment|update|close|export` commands are
+  the by-hand surface.
 - **Ops stewards.** Each namespace and Sentry project in a login's
   `roles.json` `ops` entry gets an `ops` steward, reporting to the project
   steward, for as long as it is listed. The plugin looks at the target with
@@ -81,11 +93,12 @@ bb. [DESIGN.md](DESIGN.md) is the design; this is how it is built and run.
   Merge item to the replacement instead of ending it with the bot's. Reading
   alerts needs the token's alert access; a server whose login cannot read
   them skips the targets, and `bb stewards check` says which. DESIGN.md §19.
-- **Backlog stewards.** A `backlog` role watches one Linear team's whole open
-  backlog (unlabelled and unassigned included) through the `sourceBacklog`
-  read and contributes a **Backlog** section to the morning digest: size, age
-  distribution, inflow and outflow, likely duplicates, stale tickets and the
-  proposed next three. It is read-only until the project sets
+- **Backlog stewards.** A `backlog` role watches one Linear team's or one
+  GitHub repository's whole open backlog (unlabelled and unassigned included)
+  through the `sourceBacklog` read — served by both the linear and the github
+  source — and contributes a **Backlog** section to the morning digest: size,
+  age distribution, inflow and outflow, likely duplicates, stale tickets and
+  the proposed next three. It is read-only until the project sets
   `backlog.triage: true`; then the steward is offered one gated tool,
   `backlog_triage { key, addLabels?, relations?, priority?, comment?,
   proposeCancel? }`, and nothing else. The plugin, not the playbook, enforces
@@ -95,16 +108,36 @@ bb. [DESIGN.md](DESIGN.md) is the design; this is how it is built and run.
   ticket with an assignee); labels come from the fixed vocabulary (kind
   `bug`/`feature`/`chore`, `repo:<name>` from `repos.json`, and
   `size:S|M|L`) and never an adoption label; relations are only `duplicate`,
-  `blockedBy` and `related`, both ends in the team, add-only; a priority is
+  `blockedBy` and `related`, both ends in the team, add-only, and are refused
+  on a GitHub backlog (GitHub issues have none); a priority is
   set only when it is unset or was last set by the steward, never a hand-set
-  one; and a comment is signed, within `backlog.commentsPerWeek` per ticket
+  one, and is likewise refused on a GitHub backlog; and a comment is signed,
+  within `backlog.commentsPerWeek` per ticket
   over a rolling seven days, with one open question per ticket and the
   stale-cancel proposal only after `backlog.staleDays`. Every accepted write
   and every refusal is appended to a stored ledger ([backlog-triage.ts](backlog-triage.ts),
   [store.ts](store.ts)); the digest lists each write and counts the refusals.
   The flag is re-read on every call, so turning it off refuses at once, and
   a ticket, ledger or configuration that cannot be read refuses and writes
-  nothing. The `.bb` keys land in a later, owner-reviewed pull request.
+  nothing. Stage 3 adds a second opt-in, `backlog.promote: true`, and with it
+  the gated `backlog_promote { key }` tool ([backlog-promote.ts](backlog-promote.ts)):
+  it moves one ticket to Todo (`status:todo` on GitHub), adds the adoption
+  label and assigns it to this
+  server, then the ordinary ticket steward adopts it. The plugin, not the
+  model, picks the ticket — the top-ordered ready-looking un-adopted ticket,
+  by the owner's priority and then oldest `createdAt` first, with the
+  key as a final tiebreak (Linear returns newest first, so the tiebreak is
+  explicit; GitHub has no priority, so a GitHub backlog is oldest first) — and
+  ignores a `key` that is not that ticket. It refuses when the target's WIP is at
+  or over `backlog.wipLimit` (Todo plus In Progress on Linear, `status:todo`
+  plus `status:in-progress`, and any open issue already adopted, on GitHub),
+  never edits a description, cancels, closes or
+  changes a priority, and never promotes an adopted ticket, one in a
+  non-Backlog state (on GitHub, one that is not an open issue with no status
+  label), or one with an open `blockedBy` (the snapshot
+  carries the open blocker keys). Each promotion is its own digest line; a
+  WIP-full or no-candidate refusal repeated for an unchanged reason collapses
+  to one. The `.bb` keys land in a later, owner-reviewed pull request.
 - **The reconcile loop.** linear and github-watcher hold leases on the hooks
   service for the project's teams and repos and for every bound entity, and ring this plugin
   on a doorbell. A ring is debounced, the entity is snapshotted, compared with
@@ -121,14 +154,19 @@ bb. [DESIGN.md](DESIGN.md) is the design; this is how it is built and run.
   binding's worker threads' branches, or a worker named its URL — and quiets
   three more causes: a state move between the build and review stages, a
   worker turn ending parked with `worker_park` (only a question or a gone
-  thread wakes), and a terminal state the steward's own last report already
-  named (the binding ends from the mechanical tier). A foreign pull request
-  wakes on its link and keeps its activity actionable. Everything not
+  thread wakes; a parked finish is a quiet note even when the steward's own
+  `waitingOn` named the worker, BB-389), and a terminal state the steward's
+  own last report already named (the binding ends from the mechanical tier).
+  A foreign pull request wakes on its link and keeps its activity actionable. Everything not
   actionable is kept as a quiet note and shown in "What changed" at the next
   turn something else makes due, and `bb stewards show` lists it as a pending
   note.
-- **Doorbells and polling.** The mode is chosen from `BB_HOOKS_URL`. Set, it
-  is doorbells: linear and github-watcher hold leases on the hooks service
+- **Doorbells and polling.** The mode is chosen from `BB_HOOKS_URL`, with
+  `BB_HOOKS_TOKEN` beside it when the service is configured with a
+  subscriber bearer token (every subscriber request then carries
+  `Authorization: Bearer <token>`; unset sends none). The wire contract is
+  [hooks-service/docs/hooks.md](https://github.com/bitcomplete/bb-plugins/blob/main/hooks-service/docs/hooks.md).
+  Set, it is doorbells: linear and github-watcher hold leases on the hooks service
   and ring this plugin, and `bb stewards check` prints "doorbells: from the
   hooks service". Unset, it is polling: github-watcher re-checks every open
   watch and polls the stewarded repositories on its own timer (five minutes
@@ -144,7 +182,10 @@ bb. [DESIGN.md](DESIGN.md) is the design; this is how it is built and run.
 - **Wakes are self-contained**: playbook instructions for the phase, the
   ready gate, guidance and holds, the snapshot, and what changed. Each
   woken turn ends with `steward_report`, the status record. A wake past
-  30,000 characters is cut in its snapshot, never in what changed. Because
+  30,000 characters gives up its snapshot first and then the head's playbook
+  text, never its newest guidance, the deployment lines or what changed:
+  older guidance is named by count with a `bb stewards show <key>` pointer.
+  Because
   a wake carries what the steward needs, its transcript can go: after a
   steward's or the project steward's turn, the plugin compacts its context
   once it holds more than **Compact a steward above this many context
@@ -478,15 +519,33 @@ bb. [DESIGN.md](DESIGN.md) is the design; this is how it is built and run.
   DESIGN.md §20.
 - **A wait with no wake source (BB-154).** A steward's free-text `waitingOn`
   can name something the plugin never delivers, so the binding wakes only by
-  requeue. At report time the plugin asks whether any structured source is
-  live on the binding: an open `holdBehind`, a deployment watch in
-  `merged`/`deploying`, a running worker, an open escalation or need, or a
-  pull-request watch. With none, the binding is marked `noWakeSource`: its
-  row reads `waiting, no wake source`, `bb stewards list`/`show` say so, and
-  the next wake carries one paragraph telling the steward to name what will
-  deliver the wait (a binding to hold behind, a pull request, a deployment
-  target, a worker) or re-examine it. The mark clears when a source appears
-  or the wait is cleared. Separately, the plugin counts consecutive wakes
+  requeue. On every reconcile the plugin asks whether any structured source is
+  live on the binding: an open `holdBehind` or stack-wait, a merge hold, a
+  deployment watch in `merged`/`deploying`, a running or parked worker
+  (BB-389), an open escalation or need, or a pull-request watch. A typed
+  `wait` (BB-333) may add liveness but never removes it (BB-389): a binding
+  with any live source is not marked, whatever the wait says, and a wait the
+  plugin cannot deliver no longer masks a source that can. With none, the
+  binding is marked `noWakeSource`: its row reads `waiting, no wake source`,
+  `bb stewards list`/`show` say so, and the next wake carries one paragraph
+  telling the steward to name what will deliver the wait (a binding to hold
+  behind, a pull request, a deployment target, a worker) or re-examine it.
+  The reconcile is the column's only writer (BB-375), for every binding kind
+  including ops: a `steward_report` derives the same sentence for its reply in
+  the turn the wait is set, so the steward can act then, but stores nothing.
+  The mark clears when a source appears or the wait is cleared.
+  A typed `binding` wait is delivered on the same edges a `behind` hold
+  lifts: when the waited binding merges all its pull requests or ends, the
+  plugin notes the waiter, clears the stale wait so the next look cannot
+  re-derive it live, and wakes it with a change line naming what happened
+  (BB-410). It then behaves like `hold, behind` for waking. A typed `person`
+  wait is delivered when the page item it names closes — a plain project
+  question (`qst_`) or an escalation with no binding, which otherwise wakes
+  only the project steward — with the same note, clear and reconcile
+  (BB-411). A typed `deployment` wait is delivered when its watch settles,
+  including a settlement that queued only a quiet note, and the stale wait is
+  cleared (BB-411).
+  Separately, the plugin counts consecutive wakes
   whose reason was `requeue` and whose report ended with the same trimmed
   `waitingOn`; at two (one plugin constant, not a `project.json` key) it
   raises one `stall` escalation to the project steward naming the binding,
@@ -583,11 +642,12 @@ thread button (BB-184, BB-198).
 entity key in bold and the title on line one; the kind (`ticket`, `pull
 request`, `review`, `ops`), the entity's phase when it has one, and the status
 phrase on line two (first match wins: `needs you`, a hold,
-`stuck`, `N worker(s) running`, a lost hand-off, a quiet worker finish,
-`waiting, no wake source`, the deployment state, then the report's
-`nextAction` verbatim). A free-text `waitingOn` is a plain line on the effort
-card, never a block or a phrase prefix (BB-109). A row that needs you adds its prompt and one-click actions
-under line two, in the same row. The glyph is one of four, in precedence order
+`stuck`, `N worker(s) running`, a lost hand-off (a parked worker is not one,
+BB-389), a quiet worker finish, `waiting, no wake source`, the deployment
+state, then the report's `nextAction` verbatim). A free-text `waitingOn` is a
+plain line on the effort card, never a block or a phrase prefix (BB-109). A
+row that needs you adds its prompt and one-click actions under line two, in
+the same row. The glyph is one of four, in precedence order
 `you › blocked › running › quiet`: a solid yellow dot when it waits on you, an
 empty red ring when blocked, a blue ring that pulses slowly while a worker or
 reviewer runs (CSS only, off under `prefers-reduced-motion`), and an empty grey
@@ -1080,7 +1140,10 @@ copies drift. Sources serve `sourceSnapshot`, `sourceValidate`,
 `sourceEnsureLabel` (the label create `check --create-labels` uses, optional
 so a source without it is unavailable), `sourceAdoptable` and
 `sourceSetInterest`; stewards serves `stewardsRing`, and `stewardsSession`
-for linear's `@bb` mentions.
+for linear's `@bb` mentions. The third source, `local`, is served by stewards
+itself in-process (`sourceRpc("local", …)` never leaves the process), backed
+by the `local_tickets` and `local_comments` tables; a local ticket is adopted
+by state and a pull request cites its key.
 
 ## Develop
 

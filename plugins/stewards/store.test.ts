@@ -1,7 +1,7 @@
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { ACTOR_MIGRATIONS, ALERTMANAGER_LOOK_MIGRATIONS, BACKLOG_LOOK_MIGRATIONS, BACKLOG_SNAPSHOT_MIGRATIONS, BACKLOG_WRITE_MIGRATIONS, CHECK_FINDING_MIGRATIONS, HUDDLE_MIGRATIONS, LEARNED_SLACK_MIGRATIONS, NON_ACTION_MIGRATIONS, PLAYBOOK_REFRESH_MIGRATIONS, TYPED_WAIT_MIGRATIONS, WAIT_BUDGET_MIGRATIONS, WAIT_SLACK_MIGRATIONS, WAIT_DIVERGENCE_MIGRATIONS, APPROVAL_MARKER_MIGRATIONS, ASSESSMENT_MIGRATIONS, ASSUMPTION_MIGRATIONS, BASE_MIGRATIONS, CHAIN_MIGRATIONS, DATED_WAIT_MIGRATIONS, DEPS_DECISION_MIGRATIONS, ENDED_READ_MIGRATIONS, ESCALATION_ROUTE_MIGRATIONS, GUIDANCE_MIGRATIONS, IDLE_MIGRATIONS, LESSON_COUNTER_MIGRATIONS, LESSON_PR_MIGRATIONS, LESSON_TIER_MIGRATIONS, MERGE_BEHIND_MIGRATIONS, MIGRATIONS, PULL_REQUESTER_MIGRATIONS, PULL_WATCH_MIGRATIONS, RATIONALE_MIGRATIONS, RETARGET_PULLS_MIGRATIONS, REVIEWER_MODEL_MIGRATIONS, REVIEWER_REQUEST_MIGRATIONS, SERVER_SETTINGS_MIGRATIONS, STACK_MIGRATIONS, STACKED_PULLS_MIGRATIONS, VALIDATION_MIGRATIONS, WAKE_RETRY_MIGRATIONS, WAKE_SOURCE_MIGRATIONS, WORKER_CHECK_MIGRATIONS, STANDUP_MIGRATIONS, STANDUP_BINDING_MIGRATIONS, STANDUP_DELEGATION_MIGRATIONS, STANDUP_COMPLETED_MIGRATIONS, WORKER_STOP_REASON_MIGRATIONS, WORKER_PARK_MIGRATIONS, createStore, lessonScope, statusRecordSchema, type Binding } from "./store.js";
+import { ACTOR_MIGRATIONS, ALERTMANAGER_LOOK_MIGRATIONS, BACKLOG_LOOK_MIGRATIONS, BACKLOG_SNAPSHOT_MIGRATIONS, BACKLOG_WRITE_MIGRATIONS, CHECK_FINDING_MIGRATIONS, COMPOSED_RESOURCE_MIGRATIONS, TRIAGE_OCCURRENCE_MIGRATIONS, ESCALATION_REWAKE_MIGRATIONS, HUDDLE_MIGRATIONS, LEARNED_SLACK_MIGRATIONS, LOCAL_TICKET_MIGRATIONS, NON_ACTION_MIGRATIONS, PLAYBOOK_REFRESH_MIGRATIONS, TYPED_WAIT_MIGRATIONS, WAIT_BUDGET_MIGRATIONS, WAIT_SLACK_MIGRATIONS, WAIT_DIVERGENCE_MIGRATIONS, APPROVAL_MARKER_MIGRATIONS, ASSESSMENT_MIGRATIONS, ASSUMPTION_MIGRATIONS, BASE_MIGRATIONS, CHAIN_MIGRATIONS, DATED_WAIT_MIGRATIONS, DEPS_DECISION_MIGRATIONS, ENDED_READ_MIGRATIONS, ESCALATION_ROUTE_MIGRATIONS, GUIDANCE_MIGRATIONS, HANDOFF_MIGRATIONS, REHOME_MARK_MIGRATIONS, REVIEWER_ROUND_WAKE_MIGRATIONS, REVIEWER_ROUND_DELIVER_MIGRATIONS, IDLE_MIGRATIONS, INITIATIVE_IDLE_MIGRATIONS, LESSON_COUNTER_MIGRATIONS, LESSON_PR_MIGRATIONS, LESSON_TIER_MIGRATIONS, MERGE_BEHIND_MIGRATIONS, MIGRATIONS, PULL_REQUESTER_MIGRATIONS, PULL_WATCH_MIGRATIONS, RATIONALE_MIGRATIONS, RETARGET_PULLS_MIGRATIONS, REVIEWER_MODEL_MIGRATIONS, REVIEWER_REQUEST_MIGRATIONS, SERVER_SETTINGS_MIGRATIONS, STACK_MIGRATIONS, STACKED_PULLS_MIGRATIONS, VALIDATION_MIGRATIONS, WAKE_RETRY_MIGRATIONS, WAKE_SOURCE_MIGRATIONS, WORKER_CHECK_MIGRATIONS, STANDUP_MIGRATIONS, STANDUP_BINDING_MIGRATIONS, STANDUP_DELEGATION_MIGRATIONS, STANDUP_COMPLETED_MIGRATIONS, WORKER_STOP_REASON_MIGRATIONS, WORKER_PARK_MIGRATIONS, createStore, lessonScope, statusRecordSchema, type Binding } from "./store.js";
 
 /** MIGRATIONS without the groups appended after the ones these order tests assert. */
 const beforeActorMigrations = MIGRATIONS.slice(0, MIGRATIONS.indexOf(ACTOR_MIGRATIONS[0]!));
@@ -137,6 +137,26 @@ describe("the fingerprint map", () => {
     expect(b).toMatchObject({ source: "ops", kind: "ops", opsLook: null, lastSnapshot: null });
     const look = { at: 5, target: "k8s-namespace/prod", error: "403: forbidden", pods: 0, healthy: 0, deployments: [], warnings: [], logs: "unneeded" as const, notes: [], findings: [] };
     expect(s.patch(b.id, { opsLook: look }).opsLook).toEqual(look);
+  });
+});
+
+describe("the triage occurrence record (BB-419)", () => {
+  const key = "fp#job@2026-11-27T22:00:00Z";
+
+  it("claims once, records the composed reply, and leaves posted_ts for the post", () => {
+    const { s, binding, advance } = store();
+    expect(s.triageOccurrence("p1", key)).toBeNull();
+    expect(s.claimTriageOccurrence("p1", binding.id, key, 1_000)).toBe(true);
+    // The claim is durable: a duplicate delivery gets false and never composes.
+    expect(s.claimTriageOccurrence("p1", binding.id, key, 2_000)).toBe(false);
+    s.recordTriageOccurrence("p1", key, { composedAt: 1_500, text: "**What failed?**\n..." });
+    expect(s.triageOccurrence("p1", key)).toMatchObject({ bindingId: binding.id, claimedAt: 1_000, composedAt: 1_500, text: "**What failed?**\n...", postedTs: null });
+    // The Slack post records the ts later without touching the text (BB-420).
+    advance(1_000);
+    s.recordTriageOccurrence("p1", key, { postedTs: "1795751111.152339" });
+    expect(s.triageOccurrence("p1", key)).toMatchObject({ text: "**What failed?**\n...", postedTs: "1795751111.152339" });
+    // Another project's occurrence is its own.
+    expect(s.triageOccurrence("p2", key)).toBeNull();
   });
 });
 
@@ -691,7 +711,7 @@ describe("the actor rename migration (BB-97)", () => {
     insert(db, "bnd_1", "ENG-12", JSON.stringify({ phase: "In Review", summary: "Waiting.", nextAction: "On the next deployment wake, re-run the carries check", actor: "me", blockedOn: "a production deployment", requeueAfterMs: null, conditions: ["a condition"], resources: { workers: ["thr_w1"], pullRequests: [], children: [] }, at: 1_000 }));
     for (const sql of ACTOR_MIGRATIONS) db.exec(sql);
     const s = createStore(db, () => 2_000);
-    expect(s.find("ENG-12", "p1")!.status).toEqual({ phase: "In Review", summary: "Waiting.", nextAction: "On the next deployment wake, re-run the carries check", actor: "user", waitingOn: "a production deployment", requeueAfterMs: null, conditions: ["a condition"], resources: { workers: ["thr_w1"], pullRequests: [], children: [] }, at: 1_000 });
+    expect(s.find("ENG-12", "p1")!.status).toEqual({ phase: "In Review", summary: "Waiting.", nextAction: "On the next deployment wake, re-run the carries check", actor: "user", waitingOn: "a production deployment", requeueAfterMs: null, conditions: ["a condition"], resources: { workers: ["thr_w1"], pullRequests: [], children: [] }, roundHeadSha: null, at: 1_000 });
   });
 
   it("is idempotent, and leaves `steward` and `other` untouched", () => {
@@ -749,8 +769,11 @@ describe("the actor rename migration (BB-97)", () => {
     // table followed, BB-328 Part 2's playbook-refresh table after that, and
     // BB-341's backlog-writes ledger after that, and BB-351's wait-budget
     // columns after that. BB-354's wait-slacked column followed, and BB-358's
-    // learned-Slack tables are the newest.
-    const groups = [LEARNED_SLACK_MIGRATIONS, WAIT_SLACK_MIGRATIONS, WAIT_BUDGET_MIGRATIONS, BACKLOG_WRITE_MIGRATIONS, PLAYBOOK_REFRESH_MIGRATIONS, WAIT_DIVERGENCE_MIGRATIONS, NON_ACTION_MIGRATIONS, TYPED_WAIT_MIGRATIONS, BACKLOG_SNAPSHOT_MIGRATIONS, CHECK_FINDING_MIGRATIONS, BACKLOG_LOOK_MIGRATIONS, WORKER_PARK_MIGRATIONS, REVIEWER_REQUEST_MIGRATIONS, PULL_REQUESTER_MIGRATIONS, ALERTMANAGER_LOOK_MIGRATIONS, STANDUP_COMPLETED_MIGRATIONS, STANDUP_DELEGATION_MIGRATIONS, STANDUP_BINDING_MIGRATIONS, STANDUP_MIGRATIONS, HUDDLE_MIGRATIONS, ENDED_READ_MIGRATIONS, ASSESSMENT_MIGRATIONS, STACKED_PULLS_MIGRATIONS, RETARGET_PULLS_MIGRATIONS, MERGE_BEHIND_MIGRATIONS, WAKE_RETRY_MIGRATIONS, DATED_WAIT_MIGRATIONS, ASSUMPTION_MIGRATIONS, WORKER_STOP_REASON_MIGRATIONS, DEPS_DECISION_MIGRATIONS, ESCALATION_ROUTE_MIGRATIONS, STACK_MIGRATIONS, PULL_WATCH_MIGRATIONS, SERVER_SETTINGS_MIGRATIONS, WAKE_SOURCE_MIGRATIONS, REVIEWER_MODEL_MIGRATIONS, LESSON_PR_MIGRATIONS, ACTOR_MIGRATIONS, APPROVAL_MARKER_MIGRATIONS];
+    // learned-Slack tables are the newest. BB-406's initiative idle column
+    // followed, BB-409's reviewer-round-delivered column after that, and
+    // BB-412's composed-resource columns after that. BB-419's triage-occurrence
+    // table is now the newest.
+    const groups = [TRIAGE_OCCURRENCE_MIGRATIONS, COMPOSED_RESOURCE_MIGRATIONS, REVIEWER_ROUND_DELIVER_MIGRATIONS, INITIATIVE_IDLE_MIGRATIONS, REVIEWER_ROUND_WAKE_MIGRATIONS, REHOME_MARK_MIGRATIONS, HANDOFF_MIGRATIONS, ESCALATION_REWAKE_MIGRATIONS, LOCAL_TICKET_MIGRATIONS, LEARNED_SLACK_MIGRATIONS, WAIT_SLACK_MIGRATIONS, WAIT_BUDGET_MIGRATIONS, BACKLOG_WRITE_MIGRATIONS, PLAYBOOK_REFRESH_MIGRATIONS, WAIT_DIVERGENCE_MIGRATIONS, NON_ACTION_MIGRATIONS, TYPED_WAIT_MIGRATIONS, BACKLOG_SNAPSHOT_MIGRATIONS, CHECK_FINDING_MIGRATIONS, BACKLOG_LOOK_MIGRATIONS, WORKER_PARK_MIGRATIONS, REVIEWER_REQUEST_MIGRATIONS, PULL_REQUESTER_MIGRATIONS, ALERTMANAGER_LOOK_MIGRATIONS, STANDUP_COMPLETED_MIGRATIONS, STANDUP_DELEGATION_MIGRATIONS, STANDUP_BINDING_MIGRATIONS, STANDUP_MIGRATIONS, HUDDLE_MIGRATIONS, ENDED_READ_MIGRATIONS, ASSESSMENT_MIGRATIONS, STACKED_PULLS_MIGRATIONS, RETARGET_PULLS_MIGRATIONS, MERGE_BEHIND_MIGRATIONS, WAKE_RETRY_MIGRATIONS, DATED_WAIT_MIGRATIONS, ASSUMPTION_MIGRATIONS, WORKER_STOP_REASON_MIGRATIONS, DEPS_DECISION_MIGRATIONS, ESCALATION_ROUTE_MIGRATIONS, STACK_MIGRATIONS, PULL_WATCH_MIGRATIONS, SERVER_SETTINGS_MIGRATIONS, WAKE_SOURCE_MIGRATIONS, REVIEWER_MODEL_MIGRATIONS, LESSON_PR_MIGRATIONS, ACTOR_MIGRATIONS, APPROVAL_MARKER_MIGRATIONS];
     let end = MIGRATIONS.length;
     for (const group of groups) {
       expect(MIGRATIONS.slice(end - group.length, end)).toEqual([...group]);
@@ -850,8 +873,25 @@ describe("the escalation route rename migration (BB-209)", () => {
     // BB-328's check-findings table after that, BB-334's backlog snapshot
     // column after that, and BB-333's typed wait column after that. BB-335's
     // non-action column is last but for BB-333 PR 2's wait-divergence table.
-    const withoutLearnedSlack = MIGRATIONS.slice(0, -LEARNED_SLACK_MIGRATIONS.length);
-    expect(MIGRATIONS.slice(-LEARNED_SLACK_MIGRATIONS.length)).toEqual([...LEARNED_SLACK_MIGRATIONS]);
+    const withoutTriageOccurrences = MIGRATIONS.slice(0, -TRIAGE_OCCURRENCE_MIGRATIONS.length);
+    expect(MIGRATIONS.slice(-TRIAGE_OCCURRENCE_MIGRATIONS.length)).toEqual([...TRIAGE_OCCURRENCE_MIGRATIONS]);
+    const withoutComposedResources = withoutTriageOccurrences.slice(0, -COMPOSED_RESOURCE_MIGRATIONS.length);
+    expect(withoutTriageOccurrences.slice(-COMPOSED_RESOURCE_MIGRATIONS.length)).toEqual([...COMPOSED_RESOURCE_MIGRATIONS]);
+    const withoutRoundDeliver = withoutComposedResources.slice(0, -REVIEWER_ROUND_DELIVER_MIGRATIONS.length);
+    expect(withoutComposedResources.slice(-REVIEWER_ROUND_DELIVER_MIGRATIONS.length)).toEqual([...REVIEWER_ROUND_DELIVER_MIGRATIONS]);
+    const withoutInitiativeIdle = withoutRoundDeliver.slice(0, -INITIATIVE_IDLE_MIGRATIONS.length);
+    expect(withoutRoundDeliver.slice(-INITIATIVE_IDLE_MIGRATIONS.length)).toEqual([...INITIATIVE_IDLE_MIGRATIONS]);
+    const withoutReviewerRoundWake = withoutInitiativeIdle.slice(0, -REVIEWER_ROUND_WAKE_MIGRATIONS.length);
+    expect(withoutInitiativeIdle.slice(-REVIEWER_ROUND_WAKE_MIGRATIONS.length)).toEqual([...REVIEWER_ROUND_WAKE_MIGRATIONS]);
+    const withoutRehomeMark = withoutReviewerRoundWake.slice(0, -REHOME_MARK_MIGRATIONS.length);
+    expect(withoutReviewerRoundWake.slice(-REHOME_MARK_MIGRATIONS.length)).toEqual([...REHOME_MARK_MIGRATIONS]);
+    const withoutHandoff = withoutRehomeMark.slice(0, -HANDOFF_MIGRATIONS.length);
+    expect(withoutRehomeMark.slice(-HANDOFF_MIGRATIONS.length)).toEqual([...HANDOFF_MIGRATIONS]);
+    const withoutEscalationRewake = withoutHandoff.slice(0, -ESCALATION_REWAKE_MIGRATIONS.length);
+    expect(withoutHandoff.slice(-ESCALATION_REWAKE_MIGRATIONS.length)).toEqual([...ESCALATION_REWAKE_MIGRATIONS]);
+    const withoutLocal = withoutEscalationRewake.slice(0, -LOCAL_TICKET_MIGRATIONS.length);
+    const withoutLearnedSlack = withoutLocal.slice(0, -LEARNED_SLACK_MIGRATIONS.length);
+    expect(withoutLocal.slice(-LEARNED_SLACK_MIGRATIONS.length)).toEqual([...LEARNED_SLACK_MIGRATIONS]);
     const withoutWaitSlack = withoutLearnedSlack.slice(0, -WAIT_SLACK_MIGRATIONS.length);
     expect(withoutLearnedSlack.slice(-WAIT_SLACK_MIGRATIONS.length)).toEqual([...WAIT_SLACK_MIGRATIONS]);
     const withoutWaitBudget = withoutWaitSlack.slice(0, -WAIT_BUDGET_MIGRATIONS.length);
@@ -1487,5 +1527,53 @@ describe("the backlog triage ledger (BB-341)", () => {
     expect(second.backlogWrites("p1", { team: "BB", issueId: "i1", since: 950 })).toEqual([]);
     expect(second.backlogWrites("p1", { team: "BB", issueId: "i1", since: 900 })).toHaveLength(1);
     expect(second.backlogWrites("p1", { team: "OPS" })).toEqual([]);
+  });
+});
+
+describe("the initiative idle clock (BB-406)", () => {
+  const world = () => {
+    const db = new Database(":memory:");
+    for (const sql of MIGRATIONS) db.exec(sql);
+    const s = createStore(db, () => 1_000);
+    const b = s.create({ projectId: "p1", source: "linear", entityId: "uuid-12", entityKey: "ENG-12", url: null, title: null, kind: "ticket", playbook: "initiative", playbookVersion: "v1", parentBindingId: null, phase: "In Progress", stage: "build" });
+    return { s, b };
+  };
+
+  it("defaults to null and round-trips a set and a cleared clock", () => {
+    const { s, b } = world();
+    expect(s.binding(b.id)!.idleInitiativeSince).toBeNull();
+    s.patch(b.id, { idleInitiativeSince: 500 });
+    expect(s.binding(b.id)!.idleInitiativeSince).toBe(500);
+    s.patch(b.id, { idleInitiativeSince: null });
+    expect(s.binding(b.id)!.idleInitiativeSince).toBeNull();
+  });
+
+  it("reads a row with no idle_initiative_since as not idle", () => {
+    const db = new Database(":memory:");
+    for (const sql of MIGRATIONS) db.exec(sql);
+    db.prepare(`INSERT INTO bindings (id, project_id, source, entity_id, entity_key, kind, playbook, playbook_version, created_at) VALUES ('bnd_old', 'p1', 'linear', 'uuid-12', 'ENG-12', 'ticket', 'initiative', 'v1', 1000)`).run();
+    const s = createStore(db, () => 1_000);
+    expect(s.binding("bnd_old")!.idleInitiativeSince).toBeNull();
+  });
+});
+
+// BB-412 (C6): the composed resources and holds on the assessment row.
+describe("the composed resources and holds columns (BB-412)", () => {
+  it("round-trips the resources and holds with the assessment, defaulting to empty", () => {
+    const { s, binding } = store();
+    s.recordAssessment({ bindingId: binding.id, at: 1_000, gate: { met: true }, worker: { state: "none" }, liveness: { idle: true } });
+    expect(s.assessment(binding.id)).toMatchObject({ resources: [], holds: [] });
+    const resources = [{ source: "github", id: "open-pull:acme/web#7", active: true, subject: { kind: "pull", id: "acme/web#7" } }];
+    const holds = [{ source: "linear", id: "ready-gate", held: true, behind: [] }];
+    s.recordAssessment({ bindingId: binding.id, at: 2_000, gate: { met: true }, worker: { state: "none" }, liveness: { idle: false }, resources, holds });
+    expect(s.assessment(binding.id)).toMatchObject({ at: 2_000, resources, holds });
+  });
+
+  it("reads an assessment row written before the group as no resources and no holds", () => {
+    const db = new Database(":memory:");
+    for (const sql of MIGRATIONS.slice(0, MIGRATIONS.indexOf(COMPOSED_RESOURCE_MIGRATIONS[0]!))) db.exec(sql);
+    db.prepare("INSERT INTO assessments (binding_id, at, gate, worker, liveness) VALUES ('bnd_1', 1000, '{}', '{}', '{}')").run();
+    const s = createStore(db, () => 1_000);
+    expect(s.assessment("bnd_1")).toMatchObject({ resources: [], holds: [] });
   });
 });
