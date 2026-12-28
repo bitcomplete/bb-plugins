@@ -21,6 +21,7 @@ Plugins for [bb](https://getbb.app), maintained by Bit Complete.
 | [review-watch](plugins/review-watch) | Queues the GitHub pull requests that need your review and opens a thread for one when you press Start |
 | [pr-board](plugins/pr-board) | A plain-language board of your open GitHub pull requests: what can merge, what needs you, and who you wait on |
 | [voice-transcription](plugins/voice-transcription) | Adds a voice-input service that transcribes through any OpenAI-compatible `/audio/transcriptions` endpoint from the server process |
+| [genui](plugins/genui) | Agents answer with charts, diagrams, maps, plans and forms rendered inline in chat. Imported from [ComicBit/bb-plugin-genui](https://github.com/ComicBit/bb-plugin-genui) (Apache-2.0) as a subtree |
 
 Install one:
 
